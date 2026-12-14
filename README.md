@@ -13,6 +13,7 @@ policy logic, where Rust's ownership model fits well and no GPU is needed:
 | `sglang-tokenizer` | `managers/tokenizer_manager.py`, `incremental_detokenize.py`, chat templates | Hugging Face tokenizers, incremental detokenizer, stop strings, Jinja chat templates |
 | `sglang-sampling` | `srt/sampling/`, `layers/sampler.py` | sampling params (same JSON), temperature / top-k / top-p / min-p, penalties, logit bias, seeds, logprobs, finish checks |
 | `sglang-model` | `model_executor/model_runner.py`, `models/llama.py`, `models/qwen2.py` | Llama / Mistral / Qwen2 on Candle (CPU; CUDA behind the `cuda` feature, untested), KV read and written through scheduler slots, ragged extend / decode / mixed batches, safetensors loading |
+| `sglang-engine` | `managers/scheduler.py` event loops, `tp_worker.py`, `speculative/ngram_*`, `entrypoints/engine.py` | the loop that ties it together: scheduling, forward, sampling with penalties and grammar masks, detokenizing with stop strings, overlap scheduling on a runner thread, n-gram speculative decoding, abort |
 | `sglang-grammar` | `srt/constrained/` | structured output: regex, JSON schema, `json_object`, choices (own DFA backend), EBNF and structural tags (llguidance), rollback, jump-forward |
 
 Model execution is out of scope for now. The plan is to reuse existing CUDA

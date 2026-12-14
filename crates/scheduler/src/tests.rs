@@ -556,7 +556,7 @@ fn memory_pressure_workload_finishes_without_leaks() {
     // Many requests with shared prefixes, a small pool and the ratio
     // reservation: retractions happen, and every request still finishes
     // with exactly its budget of tokens.
-    let mut s = sched_ratio(300, 200);
+    let mut s = sched_ratio(250, 200);
     let budget = |rid: u64| 40 + (rid as usize * 7) % 50;
     for rid in 0..20u64 {
         s.add_request(Request::new(
@@ -905,5 +905,27 @@ fn overlap_schedules_ahead_with_future_tokens() {
     seq.extend([41, 42, 43]);
     // Prompt and outputs but the newest are cached.
     assert_eq!(s.cache.match_prefix(&seq).prefix_len(), 12);
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn abort_frees_waiting_chunked_and_running() {
+    let mut s = Scheduler::new(SchedulerConfig {
+        new_token_ratio: None,
+        chunked_prefill_size: Some(4),
+        ..SchedulerConfig::new(1000, 1000)
+    });
+    s.add_request(Request::new(1, prompt(1, 0, 10), 5, 0));
+    s.add_request(Request::new(2, prompt(2, 0, 3), 5, 1));
+    s.schedule().unwrap(); // first chunk of request 1
+    assert!(s.chunked().is_some());
+    assert!(s.is_waiting(2));
+    assert!(s.abort(1));
+    assert!(s.chunked().is_none());
+    s.schedule().unwrap(); // request 2 prefills
+    s.on_decode_token(2, 9).unwrap();
+    assert!(s.abort(2));
+    assert!(!s.abort(2));
+    assert_eq!(s.num_running(), 0);
     assert_no_leaks(&s);
 }

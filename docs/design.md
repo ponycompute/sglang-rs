@@ -344,11 +344,54 @@ The attention here is plain matmul on f32 and gathers KV on the host; it
 is the reference path, not a fast one. FlashInfer-style paged kernels and
 CUDA graphs need a GPU. The `cuda` feature only switches Candle's backend.
 
-## 7. Suggested next steps
+## 7. Engine loop (`crates/engine`)
 
-1. An engine loop (`crates/engine`) that drives scheduler, model,
-   sampling, grammar and detokenizer together, with overlap and an n-gram
-   drafter on the speculative hooks.
-2. The OpenAI-compatible HTTP server on top of it.
-3. Benchmarks comparing the Rust radix cache with the Python one on
+`Engine::step` is one turn of SGLang's event loop: `Scheduler::schedule`
+plans a pass, the runner computes it and samples, and the results are
+reported back (`on_decode_token`, or `on_verify` for speculative rows),
+detokenized and checked for stops. The split follows SGLang's processes:
+the runner (SGLang's `TpModelWorker`) owns the model, the KV memory and
+every request's sampling state (logit bias, penalty counts, grammar matcher,
+RNG, n-gram history), and the engine side owns the scheduler, the
+incremental detokenizers and the finish checks.
+
+Overlap scheduling (`EngineConfig::overlap`) moves the runner to its own
+thread. Each step launches the next pass and then waits for the previous
+one, so scheduling and detokenizing overlap the forward pass, as in
+`event_loop_overlap`. Decode rows planned before their input is known
+carry no token and the runner fills in the last token it sampled for that
+request. Finish checks run one step late, so a finished request may get one
+wasted pass, as in SGLang. A request retracted while a pass holding a token
+for it is in flight drops that token, and the runner rolls it back out of
+the grammar and penalty state, because the request resamples that position
+after it is re-prefilled.
+
+N-gram speculative decoding (`EngineConfig::speculative`) proposes up to
+`k` tokens by looking up the sequence's last 1..4 tokens earlier in the
+same sequence (prompt lookup). The scheduler gives each decode row `1 + k`
+slots; the runner computes the input and drafts in one row with
+`Logits::All`, then samples position by position and accepts a draft while
+the sampled token equals it. For greedy decoding that is exact; for
+sampling it is rejection sampling against a one-token draft distribution,
+so the output distribution is unchanged. The accepted drafts and the bonus
+token go to `on_verify`, which frees the rejected drafts' slots. It is not
+combined with overlap.
+
+Text: each token goes through `IncrementalDetokenizer::step`; stop strings
+are searched in the new text plus the longest stop's length before it, and
+streamed text holds back any tail that could begin a stop string, so a
+stop string never reaches the client. A stop token is trimmed unless
+`no_stop_trim`. Tests check that overlap, chunked prefill, mixed chunks,
+speculation and retraction under a small KV pool all give the same greedy
+tokens as the plain loop, and that seeded sampling is reproducible.
+
+Found while building it: the scheduler matched the whole prompt against
+the prefix cache, so a prompt that was entirely cached had nothing left to
+compute and no logits for its first token. It now matches all but the last
+token, as SGLang's `adjust_max_prefix_ids` does.
+
+## 8. Suggested next steps
+
+1. The OpenAI-compatible HTTP server on top of it.
+2. Benchmarks comparing the Rust radix cache with the Python one on
    shared-prefix workloads.

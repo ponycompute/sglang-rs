@@ -1,0 +1,22 @@
+[package]
+name = "sglang-engine"
+description = "Engine loop for sglang-rs: scheduler, model runner, sampling, grammar and detokenizer together"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["llguidance"]
+llguidance = ["sglang-grammar/llguidance"]
+
+[dependencies]
+sglang-radix-cache = { path = "../radix-cache" }
+sglang-scheduler = { path = "../scheduler" }
+sglang-tokenizer = { path = "../tokenizer" }
+sglang-grammar = { path = "../grammar", default-features = false }
+sglang-sampling = { path = "../sampling" }
+sglang-model = { path = "../model" }
+
+[dev-dependencies]
+serde_json = "1"

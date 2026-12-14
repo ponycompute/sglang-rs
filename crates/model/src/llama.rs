@@ -350,6 +350,7 @@ impl Llama {
         for r in rows {
             let n = r.tokens.len();
             let take = match r.logits {
+                _ if n == 0 => None,
                 Logits::None => None,
                 Logits::Last => Some((off + n - 1, 1)),
                 Logits::All => Some((off, n)),

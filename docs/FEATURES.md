@@ -44,7 +44,7 @@ tests use small randomly initialised models.
 | Decode batching / mixed batches | `managers/schedule_batch.py`, `scheduler.py` (`get_next_batch_to_run`, `--enable-mixed-chunk`) | `lib.rs` (`schedule`, `ForwardBatch`) | done |
 | Max running requests | `--max-running-requests` | `lib.rs` | done |
 | Priority scheduling and preemption | `prefill_admission.py` (`preempt_to_schedule`), `schedule_policies/` | `policy.rs`, `lib.rs` (`preempt_for`) | done |
-| Overlap scheduling (CPU/GPU pipelining) | `managers/overlap_*`, `tp_worker` | scheduler side: `lib.rs` (`DecodeRow::input` = future token); engine loop pending | in progress |
+| Overlap scheduling (CPU/GPU pipelining) | `managers/overlap_*`, `tp_worker` | scheduler: `DecodeRow::input` = future token; engine: runner thread one pass ahead (`EngineConfig::overlap`), stale tokens of retracted requests rolled back | done |
 | Bounded LPM, dynamic chunk sizing | `schedule_policies/bounded_lpm.py` | | not started |
 | PD disaggregation | `disaggregation/` | | needs GPU |
 | Data / tensor / pipeline / expert parallelism | `managers/data_parallel_*`, `distributed/` | | needs GPU |
@@ -65,7 +65,8 @@ tests use small randomly initialised models.
 | Structured output: EBNF, structural tags | `constrained/xgrammar_backend.py`, `llguidance_backend.py` | llguidance backend; GBNF converted to Lark; legacy structural tags (`structures` + `triggers`) built as a Lark grammar | done |
 | Grammar rollback, speculative accept, jump-forward | `base_grammar_backend.py`, `jump_forward` in outlines backend | `Grammar::rollback`, `try_accept_tokens`, `jump_forward` + `jump_and_retokenize` | done |
 | xgrammar backend | `constrained/xgrammar_backend.py` | C++ library, not ported; the other two backends cover the same inputs | not started |
-| Speculative decoding (EAGLE, n-gram, standalone draft) | `speculative/` | scheduler hooks: draft slots per decode row, `on_verify`; drafters pending | in progress |
+| Speculative decoding: n-gram | `speculative/ngram_*` | `crates/engine/src/ngram.rs` (prompt-lookup drafts), verify rows with `Logits::All`, lossless accept rule, `on_verify` frees rejected slots | done |
+| Speculative decoding: EAGLE, standalone draft model | `speculative/eagle_*`, `standalone_*` | | not started |
 | Text watermarking | `sampling/watermarking/` | | not started |
 | Deterministic inference | `--enable-deterministic-inference` | | not started |
 
@@ -100,6 +101,7 @@ tests use small randomly initialised models.
 | Tool / function calling parsers | `function_call/` | | not started |
 | Reasoning content parser | `parser/` | | not started |
 | Responses API, Anthropic / Ollama / Cohere APIs | `entrypoints/*` | | not started |
-| Offline engine API | `entrypoints/engine.py` | | not started |
+| Offline engine API | `entrypoints/engine.py` | `sglang-engine`: `Engine::{add_request, step, generate, abort}` | done |
+| Request abort | `managers/scheduler.py` (`abort_request`) | `Scheduler::abort`, `Engine::abort` | done |
 | Prometheus metrics | `metrics/` | | not started |
 | Frontend language (`sgl.gen`, `fork`, ...) | `python/sglang/lang/` | | not started |

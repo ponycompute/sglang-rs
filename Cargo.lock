@@ -1496,6 +1496,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "sglang-engine"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sglang-grammar",
+ "sglang-model",
+ "sglang-radix-cache",
+ "sglang-sampling",
+ "sglang-scheduler",
+ "sglang-tokenizer",
+]
+
+[[package]]
 name = "sglang-grammar"
 version = "0.1.0"
 dependencies = [

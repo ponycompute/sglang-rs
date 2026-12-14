@@ -54,6 +54,13 @@ impl Request {
         self.input_ids.len() - self.prefix_len()
     }
 
+    /// The tokens a cached prefix may cover: all but the last, which must be
+    /// computed to get the logits for the first output (SGLang:
+    /// `adjust_max_prefix_ids`).
+    pub fn prefix_match_key(&self) -> &[Token] {
+        &self.input_ids[..self.input_ids.len().saturating_sub(1)]
+    }
+
     /// Tokens generated before the last retraction, now part of `input_ids`.
     pub fn prior_output_ids(&self) -> &[Token] {
         &self.input_ids[self.origin_input_len..]

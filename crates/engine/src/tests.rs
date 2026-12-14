@@ -1,0 +1,401 @@
+use super::*;
+use sglang_model::{Device, ModelConfig};
+use sglang_tokenizer::testing::test_tokenizer;
+
+fn engine_with(cfg: impl FnOnce(&mut EngineConfig)) -> Engine {
+    let tok = Arc::new(test_tokenizer());
+    let mcfg = ModelConfig::tiny(tok.vocab_size());
+    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let mut c = EngineConfig::new(512);
+    c.scheduler.new_token_ratio = None;
+    cfg(&mut c);
+    Engine::new(model, tok, c).unwrap()
+}
+
+fn greedy(max: usize) -> SamplingParams {
+    SamplingParams {
+        temperature: 0.0,
+        max_new_tokens: Some(max),
+        ignore_eos: true,
+        ..Default::default()
+    }
+}
+
+fn req(engine: &Engine, prompt: &str, params: SamplingParams) -> GenerateRequest {
+    GenerateRequest {
+        input_ids: engine.tokenizer().encode(prompt, false).unwrap(),
+        sampling_params: params,
+        ..Default::default()
+    }
+}
+
+const PROMPTS: [&str; 4] = [
+    "hello world, the cat sat on the mat",
+    "the the the hello",
+    "abc abc abc abc abc",
+    "hello world",
+];
+
+fn run(cfg: impl FnOnce(&mut EngineConfig), params: SamplingParams) -> Vec<Completion> {
+    let mut e = engine_with(cfg);
+    let reqs = PROMPTS.iter().map(|p| req(&e, p, params.clone())).collect();
+    e.generate(reqs).unwrap()
+}
+
+fn ids(c: &[Completion]) -> Vec<Vec<u32>> {
+    c.iter().map(|c| c.token_ids.clone()).collect()
+}
+
+#[test]
+fn greedy_generation_is_deterministic_and_reports_length() {
+    let a = run(|_| {}, greedy(12));
+    let b = run(|_| {}, greedy(12));
+    assert_eq!(ids(&a), ids(&b));
+    for c in &a {
+        assert_eq!(c.token_ids.len(), 12);
+        assert_eq!(c.finish_reason, FinishReason::Length(12));
+    }
+}
+
+#[test]
+fn text_is_the_detokenized_output() {
+    let mut e = engine_with(|_| {});
+    let r = req(&e, "hello", greedy(10));
+    let c = e.generate(vec![r]).unwrap().remove(0);
+    let tok = test_tokenizer();
+    assert_eq!(c.text, tok.decode(&c.token_ids, true).unwrap());
+}
+
+#[test]
+fn overlap_gives_the_same_tokens() {
+    let plain = run(|_| {}, greedy(10));
+    let overlap = run(|c| c.overlap = true, greedy(10));
+    assert_eq!(ids(&plain), ids(&overlap));
+}
+
+#[test]
+fn chunked_prefill_and_mixed_chunk_give_the_same_tokens() {
+    let plain = run(|_| {}, greedy(10));
+    let chunked = run(
+        |c| {
+            c.scheduler.chunked_prefill_size = Some(5);
+            c.scheduler.enable_mixed_chunk = true;
+        },
+        greedy(10),
+    );
+    assert_eq!(ids(&plain), ids(&chunked));
+    let both = run(
+        |c| {
+            c.scheduler.chunked_prefill_size = Some(5);
+            c.scheduler.enable_mixed_chunk = true;
+            c.overlap = true;
+        },
+        greedy(10),
+    );
+    assert_eq!(ids(&plain), ids(&both));
+}
+
+#[test]
+fn ngram_speculation_gives_the_same_greedy_tokens() {
+    let plain = run(|_| {}, greedy(24));
+    let mut e = engine_with(|c| c.speculative = Some(NgramConfig::default()));
+    let reqs = PROMPTS.iter().map(|p| req(&e, p, greedy(24))).collect();
+    let spec = e.generate(reqs).unwrap();
+    assert_eq!(ids(&plain), ids(&spec));
+    let s = e.stats();
+    assert!(s.spec_drafts > 0, "{s:?}");
+    // Fewer passes than tokens when drafts are accepted.
+    assert!(s.spec_accepted <= s.spec_drafts);
+    eprintln!("ngram stats: {s:?}");
+}
+
+#[test]
+fn seeded_sampling_is_reproducible_across_loops() {
+    let params = SamplingParams {
+        temperature: 0.8,
+        top_p: 0.9,
+        top_k: 50,
+        sampling_seed: Some(42),
+        max_new_tokens: Some(10),
+        ignore_eos: true,
+        ..Default::default()
+    };
+    let a = run(|_| {}, params.clone());
+    let b = run(|c| c.overlap = true, params.clone());
+    assert_eq!(ids(&a), ids(&b));
+    let greedy_ids = ids(&run(|_| {}, greedy(10)));
+    assert_ne!(ids(&a), greedy_ids);
+}
+
+#[test]
+fn retraction_under_memory_pressure_keeps_outputs() {
+    // A pool too small for every request at once: requests are retracted
+    // and re-prefilled, and still produce what they produce alone.
+    let alone: Vec<Vec<u32>> = PROMPTS
+        .iter()
+        .map(|p| {
+            let mut e = engine_with(|_| {});
+            let r = req(&e, p, greedy(30));
+            e.generate(vec![r]).unwrap().remove(0).token_ids
+        })
+        .collect();
+    for overlap in [false, true] {
+        let mut e = engine_with(|c| {
+            c.scheduler.kv_capacity = 90;
+            c.scheduler.new_token_ratio = Some(sglang_scheduler::NewTokenRatioConfig {
+                init: 0.05,
+                ..Default::default()
+            });
+            c.overlap = overlap;
+        });
+        let reqs = PROMPTS.iter().map(|p| req(&e, p, greedy(30))).collect();
+        let got = e.generate(reqs).unwrap();
+        assert!(
+            e.stats().retractions > 0,
+            "overlap {overlap}: {:?}",
+            e.stats()
+        );
+        assert_eq!(ids(&got), alone, "overlap {overlap}");
+    }
+}
+
+#[test]
+fn regex_constraint_is_followed() {
+    for overlap in [false, true] {
+        let mut e = engine_with(|c| c.overlap = overlap);
+        let params = SamplingParams {
+            temperature: 1.0,
+            sampling_seed: Some(3),
+            max_new_tokens: Some(40),
+            regex: Some("(yes|no), [0-9]{2,3}".into()),
+            ..Default::default()
+        };
+        let r = req(&e, "answer:", params);
+        let c = e.generate(vec![r]).unwrap().remove(0);
+        let re = regex_lite(&c.text);
+        assert!(re, "{:?}", c.text);
+        assert!(
+            matches!(c.finish_reason, FinishReason::StopToken(_)),
+            "{:?}",
+            c.finish_reason
+        );
+    }
+}
+
+fn regex_lite(s: &str) -> bool {
+    let Some((word, num)) = s.split_once(", ") else {
+        return false;
+    };
+    (word == "yes" || word == "no")
+        && (2..=3).contains(&num.len())
+        && num.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[test]
+fn json_schema_constraint_gives_valid_json() {
+    let mut e = engine_with(|_| {});
+    let schema = r#"{"type":"object","properties":{"name":{"type":"string","maxLength":6},"ok":{"type":"boolean"}},"required":["name","ok"],"additionalProperties":false}"#;
+    let params = SamplingParams {
+        sampling_seed: Some(9),
+        max_new_tokens: Some(300),
+        json_schema: Some(schema.into()),
+        ..Default::default()
+    };
+    let r = req(&e, "json:", params);
+    let c = e.generate(vec![r]).unwrap().remove(0);
+    assert!(
+        matches!(c.finish_reason, FinishReason::StopToken(_)),
+        "{c:?}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&c.text).expect(&c.text);
+    assert!(
+        v["name"].as_str().unwrap().chars().count() <= 6,
+        "{}",
+        c.text
+    );
+    assert!(v["ok"].is_boolean(), "{}", c.text);
+}
+
+#[test]
+fn choice_constraint_picks_one_choice() {
+    let mut e = engine_with(|_| {});
+    let choices = vec!["red".to_string(), "green".into(), "blue".into()];
+    let mut r = req(
+        &e,
+        "color:",
+        SamplingParams {
+            sampling_seed: Some(1),
+            ..Default::default()
+        },
+    );
+    r.constraint = Some(GrammarSpec::Choice(choices.clone()));
+    let c = e.generate(vec![r]).unwrap().remove(0);
+    assert!(choices.contains(&c.text), "{:?}", c.text);
+}
+
+#[test]
+fn stop_string_cuts_the_output() {
+    let mut e = engine_with(|_| {});
+    let full = e
+        .generate(vec![req(&e, "hello world", greedy(20))])
+        .unwrap()
+        .remove(0);
+    // Stop on a piece from the middle of the greedy text.
+    let chars: Vec<char> = full.text.chars().collect();
+    assert!(chars.len() >= 8, "{:?}", full.text);
+    let stop: String = chars[4..6].iter().collect();
+    let expected_prefix = &full.text[..full.text.find(&stop).unwrap()];
+    for no_stop_trim in [false, true] {
+        let params = SamplingParams {
+            stop: Some(sglang_sampling::OneOrMany::One(stop.clone())),
+            no_stop_trim,
+            ..greedy(20)
+        };
+        let mut e = engine_with(|_| {});
+        let r = req(&e, "hello world", params);
+        let c = e.generate(vec![r]).unwrap().remove(0);
+        assert_eq!(c.finish_reason, FinishReason::StopString(stop.clone()));
+        if no_stop_trim {
+            assert_eq!(c.text, format!("{expected_prefix}{stop}"));
+        } else {
+            assert_eq!(c.text, expected_prefix);
+        }
+    }
+}
+
+#[test]
+fn streamed_text_never_shows_a_stop_string() {
+    let mut e = engine_with(|_| {});
+    let full = e
+        .generate(vec![req(&e, "abc abc", greedy(20))])
+        .unwrap()
+        .remove(0);
+    let chars: Vec<char> = full.text.chars().collect();
+    let stop: String = chars[5..8].iter().collect();
+    let params = SamplingParams {
+        stop: Some(sglang_sampling::OneOrMany::One(stop.clone())),
+        ..greedy(20)
+    };
+    let mut e = engine_with(|_| {});
+    let rid = e.add_request(req(&e, "abc abc", params)).unwrap();
+    let mut streamed = String::new();
+    while e.has_work() {
+        for o in e.step().unwrap() {
+            assert_eq!(o.rid, rid);
+            streamed.push_str(&o.text);
+            assert!(!streamed.contains(&stop), "{streamed:?}");
+        }
+    }
+    assert_eq!(streamed, &full.text[..full.text.find(&stop).unwrap()]);
+}
+
+#[test]
+fn eos_stops_and_is_trimmed() {
+    // A large bias on EOS makes it the first token.
+    let mut e = engine_with(|_| {});
+    let eos = e.eos_token_ids()[0];
+    let mut bias = std::collections::HashMap::new();
+    bias.insert(eos.to_string(), 1000.0);
+    let params = SamplingParams {
+        temperature: 0.0,
+        logit_bias: Some(bias.clone()),
+        ..Default::default()
+    };
+    let c = e.generate(vec![req(&e, "hi", params)]).unwrap().remove(0);
+    assert_eq!(c.finish_reason, FinishReason::StopToken(eos));
+    assert_eq!(c.token_ids, vec![eos]);
+    assert_eq!(c.text, "");
+    // min_new_tokens holds EOS back.
+    let params = SamplingParams {
+        temperature: 0.0,
+        logit_bias: Some(bias),
+        min_new_tokens: 3,
+        ..Default::default()
+    };
+    let c = e.generate(vec![req(&e, "hi", params)]).unwrap().remove(0);
+    assert_eq!(c.token_ids.len(), 4);
+}
+
+#[test]
+fn logprobs_are_returned() {
+    let mut e = engine_with(|_| {});
+    let mut r = req(&e, "hello", greedy(5));
+    r.return_logprob = true;
+    r.top_logprobs_num = 3;
+    let c = e.generate(vec![r]).unwrap().remove(0);
+    assert_eq!(c.logprobs.len(), 5);
+    for (lp, &t) in c.logprobs.iter().zip(&c.token_ids) {
+        assert_eq!(lp.token, t);
+        assert!(lp.logprob <= 0.0);
+        assert_eq!(lp.top_logprobs.len(), 3);
+        // Greedy: the chosen token is the most likely one.
+        assert_eq!(lp.top_logprobs[0].0, t);
+    }
+}
+
+#[test]
+fn prefix_cache_is_reported() {
+    let mut e = engine_with(|_| {});
+    let a = req(&e, "the cat sat on the mat and then", greedy(4));
+    let b = req(&e, "the cat sat on the mat and then it slept", greedy(4));
+    let first = e.generate(vec![a]).unwrap().remove(0);
+    assert_eq!(first.cached_tokens, 0);
+    let second = e.generate(vec![b]).unwrap().remove(0);
+    assert!(second.cached_tokens > 0, "{second:?}");
+    assert!(e.stats().cached_tokens > 0);
+}
+
+#[test]
+fn abort_ends_a_request() {
+    let mut e = engine_with(|_| {});
+    let rid = e.add_request(req(&e, "hello", greedy(50))).unwrap();
+    e.step().unwrap();
+    let out = e.abort(rid).unwrap();
+    assert!(matches!(out.finish_reason, Some(FinishReason::Abort(_))));
+    assert!(!e.has_work());
+    assert!(e.abort(rid).is_none());
+}
+
+#[test]
+fn bad_requests_are_refused() {
+    let mut e = engine_with(|c| c.context_length = Some(16));
+    assert!(e.add_request(GenerateRequest::default()).is_err());
+    let long = req(
+        &e,
+        "this prompt is much longer than sixteen tokens",
+        greedy(1),
+    );
+    assert!(e.add_request(long).is_err());
+    let bad = SamplingParams {
+        top_p: 2.0,
+        ..Default::default()
+    };
+    assert!(e.add_request(req(&e, "hi", bad)).is_err());
+    let grammar = SamplingParams {
+        regex: Some("(".into()),
+        ..Default::default()
+    };
+    assert!(e.add_request(req(&e, "hi", grammar)).is_err());
+    // Output is clipped to the context window.
+    let r = req(
+        &e,
+        "hello",
+        SamplingParams {
+            max_new_tokens: None,
+            ..greedy(1)
+        },
+    );
+    let n = r.input_ids.len();
+    let c = e.generate(vec![r]).unwrap().remove(0);
+    assert_eq!(c.token_ids.len(), 16 - n);
+}
+
+#[test]
+fn speculation_refuses_overlap() {
+    let tok = Arc::new(test_tokenizer());
+    let model = Llama::random(&ModelConfig::tiny(tok.vocab_size()), 1, &Device::Cpu).unwrap();
+    let mut c = EngineConfig::new(64);
+    c.overlap = true;
+    c.speculative = Some(NgramConfig::default());
+    assert!(Engine::new(model, tok, c).is_err());
+}

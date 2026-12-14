@@ -122,9 +122,9 @@ fn compute_prefix_matches(waiting: &mut [Request], cache: &mut RadixCache) -> Ha
     let mut in_queue = RadixCache::new(1);
     let mut deprioritized = HashSet::new();
     for r in waiting.iter_mut() {
-        r.set_match(cache.match_prefix(&r.input_ids));
+        r.set_match(cache.match_prefix(r.prefix_match_key()));
         if r.prefix_len() <= IN_BATCH_CHECK_THRESHOLD {
-            let shared = in_queue.match_prefix(&r.input_ids).prefix_len();
+            let shared = in_queue.match_prefix(r.prefix_match_key()).prefix_len();
             if shared >= IN_BATCH_DEPRIORITIZE_THRESHOLD {
                 deprioritized.insert(r.rid);
             } else {

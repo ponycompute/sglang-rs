@@ -695,6 +695,33 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Drops `rid` wherever it is: waiting, between chunks or running. Its
+    /// own KV slots are freed without caching (SGLang: `abort_request`).
+    /// Returns false for an unknown request.
+    pub fn abort(&mut self, rid: u64) -> bool {
+        if let Some(i) = self.waiting.iter().position(|r| r.rid == rid) {
+            self.waiting.remove(i);
+            return true;
+        }
+        if self.chunked.as_ref().is_some_and(|c| c.req.rid == rid) {
+            let c = self.chunked.take().expect("checked");
+            self.release_unfinished(c);
+            return true;
+        }
+        match self.running.remove(&rid) {
+            Some(r) => {
+                self.release_unfinished(r);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// True when `rid` is waiting (never admitted, or retracted).
+    pub fn is_waiting(&self, rid: u64) -> bool {
+        self.waiting.iter().any(|r| r.rid == rid)
+    }
+
     /// The KV slots of `rid`'s sequence so far, for a model runner.
     pub fn kv_indices(&self, rid: u64) -> Option<&[KvIndex]> {
         self.running
@@ -743,7 +770,7 @@ impl Scheduler {
             || waiting.len() > policy::PREFIX_MATCH_MAX_QUEUE
         {
             for r in waiting.iter_mut() {
-                r.set_match(self.cache.match_prefix(&r.input_ids));
+                r.set_match(self.cache.match_prefix(r.prefix_match_key()));
             }
         }
         let mut queue = waiting.into_iter();

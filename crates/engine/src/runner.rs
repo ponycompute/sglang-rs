@@ -1,0 +1,277 @@
+//! The model side of the engine (SGLang's `TpModelWorker`): runs forward
+//! passes and samples, owning each request's sampling state (penalties,
+//! grammar, RNG). It runs on the engine's thread, or on a thread of its own
+//! with overlap scheduling, where passes arrive one ahead of their results.
+
+use std::collections::HashMap;
+
+use sglang_grammar::{Grammar, TokenBitmask};
+use sglang_model::{KvPool, Llama, Logits, RowInput};
+use sglang_sampling::{apply_logit_bias, sample, PenaltyState, SamplingParams, SplitMix64};
+
+use crate::ngram::{self, NgramConfig};
+
+/// What a new request brings to the runner.
+pub(crate) struct SamplerInit {
+    pub params: SamplingParams,
+    pub stop_tokens: Vec<u32>,
+    pub grammar: Option<Box<dyn Grammar>>,
+    pub rng: SplitMix64,
+    pub top_logprobs: usize,
+    pub prompt: Vec<u32>,
+}
+
+struct SamplerState {
+    params: SamplingParams,
+    bias: Vec<(u32, f32)>,
+    stop_tokens: Vec<u32>,
+    penalties: PenaltyState,
+    grammar: Option<Box<dyn Grammar>>,
+    mask: Option<TokenBitmask>,
+    rng: SplitMix64,
+    top_logprobs: usize,
+    /// Prompt and accepted outputs, for n-gram drafts.
+    history: Vec<u32>,
+    /// The grammar rejected a sampled token; the engine aborts the request.
+    failed: bool,
+}
+
+/// One row of a pass, as the runner receives it.
+#[derive(Debug, Clone)]
+pub(crate) struct RowPlan {
+    pub rid: u64,
+    pub start: usize,
+    /// For a decode row, one token, or empty when the input is the token
+    /// sampled for this request by the previous pass (overlap).
+    pub tokens: Vec<u32>,
+    pub kv_indices: Vec<usize>,
+    pub kind: RowKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowKind {
+    /// Prompt tokens; sample after the last one when `sample` is set.
+    Extend { sample: bool },
+    /// One new token per request.
+    Decode,
+    /// The input token plus up to `max_drafts` n-gram drafts, verified.
+    Verify { max_drafts: usize },
+}
+
+/// A token the runner sampled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampledToken {
+    pub token: u32,
+    pub logprob: f32,
+    pub top_logprobs: Vec<(u32, f32)>,
+}
+
+/// What one row of a pass produced.
+#[derive(Debug, Clone)]
+pub(crate) struct RowResult {
+    pub rid: u64,
+    /// Empty for a non-final prefill chunk; one token for an extend or
+    /// decode row; the accepted drafts and the bonus token for a verify row.
+    pub tokens: Vec<SampledToken>,
+    /// Drafts proposed in a verify row.
+    pub drafts: usize,
+    /// The grammar rejected the sampled token.
+    pub grammar_failed: bool,
+}
+
+pub(crate) enum RunnerMsg {
+    Add(u64, Box<SamplerInit>),
+    Run(Vec<RowPlan>),
+    /// Forget tokens the engine dropped (sampled for a request that was
+    /// retracted while the pass was in flight).
+    Rollback(u64, Vec<u32>),
+    Free(u64),
+}
+
+pub(crate) struct Runner {
+    model: Llama,
+    kv: KvPool,
+    samplers: HashMap<u64, SamplerState>,
+    /// The last token sampled per request: the input of a decode row planned
+    /// before that token was known.
+    last_token: HashMap<u64, u32>,
+    ngram: NgramConfig,
+    mask_vocab: usize,
+}
+
+impl Runner {
+    pub fn new(model: Llama, kv_capacity: usize, ngram: NgramConfig, mask_vocab: usize) -> Self {
+        let kv = model.new_kv_pool(kv_capacity);
+        Runner {
+            model,
+            kv,
+            samplers: HashMap::new(),
+            last_token: HashMap::new(),
+            ngram,
+            mask_vocab,
+        }
+    }
+
+    /// Handles one message; a `Run` returns its results.
+    pub fn handle(&mut self, msg: RunnerMsg) -> Option<Result<Vec<RowResult>, String>> {
+        match msg {
+            RunnerMsg::Add(rid, init) => {
+                let init = *init;
+                let mask = init
+                    .grammar
+                    .as_ref()
+                    .map(|_| TokenBitmask::new(self.mask_vocab));
+                self.samplers.insert(
+                    rid,
+                    SamplerState {
+                        bias: init.params.logit_bias_ids(),
+                        params: init.params,
+                        stop_tokens: init.stop_tokens,
+                        penalties: PenaltyState::new(),
+                        grammar: init.grammar,
+                        mask,
+                        rng: init.rng,
+                        top_logprobs: init.top_logprobs,
+                        history: init.prompt,
+                        failed: false,
+                    },
+                );
+                None
+            }
+            RunnerMsg::Run(rows) => Some(self.run(rows)),
+            RunnerMsg::Rollback(rid, tokens) => {
+                if let Some(s) = self.samplers.get_mut(&rid) {
+                    if let Some(g) = s.grammar.as_mut() {
+                        g.rollback(tokens.len());
+                    }
+                    for &t in tokens.iter().rev() {
+                        s.penalties.remove(t);
+                        if s.history.last() == Some(&t) {
+                            s.history.pop();
+                        }
+                    }
+                }
+                None
+            }
+            RunnerMsg::Free(rid) => {
+                self.samplers.remove(&rid);
+                self.last_token.remove(&rid);
+                None
+            }
+        }
+    }
+
+    fn run(&mut self, mut rows: Vec<RowPlan>) -> Result<Vec<RowResult>, String> {
+        // Fill in future tokens and attach drafts.
+        let mut drafts = vec![0usize; rows.len()];
+        for (i, r) in rows.iter_mut().enumerate() {
+            if !matches!(r.kind, RowKind::Extend { .. }) && r.tokens.is_empty() {
+                let t = *self
+                    .last_token
+                    .get(&r.rid)
+                    .ok_or_else(|| format!("no token in flight for request {}", r.rid))?;
+                r.tokens.push(t);
+            }
+            if let RowKind::Verify { max_drafts } = r.kind {
+                let s = &self.samplers[&r.rid];
+                let mut cfg = self.ngram;
+                cfg.num_draft_tokens = max_drafts;
+                let d = ngram::propose(&s.history, &cfg);
+                drafts[i] = d.len();
+                r.tokens.extend(d);
+            }
+        }
+        let inputs: Vec<RowInput> = rows
+            .iter()
+            .map(|r| RowInput {
+                tokens: &r.tokens,
+                start: r.start,
+                kv_indices: &r.kv_indices[..r.start + r.tokens.len()],
+                logits: match r.kind {
+                    RowKind::Extend { sample: false } => Logits::None,
+                    RowKind::Extend { sample: true } | RowKind::Decode => Logits::Last,
+                    RowKind::Verify { .. } => Logits::All,
+                },
+            })
+            .collect();
+        let logits = self
+            .model
+            .forward(&inputs, &mut self.kv)
+            .map_err(|e| e.to_string())?;
+        let vocab = self.model.config().vocab_size;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for ((r, mut l), nd) in rows.iter().zip(logits).zip(drafts) {
+            let mut res = RowResult {
+                rid: r.rid,
+                tokens: Vec::new(),
+                drafts: nd,
+                grammar_failed: false,
+            };
+            let Some(s) = self.samplers.get_mut(&r.rid) else {
+                out.push(res);
+                continue;
+            };
+            match r.kind {
+                RowKind::Extend { sample: false } => {}
+                RowKind::Extend { sample: true } | RowKind::Decode => {
+                    if !s.failed {
+                        let t = s.sample_one(&mut l);
+                        res.tokens.push(t);
+                    }
+                }
+                RowKind::Verify { .. } => {
+                    // Draft i is accepted when the token sampled after the
+                    // tokens before it equals it: exact for greedy, and for
+                    // sampling the same as rejection sampling against a
+                    // one-token draft distribution.
+                    let draft = &r.tokens[1..];
+                    for j in 0..=nd {
+                        if s.failed {
+                            break;
+                        }
+                        let t = s.sample_one(&mut l[j * vocab..(j + 1) * vocab]);
+                        let tok = t.token;
+                        res.tokens.push(t);
+                        if j == nd || draft[j] != tok {
+                            break;
+                        }
+                    }
+                }
+            }
+            res.grammar_failed = s.failed;
+            if let Some(t) = res.tokens.last() {
+                self.last_token.insert(r.rid, t.token);
+            }
+            out.push(res);
+        }
+        Ok(out)
+    }
+}
+
+impl SamplerState {
+    /// Logit bias, penalties, grammar mask, then the draw; the token is
+    /// then fed to the grammar and the penalty counts.
+    fn sample_one(&mut self, logits: &mut [f32]) -> SampledToken {
+        apply_logit_bias(logits, &self.bias);
+        self.penalties
+            .apply(logits, &self.params, &self.stop_tokens);
+        if let (Some(g), Some(mask)) = (self.grammar.as_mut(), self.mask.as_mut()) {
+            g.fill_vocab_mask(mask);
+            mask.apply(logits);
+        }
+        let o = sample(logits, &self.params, &mut self.rng, self.top_logprobs);
+        if let Some(g) = self.grammar.as_mut() {
+            if g.accept_token(o.token).is_err() {
+                self.failed = true;
+            }
+        }
+        self.penalties.accumulate(o.token);
+        self.history.push(o.token);
+        SampledToken {
+            token: o.token,
+            logprob: o.logprob,
+            top_logprobs: o.top_logprobs,
+        }
+    }
+}

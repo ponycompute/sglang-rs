@@ -53,12 +53,12 @@ tests use small randomly initialised models.
 
 | Feature | SGLang module | sglang-rs | Status |
 |---|---|---|---|
-| temperature / top-k / top-p / min-p | `sampling/sampling_params.py`, `layers/sampler.py` | | not started |
-| frequency / presence / repetition penalties, min_new_tokens | `sampling/penalties.py` | | not started |
-| logit bias | `sampling/logit_bias.py` | | not started |
-| Stop strings / stop token ids / stop regex, ignore_eos | `sampling_params.py`, `stop_regex.py` | stop strings: `crates/tokenizer/src/stop.rs`; token ids, regex, ignore_eos pending | in progress |
+| temperature / top-k / top-p / min-p, greedy, `sampling_seed` | `sampling/sampling_params.py`, `layers/sampler.py` | `sglang-sampling`: `SamplingParams` (same JSON fields, `normalize`/`verify`), `sample` with sorted top-k → top-p → min-p truncation, seeded SplitMix64 | done |
+| frequency / presence / repetition penalties, min_new_tokens | `sampling/penalties.py` | `PenaltyState` (output token counts; additive and scaling penalties as in `_compute_logit_penalties`) | done |
+| logit bias | `sampling/logit_bias.py` | `apply_logit_bias`, keys checked in `verify` | done |
+| Stop strings / stop token ids / stop regex, ignore_eos | `sampling_params.py`, `stop_regex.py` | stop strings: `crates/tokenizer/src/stop.rs`; stop token ids, EOS, `ignore_eos`, length: `check_finish`; stop regex pending | partial |
 | `n > 1` parallel sampling | `sampling_params.py` | | not started |
-| Logprobs (top-k logprobs) | `layers/logits_processor.py` | | not started |
+| Logprobs (top-k logprobs) | `layers/logits_processor.py` | `SampleOutput::{logprob, top_logprobs}` from the temperature-scaled distribution; prompt logprobs pending | partial |
 | Custom logit processors | `sampling/custom_logit_processor.py` | | not started |
 | Structured output: regex | `constrained/` (xgrammar / outlines / llguidance) | `sglang-grammar`: own outlines-style DFA backend (`RegexIndex`, per-state token masks over a vocabulary trie) and llguidance backend | done |
 | Structured output: JSON schema, `json_object`, choices | `constrained/outlines_backend.py`, `llguidance_backend.py` | `json_schema::build_regex_from_schema` port (types, enum/const, required/optional, arrays, formats, anyOf/allOf, `$ref`), or llguidance's schema compiler | done |

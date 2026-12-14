@@ -11,6 +11,7 @@ policy logic, where Rust's ownership model fits well and no GPU is needed:
 | `sglang-radix-cache` | `srt/mem_cache/radix_cache.py` (RadixAttention prefix cache) | insert, longest-prefix match with node split, LRU eviction, ref-count locking, page size > 1 |
 | `sglang-scheduler` | `srt/managers/schedule_policies/`, `scheduler_components/prefill_admission.py`, `schedule_batch.py` | LPM / FCFS / LOF ranking, prefill admission with KV budgets, chunked prefill, retraction under memory pressure, new-token ratio, extend / decode / mixed forward batches, priority scheduling and preemption, overlap and speculative-decoding hooks |
 | `sglang-tokenizer` | `managers/tokenizer_manager.py`, `incremental_detokenize.py`, chat templates | Hugging Face tokenizers, incremental detokenizer, stop strings, Jinja chat templates |
+| `sglang-sampling` | `srt/sampling/`, `layers/sampler.py` | sampling params (same JSON), temperature / top-k / top-p / min-p, penalties, logit bias, seeds, logprobs, finish checks |
 | `sglang-grammar` | `srt/constrained/` | structured output: regex, JSON schema, `json_object`, choices (own DFA backend), EBNF and structural tags (llguidance), rollback, jump-forward |
 
 Model execution is out of scope for now. The plan is to reuse existing CUDA

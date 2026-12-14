@@ -831,6 +831,14 @@ name = "sglang-radix-cache"
 version = "0.1.0"
 
 [[package]]
+name = "sglang-sampling"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sglang-scheduler"
 version = "0.1.0"
 dependencies = [

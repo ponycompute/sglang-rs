@@ -299,7 +299,22 @@ structural tag) and caches the result, handing out copies.
   grammar wrapper (`reasoner_grammar_backend.py`, grammar starts after
   `</think>`), and batched mask kernels.
 
-## 5. Suggested next steps
+## 5. Sampling (`crates/sampling`)
+
+`SamplingParams` has SGLang's field names and defaults, so a `/generate`
+body deserializes as is; `normalize` turns temperature 0 into `top_k = 1`
+and `top_k = -1` into "all", and `verify` has SGLang's range checks and
+messages. Per step and per request: `apply_logit_bias`, then
+`PenaltyState::apply` (frequency and presence subtract `f * count + p`
+for generated tokens, repetition divides positive logits and multiplies
+negative ones, `min_new_tokens` puts -inf on EOS and stop ids), then the
+grammar mask, then `sample`. Greedy is argmax; otherwise the probabilities
+at the request's temperature are sorted and cut by top-k, then top-p (a
+token is dropped when the mass before it already exceeds `top_p`), then
+min-p, and one token is drawn with a seeded SplitMix64. Logprobs come from
+the temperature-scaled distribution before truncation.
+
+## 6. Suggested next steps
 
 1. A decode loop: a `ScheduleBatch`-like struct that mixes prefill and decode
    and a `ModelRunner` trait the scheduler calls.

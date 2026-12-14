@@ -22,6 +22,7 @@ fn sched_chunked(
         priority: None,
         enable_mixed_chunk: false,
         speculative_num_draft_tokens: 0,
+        eviction_policy: EvictionPolicy::Lru,
     })
 }
 
@@ -401,6 +402,7 @@ fn sched_ratio(kv: usize, max_prefill: usize) -> Scheduler {
         priority: None,
         enable_mixed_chunk: false,
         speculative_num_draft_tokens: 0,
+        eviction_policy: EvictionPolicy::Lru,
     })
 }
 

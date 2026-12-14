@@ -44,6 +44,71 @@ struct Node {
     lock_ref: u32,
     last_access: u64,
     hit_count: u64,
+    /// Logical time of creation (FIFO / FILO eviction).
+    created: u64,
+    /// Highest request priority that inserted through this node.
+    priority: i64,
+}
+
+/// Which unlocked leaf [`RadixCache::evict`] removes first (SGLang's
+/// `--radix-eviction-policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EvictionPolicy {
+    /// Least recently used.
+    #[default]
+    Lru,
+    /// Fewest hits, then least recently used.
+    Lfu,
+    /// Oldest first.
+    Fifo,
+    /// Most recently used.
+    Mru,
+    /// Newest first.
+    Filo,
+    /// Lowest request priority, then least recently used.
+    Priority,
+    /// Segmented LRU: leaves hit fewer than `protected_threshold` times
+    /// (probationary) go before protected ones, each in LRU order.
+    Slru { protected_threshold: u64 },
+}
+
+impl EvictionPolicy {
+    /// Policy names as `--radix-eviction-policy` takes them.
+    pub const NAMES: &'static [&'static str] =
+        &["lru", "lfu", "fifo", "mru", "filo", "priority", "slru"];
+
+    /// Parses a policy name (case-insensitive). SLRU uses SGLang's default
+    /// threshold of 2.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_lowercase().as_str() {
+            "lru" => Self::Lru,
+            "lfu" => Self::Lfu,
+            "fifo" => Self::Fifo,
+            "mru" => Self::Mru,
+            "filo" => Self::Filo,
+            "priority" => Self::Priority,
+            "slru" => Self::Slru {
+                protected_threshold: 2,
+            },
+            _ => return None,
+        })
+    }
+
+    /// The eviction order key: smaller goes first.
+    fn key(self, n: &Node) -> (i64, i64) {
+        let t = n.last_access as i64;
+        match self {
+            Self::Lru => (0, t),
+            Self::Lfu => (n.hit_count as i64, t),
+            Self::Fifo => (0, n.created as i64),
+            Self::Mru => (0, -t),
+            Self::Filo => (0, -(n.created as i64)),
+            Self::Priority => (n.priority, t),
+            Self::Slru {
+                protected_threshold,
+            } => (i64::from(n.hit_count >= protected_threshold), t),
+        }
+    }
 }
 
 impl Node {
@@ -56,6 +121,8 @@ impl Node {
             lock_ref: 0,
             last_access: now,
             hit_count: 0,
+            created: now,
+            priority: 0,
         }
     }
 }
@@ -96,6 +163,9 @@ pub struct RadixCache {
     clock: u64,
     evictable_size: usize,
     protected_size: usize,
+    policy: EvictionPolicy,
+    /// Root nodes of `extra_key` namespaces.
+    ns_roots: HashMap<String, NodeId>,
 }
 
 impl Default for RadixCache {
@@ -109,7 +179,8 @@ impl RadixCache {
     /// `page_size` tokens; a trailing partial page is ignored.
     pub fn new(page_size: usize) -> Self {
         assert!(page_size >= 1, "page_size must be at least 1");
-        let root = Node::new(None, Vec::new(), Vec::new(), 0);
+        let mut root = Node::new(None, Vec::new(), Vec::new(), 0);
+        root.priority = i64::MIN;
         RadixCache {
             nodes: vec![Some(root)],
             free_ids: Vec::new(),
@@ -117,12 +188,39 @@ impl RadixCache {
             clock: 0,
             evictable_size: 0,
             protected_size: 0,
+            policy: EvictionPolicy::Lru,
+            ns_roots: HashMap::new(),
         }
+    }
+
+    /// Sets the eviction policy.
+    pub fn with_policy(mut self, policy: EvictionPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn policy(&self) -> EvictionPolicy {
+        self.policy
     }
 
     /// Drops every cached entry.
     pub fn reset(&mut self) {
-        *self = Self::new(self.page_size);
+        *self = Self::new(self.page_size).with_policy(self.policy);
+    }
+
+    /// The root of namespace `ns` (`None` is the default namespace).
+    pub fn root(&mut self, ns: Option<&str>) -> NodeId {
+        let Some(ns) = ns else {
+            return NodeId::ROOT;
+        };
+        if let Some(&id) = self.ns_roots.get(ns) {
+            return id;
+        }
+        let mut n = Node::new(None, Vec::new(), Vec::new(), self.clock);
+        n.priority = i64::MIN;
+        let id = self.alloc(n);
+        self.ns_roots.insert(ns.to_string(), id);
+        id
     }
 
     pub fn page_size(&self) -> usize {
@@ -169,11 +267,17 @@ impl RadixCache {
     /// Like SGLang, this may split a node when the match ends inside its
     /// segment, so the returned `last_node` covers exactly the match.
     pub fn match_prefix(&mut self, key: &[Token]) -> MatchResult {
+        self.match_prefix_in(None, key)
+    }
+
+    /// [`match_prefix`](Self::match_prefix) in namespace `ns`.
+    pub fn match_prefix_in(&mut self, ns: Option<&str>, key: &[Token]) -> MatchResult {
+        let root = self.root(ns);
         let key = self.page_aligned(key);
         let now = self.tick();
-        self.node_mut(NodeId::ROOT).last_access = now;
+        self.node_mut(root).last_access = now;
         let mut indices = Vec::new();
-        let mut node = NodeId::ROOT;
+        let mut node = root;
         let mut rest = key;
         while !rest.is_empty() {
             let Some(child) = self.child(node, rest) else {
@@ -202,13 +306,27 @@ impl RadixCache {
     /// Returns how many leading tokens were already cached. Their indices in
     /// `value` were not stored, so the caller should free them.
     pub fn insert(&mut self, key: &[Token], value: &[KvIndex]) -> InsertResult {
+        self.insert_in(None, key, value, 0)
+    }
+
+    /// [`insert`](Self::insert) in namespace `ns`, by a request of
+    /// `priority`: each node on the path keeps the highest priority that
+    /// inserted through it (for [`EvictionPolicy::Priority`]).
+    pub fn insert_in(
+        &mut self,
+        ns: Option<&str>,
+        key: &[Token],
+        value: &[KvIndex],
+        priority: i64,
+    ) -> InsertResult {
         assert_eq!(key.len(), value.len(), "key and value lengths differ");
+        let root = self.root(ns);
         let key = self.page_aligned(key);
         let mut value = &value[..key.len()];
         let now = self.tick();
-        self.node_mut(NodeId::ROOT).last_access = now;
+        self.node_mut(root).last_access = now;
 
-        let mut node = NodeId::ROOT;
+        let mut node = root;
         let mut rest = key;
         let mut prefix_len = 0;
         while !rest.is_empty() {
@@ -225,11 +343,17 @@ impl RadixCache {
             } else {
                 child
             };
-            self.node_mut(node).hit_count += 1;
+            let n = self.node_mut(node);
+            n.hit_count += 1;
+            n.priority = n.priority.max(priority);
         }
 
         if !rest.is_empty() {
-            let id = self.alloc(Node::new(Some(node), rest.to_vec(), value.to_vec(), now));
+            let mut new = Node::new(Some(node), rest.to_vec(), value.to_vec(), now);
+            // SGLang counts the insert that creates a node as its first hit.
+            new.hit_count = 1;
+            new.priority = priority;
+            let id = self.alloc(new);
             let first = self.first_page(rest).to_vec();
             self.node_mut(node).children.insert(first, id);
             self.evictable_size += rest.len();
@@ -246,7 +370,7 @@ impl RadixCache {
     pub fn inc_lock_ref(&mut self, node: NodeId) -> isize {
         let mut delta = 0isize;
         let mut cur = node;
-        while cur != NodeId::ROOT {
+        while !self.is_root(cur) {
             let len = self.node(cur).key.len();
             let n = self.node_mut(cur);
             let was_unlocked = n.lock_ref == 0;
@@ -267,7 +391,7 @@ impl RadixCache {
     pub fn dec_lock_ref(&mut self, node: NodeId) -> isize {
         let mut delta = 0isize;
         let mut cur = node;
-        while cur != NodeId::ROOT {
+        while !self.is_root(cur) {
             let len = self.node(cur).key.len();
             let n = self.node_mut(cur);
             assert!(n.lock_ref > 0, "dec_lock_ref on an unlocked node");
@@ -284,17 +408,19 @@ impl RadixCache {
         delta
     }
 
-    /// Evicts least-recently-used unlocked leaves until at least `num_tokens`
-    /// tokens are freed or nothing more can be evicted. Returns the freed KV
-    /// indices; the caller returns them to its pool.
+    /// Evicts unlocked leaves in the policy's order (least recently used
+    /// first by default) until at least `num_tokens` tokens are freed or
+    /// nothing more can be evicted. Returns the freed KV indices; the caller
+    /// returns them to its pool.
     pub fn evict(&mut self, num_tokens: usize) -> Vec<KvIndex> {
-        let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = self
+        let policy = self.policy;
+        let mut heap: BinaryHeap<Reverse<((i64, i64), NodeId)>> = self
             .nodes
             .iter()
             .enumerate()
             .filter_map(|(i, n)| n.as_ref().map(|n| (NodeId(i), n)))
             .filter(|(id, n)| self.is_evictable_leaf(*id, n))
-            .map(|(id, n)| Reverse((n.last_access, id)))
+            .map(|(id, n)| Reverse((policy.key(n), id)))
             .collect();
 
         let mut freed = Vec::new();
@@ -313,7 +439,7 @@ impl RadixCache {
 
             let p = self.node(parent);
             if self.is_evictable_leaf(parent, p) {
-                heap.push(Reverse((p.last_access, parent)));
+                heap.push(Reverse((policy.key(p), parent)));
             }
         }
         freed
@@ -323,7 +449,7 @@ impl RadixCache {
     pub fn path_indices(&self, node: NodeId) -> Vec<KvIndex> {
         let mut segments = Vec::new();
         let mut cur = node;
-        while cur != NodeId::ROOT {
+        while !self.is_root(cur) {
             let n = self.node(cur);
             segments.push(&n.value[..]);
             cur = n.parent.expect("non-root node has a parent");
@@ -342,8 +468,12 @@ impl RadixCache {
         for (i, n) in self.nodes.iter().enumerate() {
             let Some(n) = n else { continue };
             assert_eq!(n.key.len(), n.value.len(), "node {i}: key/value length");
-            if i == 0 {
-                assert!(n.key.is_empty() && n.parent.is_none(), "root shape");
+            if n.parent.is_none() {
+                assert!(n.key.is_empty(), "root shape");
+                assert!(
+                    i == 0 || self.ns_roots.values().any(|r| r.0 == i),
+                    "node {i}: orphan root"
+                );
             } else {
                 assert!(!n.key.is_empty(), "node {i}: empty key");
                 assert_eq!(
@@ -353,7 +483,7 @@ impl RadixCache {
                 );
                 let p = self.node(n.parent.expect("parent"));
                 assert_eq!(p.children.get(self.first_page(&n.key)), Some(&NodeId(i)));
-                assert!(p.lock_ref >= n.lock_ref || n.parent == Some(NodeId::ROOT));
+                assert!(p.lock_ref >= n.lock_ref || p.parent.is_none());
                 if n.lock_ref == 0 {
                     evictable += n.key.len();
                 } else {
@@ -415,15 +545,19 @@ impl RadixCache {
         common / self.page_size * self.page_size
     }
 
-    fn is_evictable_leaf(&self, id: NodeId, n: &Node) -> bool {
-        id != NodeId::ROOT && n.children.is_empty() && n.lock_ref == 0
+    fn is_evictable_leaf(&self, _id: NodeId, n: &Node) -> bool {
+        n.parent.is_some() && n.children.is_empty() && n.lock_ref == 0
+    }
+
+    fn is_root(&self, id: NodeId) -> bool {
+        self.node(id).parent.is_none()
     }
 
     /// Splits `child` at `at`: a new node takes the first `at` tokens and
     /// becomes `child`'s parent. Returns the new node.
     fn split(&mut self, child: NodeId, at: usize) -> NodeId {
         debug_assert!(at > 0 && at < self.node(child).key.len());
-        let (parent, prefix_key, prefix_val, lock_ref, hit_count, last_access) = {
+        let (parent, prefix_key, prefix_val, lock_ref, hit_count, last_access, created, priority) = {
             let c = self.node_mut(child);
             let suffix_key = c.key.split_off(at);
             let suffix_val = c.value.split_off(at);
@@ -436,12 +570,16 @@ impl RadixCache {
                 c.lock_ref,
                 c.hit_count,
                 c.last_access,
+                c.created,
+                c.priority,
             )
         };
         let first = self.first_page(&prefix_key).to_vec();
         let mut new_node = Node::new(Some(parent), prefix_key, prefix_val, last_access);
         new_node.lock_ref = lock_ref;
         new_node.hit_count = hit_count;
+        new_node.created = created;
+        new_node.priority = priority;
         let child_first = self.first_page(&self.node(child).key).to_vec();
         new_node.children.insert(child_first, child);
         let new_id = self.alloc(new_node);

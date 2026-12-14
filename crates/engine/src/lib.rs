@@ -84,6 +84,17 @@ pub struct GenerateRequest {
     /// With `return_logprob`, also return these tokens' logprobs at every
     /// sampled position (SGLang's `token_ids_logprob`, used by `/v1/score`).
     pub token_ids_logprob: Vec<u32>,
+    /// Prefix-cache namespace (SGLang's `extra_key` and `cache_salt`):
+    /// cached prefixes are shared only between requests with equal values.
+    pub extra_key: Option<String>,
+    pub cache_salt: Option<String>,
+}
+
+/// The radix-cache namespace of `extra_key` and `cache_salt`.
+fn cache_namespace(extra_key: &Option<String>, cache_salt: &Option<String>) -> Option<String> {
+    let k = extra_key.as_deref().filter(|k| !k.is_empty());
+    let s = cache_salt.as_deref().filter(|s| !s.is_empty());
+    (k.is_some() || s.is_some()).then(|| format!("{}\u{0}{}", k.unwrap_or(""), s.unwrap_or("")))
 }
 
 /// How an embedding is pooled from the final hidden states (SGLang's
@@ -571,6 +582,7 @@ impl Engine {
         self.clock += 1;
         let sreq = Request::new(rid, req.input_ids.clone(), max_new.max(1), self.clock)
             .with_priority(req.priority)
+            .with_extra_key(cache_namespace(&req.extra_key, &req.cache_salt))
             .with_max_prefix_len(match req.embed {
                 // Every position's hidden state is needed, so nothing comes
                 // from the cache.

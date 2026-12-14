@@ -58,6 +58,10 @@ struct Args {
     schedule_low_priority_values_first: bool,
     #[arg(long, default_value_t = 1)]
     page_size: usize,
+    /// Which cached prefix is evicted first: lru, lfu, fifo, mru, filo,
+    /// priority or slru.
+    #[arg(long, default_value = "lru", value_parser = clap::builder::PossibleValuesParser::new(sglang_scheduler::EvictionPolicy::NAMES))]
+    radix_eviction_policy: String,
     /// Only NGRAM runs here; EAGLE and draft models are not ported.
     #[arg(long)]
     speculative_algorithm: Option<String>,
@@ -176,6 +180,8 @@ fn main() -> Result<(), String> {
     sc.enable_mixed_chunk = a.enable_mixed_chunk;
     sc.max_running_requests = a.max_running_requests;
     sc.page_size = a.page_size;
+    sc.eviction_policy = sglang_scheduler::EvictionPolicy::from_name(&a.radix_eviction_policy)
+        .ok_or("unknown radix eviction policy")?;
     if a.enable_priority_scheduling {
         sc.priority = Some(PriorityConfig {
             low_values_first: a.schedule_low_priority_values_first,
@@ -234,6 +240,7 @@ fn main() -> Result<(), String> {
         "embedding_pooling": a.embedding_pooling,
         "enable_metrics": a.enable_metrics,
         "page_size": a.page_size,
+        "radix_eviction_policy": a.radix_eviction_policy,
         "device": a.device,
     });
 

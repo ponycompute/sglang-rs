@@ -22,8 +22,8 @@ tests use small randomly initialised models.
 | RadixAttention prefix cache | `mem_cache/radix_cache.py` | `crates/radix-cache` | done |
 | Paged KV (page size > 1) | `mem_cache/radix_cache.py` | `crates/radix-cache` | done |
 | LRU eviction | `mem_cache/evict_policy.py` | `crates/radix-cache` | done |
-| Other eviction policies (LFU, priority, FIFO) | `mem_cache/evict_policy.py` | | not started |
-| `extra_key` namespaces (LoRA / salt isolation) | `mem_cache/radix_cache.py` | | not started |
+| Other eviction policies (LFU, priority, FIFO) | `mem_cache/evict_policy.py` | `EvictionPolicy` in `crates/radix-cache`, `--radix-eviction-policy`: `lru`, `lfu`, `fifo`, `mru`, `filo`, `priority` (highest request priority that inserted through a node, kept across splits), `slru` (threshold 2). The insert that creates a node counts as its first hit, as in SGLang. Not ported: `tlru`, `state_cost` and `joint_lru` (they need the hybrid and Mamba caches), and the extra prompt-boundary split SGLang makes for priority eviction | partial |
+| `extra_key` namespaces (LoRA / salt isolation) | `mem_cache/radix_cache.py` | One root node per namespace in the same arena (`RadixCache::{match_prefix_in, insert_in}`), so namespaces share eviction but never slots; `extra_key` and `cache_salt` on `/generate`, `/v1/completions` and `/v1/chat/completions` (a string, or one per prompt) | done |
 | Token-to-KV slot allocator | `mem_cache/allocator/` | `crates/scheduler/src/pool.rs` | done |
 | Hierarchical cache (HiCache, host memory / storage) | `mem_cache/hicache_*`, `memory_pool_host.py` | | not started |
 | Hybrid SWA / Mamba caches | `mem_cache/hybrid_cache/`, `mamba_*` | | not started |

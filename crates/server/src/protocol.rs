@@ -33,6 +33,9 @@ pub struct Extras {
     pub json_schema: Option<String>,
     pub ebnf: Option<String>,
     pub priority: Option<i64>,
+    /// Prefix-cache namespace: one string, or one per prompt.
+    pub extra_key: Option<OneOrManyText>,
+    pub cache_salt: Option<OneOrManyText>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -165,6 +168,11 @@ pub struct GenerateBody {
     pub token_ids_logprob: Option<Vec<u32>>,
     #[serde(default)]
     pub priority: Option<i64>,
+    /// Prefix-cache namespace: one string, or one per prompt.
+    #[serde(default)]
+    pub extra_key: Option<OneOrManyText>,
+    #[serde(default)]
+    pub cache_salt: Option<OneOrManyText>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

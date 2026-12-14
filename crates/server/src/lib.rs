@@ -501,7 +501,9 @@ async fn generate(
         }
     };
     let mut reqs = Vec::new();
-    for ids in &inputs {
+    for (i, ids) in inputs.iter().enumerate() {
+        let extra_key = per_prompt(&body.extra_key, i, inputs.len(), "extra_key")?;
+        let cache_salt = per_prompt(&body.cache_salt, i, inputs.len(), "cache_salt")?;
         for j in 0..n {
             reqs.push(GenerateRequest {
                 input_ids: ids.clone(),
@@ -513,6 +515,8 @@ async fn generate(
                 priority: body.priority.unwrap_or(0),
                 embed: None,
                 token_ids_logprob: body.token_ids_logprob.clone().unwrap_or_default(),
+                extra_key: extra_key.clone(),
+                cache_salt: cache_salt.clone(),
             });
         }
     }
@@ -557,6 +561,18 @@ fn with_seed_offset(p: &SamplingParams, j: usize) -> SamplingParams {
     }
     p.n = 1;
     p
+}
+
+/// The `extra_key` / `cache_salt` of prompt `i` of `n`.
+fn per_prompt(v: &Option<OneOrManyText>, i: usize, n: usize, name: &str) -> Result<Option<String>> {
+    match v {
+        None => Ok(None),
+        Some(OneOrManyText::One(t)) => Ok(Some(t.clone())),
+        Some(OneOrManyText::Many(ts)) if ts.len() == n => Ok(Some(ts[i].clone())),
+        Some(OneOrManyText::Many(_)) => Err(AppError::bad(format!(
+            "The length of {name} should be equal to the batch size."
+        ))),
+    }
 }
 
 fn encode(s: &ServerState, text: &str, special: bool) -> Result<Vec<u32>> {
@@ -819,7 +835,9 @@ async fn completions(
     );
     let return_logprob = req.logprobs.is_some();
     let mut reqs = Vec::new();
-    for (ids, _) in &prompts {
+    for (i, (ids, _)) in prompts.iter().enumerate() {
+        let extra_key = per_prompt(&req.extras.extra_key, i, prompts.len(), "extra_key")?;
+        let cache_salt = per_prompt(&req.extras.cache_salt, i, prompts.len(), "cache_salt")?;
         for j in 0..n {
             reqs.push(GenerateRequest {
                 input_ids: ids.clone(),
@@ -832,6 +850,8 @@ async fn completions(
                 priority: req.extras.priority.unwrap_or(0),
                 embed: None,
                 token_ids_logprob: Vec::new(),
+                extra_key: extra_key.clone(),
+                cache_salt: cache_salt.clone(),
             });
         }
     }
@@ -1289,6 +1309,12 @@ async fn chat_completions(
             priority: req.extras.priority.unwrap_or(0),
             embed: None,
             token_ids_logprob: Vec::new(),
+            extra_key: per_prompt(&req.extras.extra_key, 0, 1, "extra_key")
+                .ok()
+                .flatten(),
+            cache_salt: per_prompt(&req.extras.cache_salt, 0, 1, "cache_salt")
+                .ok()
+                .flatten(),
         })
         .collect();
     let id = s.id("chatcmpl");

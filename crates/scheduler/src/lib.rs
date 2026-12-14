@@ -19,6 +19,7 @@ pub use pool::KvPool;
 pub use ratio::{NewTokenRatio, NewTokenRatioConfig};
 pub use request::Request;
 
+pub use sglang_radix_cache::EvictionPolicy;
 use sglang_radix_cache::{KvIndex, RadixCache, Token};
 use std::collections::HashMap;
 
@@ -184,6 +185,9 @@ pub struct SchedulerConfig {
     /// then takes `1 + n` slots, and [`Scheduler::on_verify`] gives back the
     /// rejected ones (SGLang: `--speculative-num-draft-tokens`). 0 disables.
     pub speculative_num_draft_tokens: usize,
+    /// Which cached prefix is evicted first (SGLang:
+    /// `--radix-eviction-policy`).
+    pub eviction_policy: EvictionPolicy,
 }
 
 impl SchedulerConfig {
@@ -200,6 +204,7 @@ impl SchedulerConfig {
             priority: None,
             enable_mixed_chunk: false,
             speculative_num_draft_tokens: 0,
+            eviction_policy: EvictionPolicy::Lru,
         }
     }
 }
@@ -296,7 +301,7 @@ impl Scheduler {
             speculative_num_draft_tokens: config.speculative_num_draft_tokens,
             max_prefill_tokens: config.max_prefill_tokens,
             chunked_prefill_size: config.chunked_prefill_size,
-            cache: RadixCache::new(config.page_size),
+            cache: RadixCache::new(config.page_size).with_policy(config.eviction_policy),
             pool: KvPool::new(config.kv_capacity),
             waiting: Vec::new(),
             running: HashMap::new(),
@@ -753,7 +758,12 @@ impl Scheduler {
         let mut tokens = r.req.input_ids.clone();
         tokens.extend(&r.output_ids);
         tokens.truncate(committed);
-        let inserted = self.cache.insert(&tokens, &r.kv_indices[..committed]);
+        let inserted = self.cache.insert_in(
+            r.req.extra_key.as_deref(),
+            &tokens,
+            &r.kv_indices[..committed],
+            r.req.priority,
+        );
         let aligned = committed / self.cache.page_size() * self.cache.page_size();
 
         // Slots the tree already had (beyond our own locked prefix) are
@@ -779,7 +789,10 @@ impl Scheduler {
             || waiting.len() > policy::PREFIX_MATCH_MAX_QUEUE
         {
             for r in waiting.iter_mut() {
-                r.set_match(self.cache.match_prefix(r.prefix_match_key()));
+                r.set_match(
+                    self.cache
+                        .match_prefix_in(r.extra_key.as_deref(), r.prefix_match_key()),
+                );
             }
         }
         let mut queue = waiting.into_iter();
@@ -888,7 +901,8 @@ impl Scheduler {
             return;
         }
         let tokens = &c.req.input_ids[..aligned];
-        let inserted = cache.insert(tokens, &c.kv_indices[..aligned]);
+        let ns = c.req.extra_key.as_deref();
+        let inserted = cache.insert_in(ns, tokens, &c.kv_indices[..aligned], c.req.priority);
         // Another request may have cached some of these tokens meanwhile;
         // our copies of them are duplicates.
         pool.free(
@@ -897,7 +911,7 @@ impl Scheduler {
                 .copied(),
         );
 
-        let m = cache.match_prefix(tokens);
+        let m = cache.match_prefix_in(ns, tokens);
         assert_eq!(
             m.prefix_len(),
             aligned,

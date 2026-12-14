@@ -26,6 +26,9 @@ pub struct Request {
     /// need the logits from `s` on, so those positions must be computed
     /// (SGLang caps `max_prefix_len` at `logprob_start_len`).
     pub max_prefix_len: Option<usize>,
+    /// Cache namespace (SGLang's `extra_key`, e.g. a LoRA id or a cache
+    /// salt): prefixes are shared only between requests with the same key.
+    pub extra_key: Option<String>,
 }
 
 impl Request {
@@ -36,6 +39,7 @@ impl Request {
             retraction_count: 0,
             priority: 0,
             max_prefix_len: None,
+            extra_key: None,
             input_ids,
             max_new_tokens,
             arrival,
@@ -46,6 +50,11 @@ impl Request {
 
     pub fn with_priority(mut self, priority: i64) -> Self {
         self.priority = priority;
+        self
+    }
+
+    pub fn with_extra_key(mut self, key: Option<String>) -> Self {
+        self.extra_key = key.filter(|k| !k.is_empty());
         self
     }
 

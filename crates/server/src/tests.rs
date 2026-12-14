@@ -1091,3 +1091,67 @@ fn test_tokenizer_with_yes_no_id(w: &str) -> u32 {
     assert_eq!(ids.len(), 1);
     ids[0]
 }
+
+#[tokio::test]
+async fn extra_key_and_cache_salt_separate_cached_prefixes() {
+    let app = app();
+    let prompt = "the quick brown fox jumps over the lazy dog again and again";
+    let cached = |v: &Value| v["meta_info"]["cached_tokens"].as_u64().unwrap();
+    let gen = |extra: Value| {
+        let mut body = json!({"text": prompt, "sampling_params": greedy(1)});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let (_, v) = post(&app, "/generate", gen(json!({}))).await;
+    assert_eq!(cached(&v), 0);
+    let (_, v) = post(&app, "/generate", gen(json!({}))).await;
+    assert!(cached(&v) > 0);
+    // Another namespace starts cold, then hits its own entries.
+    let (_, v) = post(&app, "/generate", gen(json!({"extra_key": "lora-a"}))).await;
+    assert_eq!(cached(&v), 0);
+    let (_, v) = post(&app, "/generate", gen(json!({"extra_key": "lora-a"}))).await;
+    assert!(cached(&v) > 0);
+    let (_, v) = post(&app, "/generate", gen(json!({"cache_salt": "lora-a"}))).await;
+    assert_eq!(
+        cached(&v),
+        0,
+        "a salt is not the same namespace as an extra_key"
+    );
+    // An empty key is the default namespace.
+    let (_, v) = post(&app, "/generate", gen(json!({"extra_key": ""}))).await;
+    assert!(cached(&v) > 0);
+    // Per-prompt keys must match the batch size.
+    let (s, v) = post(
+        &app,
+        "/generate",
+        json!({"text": ["a", "b"], "extra_key": ["x"], "sampling_params": greedy(1)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    // The OpenAI endpoints take the same fields.
+    let comp = |extra: Value| {
+        let mut body = json!({"prompt": prompt, "max_tokens": 1, "temperature": 0});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let (_, v) = post(&app, "/v1/completions", comp(json!({"cache_salt": "s1"}))).await;
+    assert_eq!(
+        v["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0),
+        0
+    );
+    let (_, v) = post(&app, "/v1/completions", comp(json!({"cache_salt": "s1"}))).await;
+    assert!(
+        v["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{v}"
+    );
+}

@@ -46,11 +46,27 @@ dangling.
 randomized test compares the tree to a brute-force model for page sizes
 1, 2 and 4.
 
+### Eviction policies and namespaces
+
+`evict` orders leaves by an `(i64, i64)` key that `EvictionPolicy` builds
+from the node, the tuples `evict_policy.py` returns: `(0, last_access)` for
+LRU, `(hit_count, last_access)` for LFU, the creation time for FIFO, the
+negated times for MRU and FILO, `(priority, last_access)` for priority and
+`(hit_count >= threshold, last_access)` for SLRU. Nodes record their
+creation time and the highest request priority that inserted through them
+(a split copies both), and the insert that creates a node counts as its
+first hit, as in `_insert_helper`.
+
+SGLang keys children by `(extra_key, first page)`, so requests with
+different `extra_key`s never share a node. Here each namespace has its own
+root node in the arena (created on first use, never evicted); lock walks
+and path walks stop at any node without a parent. The engine combines
+`extra_key` and `cache_salt` into one namespace string.
+
 ### Not ported yet
 
-`extra_key` namespaces (LoRA isolation), the EAGLE bigram key view,
-priority-aware eviction and other `evict_policy.py` strategies, KV events,
-hierarchical (host-memory) cache, SWA / Mamba hybrid trees.
+The EAGLE bigram key view, the `tlru` and `state_cost` policies, KV
+events, hierarchical (host-memory) cache, SWA / Mamba hybrid trees.
 
 ## 2. Scheduler (`crates/scheduler`)
 

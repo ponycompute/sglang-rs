@@ -157,7 +157,8 @@ fn hit_count_counts_reuse() {
     let n = c.insert(&[1, 2], &idx(0..2)).last_node;
     c.insert(&[1, 2], &idx(5..7));
     c.insert(&[1, 2], &idx(8..10));
-    assert_eq!(c.hit_count(n), 2);
+    // The insert that created the node counts as its first hit, as in SGLang.
+    assert_eq!(c.hit_count(n), 3);
 }
 
 #[test]
@@ -234,4 +235,96 @@ fn random_ops_agree_with_naive_model() {
         assert_eq!(freed, all);
         assert_eq!(c.total_size(), 0);
     }
+}
+
+/// Inserts three one-token leaves 1, 2, 3 (in that order), then touches
+/// them as `touch` says, and returns the order `evict` removes them in.
+fn eviction_order(policy: EvictionPolicy, touch: &[u32], priorities: [i64; 3]) -> Vec<u32> {
+    let mut c = RadixCache::new(1).with_policy(policy);
+    for (t, p) in [1u32, 2, 3].into_iter().zip(priorities) {
+        c.insert_in(None, &[t], &[t as usize], p);
+    }
+    for &t in touch {
+        c.insert(&[t], &[t as usize + 10]);
+    }
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        let freed = c.evict(1);
+        assert_eq!(freed.len(), 1);
+        order.push(freed[0] as u32);
+        c.check_invariants();
+    }
+    order
+}
+
+#[test]
+fn eviction_policies_pick_in_sglang_order() {
+    // Touch 1 twice and 2 once after creating 1, 2, 3.
+    let touch = [1, 2, 1];
+    let p = [0, 0, 0];
+    assert_eq!(eviction_order(EvictionPolicy::Lru, &touch, p), [3, 2, 1]);
+    assert_eq!(eviction_order(EvictionPolicy::Mru, &touch, p), [1, 2, 3]);
+    assert_eq!(eviction_order(EvictionPolicy::Fifo, &touch, p), [1, 2, 3]);
+    assert_eq!(eviction_order(EvictionPolicy::Filo, &touch, p), [3, 2, 1]);
+    // Hits: 1 has 3, 2 has 2, 3 has 1.
+    assert_eq!(
+        eviction_order(EvictionPolicy::Lfu, &[2, 1, 1], p),
+        [3, 2, 1]
+    );
+    // LFU breaks ties by recency: 2 and 3 both have one hit, 2 is older.
+    assert_eq!(eviction_order(EvictionPolicy::Lfu, &[1], p), [2, 3, 1]);
+    // SLRU: 3 (one hit) is probationary; 1 and 2 (two hits) are protected
+    // and go in LRU order.
+    let slru = EvictionPolicy::Slru {
+        protected_threshold: 2,
+    };
+    assert_eq!(eviction_order(slru, &[2, 1], p), [3, 2, 1]);
+    assert_eq!(eviction_order(slru, &[1, 2], p), [3, 1, 2]);
+    // Priority: lowest first, LRU within one priority.
+    assert_eq!(
+        eviction_order(EvictionPolicy::Priority, &[], [5, 1, 1]),
+        [2, 3, 1]
+    );
+}
+
+#[test]
+fn priority_propagates_up_the_path_and_through_splits() {
+    let mut c = RadixCache::new(1).with_policy(EvictionPolicy::Priority);
+    c.insert_in(None, &[1, 2, 3], &idx(0..3), 7);
+    c.insert_in(None, &[1, 2, 9], &idx(10..13), 1);
+    c.insert_in(None, &[5], &idx(20..21), 3);
+    c.check_invariants();
+    // [9] has priority 1 and goes first, then [5] (3), then [3] (7); the
+    // shared [1, 2] keeps 7 from the first insert.
+    assert_eq!(c.evict(1), vec![12]);
+    assert_eq!(c.evict(1), vec![20]);
+    assert_eq!(c.evict(1), vec![2]);
+    assert_eq!(c.evict(2), vec![0, 1]);
+}
+
+#[test]
+fn namespaces_do_not_share() {
+    let mut c = RadixCache::new(1);
+    c.insert(&[1, 2, 3], &idx(0..3));
+    c.insert_in(Some("lora-a"), &[1, 2, 3], &idx(10..13), 0);
+    assert_eq!(c.match_prefix(&[1, 2, 3]).indices, idx(0..3));
+    assert_eq!(
+        c.match_prefix_in(Some("lora-a"), &[1, 2, 3]).indices,
+        idx(10..13)
+    );
+    assert_eq!(c.match_prefix_in(Some("salt"), &[1, 2, 3]).prefix_len(), 0);
+    c.check_invariants();
+
+    // Locks stop at the namespace root, and eviction covers every namespace.
+    let m = c.match_prefix_in(Some("lora-a"), &[1, 2]);
+    c.inc_lock_ref(m.last_node);
+    assert_eq!(c.evictable_size(), 4);
+    assert_eq!(c.protected_size(), 2);
+    c.check_invariants();
+    let mut freed = c.evict(10);
+    freed.sort();
+    assert_eq!(freed, vec![0, 1, 2, 12]);
+    c.dec_lock_ref(m.last_node);
+    assert_eq!(c.evict(10), vec![10, 11]);
+    c.check_invariants();
 }

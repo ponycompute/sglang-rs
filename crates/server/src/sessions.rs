@@ -81,7 +81,7 @@ impl Session {
 }
 
 /// A random 32-hex-digit id (SGLang uses `uuid4().hex`).
-fn new_session_id() -> String {
+pub(crate) fn new_session_id() -> String {
     use std::hash::BuildHasher;
     let t = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

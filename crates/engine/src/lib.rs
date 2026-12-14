@@ -408,7 +408,12 @@ pub struct Engine {
     stale: HashSet<u64>,
     eos: Vec<u32>,
     vocab_size: usize,
+    /// Floats in an embedding: the hidden size, or the number of labels of
+    /// a classification or reward model.
     hidden_size: usize,
+    /// A classification or reward model: it only scores (last-token pooled
+    /// head outputs) and cannot generate.
+    classifier: bool,
     context_length: usize,
     next_rid: u64,
     clock: u64,
@@ -455,6 +460,8 @@ impl Engine {
         cfg.lora.validate().map_err(EngineError::InvalidRequest)?;
         let mcfg = model.config().clone();
         let device = model.device().clone();
+        let embed_dim = model.hidden_output_dim();
+        let classifier = model.is_classifier();
         let mut eos = mcfg.eos_token_ids();
         if eos.is_empty() {
             eos = tokenizer.eos_token_ids();
@@ -522,7 +529,8 @@ impl Engine {
         Ok(Engine {
             context_length: cfg.context_length.unwrap_or(mcfg.max_position_embeddings),
             vocab_size: mcfg.vocab_size,
-            hidden_size: mcfg.hidden_size,
+            hidden_size: embed_dim,
+            classifier,
             sched: Scheduler::new(cfg.scheduler),
             tokenizer,
             runner,
@@ -580,8 +588,26 @@ impl Engine {
         !self.states.is_empty() || !self.in_flight.is_empty()
     }
 
+    /// Whether the model is a classification or reward model (SGLang:
+    /// `is_generation` false): requests must be embedding requests, and
+    /// their result is the score head's output.
+    pub fn is_classifier(&self) -> bool {
+        self.classifier
+    }
+
     /// Queues a request; returns its id.
-    pub fn add_request(&mut self, req: GenerateRequest) -> Result<u64, EngineError> {
+    pub fn add_request(&mut self, mut req: GenerateRequest) -> Result<u64, EngineError> {
+        if self.classifier {
+            match req.embed {
+                // Scores come from the last token, as SGLang's Pooler(LAST).
+                Some(_) => req.embed = Some(Pooling::Last),
+                None => {
+                    return Err(EngineError::InvalidRequest(
+                        "This model does not support generation; it is a classification or reward model".into(),
+                    ))
+                }
+            }
+        }
         let mut params = req.sampling_params;
         params.normalize();
         params

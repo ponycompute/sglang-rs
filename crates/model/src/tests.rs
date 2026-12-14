@@ -243,3 +243,119 @@ fn unsupported_architecture_is_refused() {
     assert!(Llama::from_dir(&dir, &Device::Cpu).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+fn last_hidden(m: &Llama, toks: &[u32]) -> Vec<f32> {
+    let mut kv = m.new_kv_pool(64);
+    let slots: Vec<usize> = (0..toks.len()).collect();
+    m.forward(
+        &[RowInput {
+            tokens: toks,
+            start: 0,
+            kv_indices: &slots,
+            logits: Logits::HiddenLast,
+        }],
+        &mut kv,
+    )
+    .unwrap()
+    .remove(0)
+}
+
+fn matvec(w: &candle_core::Tensor, b: Option<&candle_core::Tensor>, x: &[f32]) -> Vec<f32> {
+    let w = w.to_vec2::<f32>().unwrap();
+    let b = b.map(|b| b.to_vec1::<f32>().unwrap());
+    w.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.iter().zip(x).map(|(a, b)| a * b).sum::<f32>() + b.as_ref().map_or(0.0, |b| b[i])
+        })
+        .collect()
+}
+
+#[test]
+fn sequence_classification_head_scores_the_last_hidden_state() {
+    for arch in [
+        "LlamaForSequenceClassification",
+        "Qwen2ForSequenceClassification",
+        "Qwen3ForSequenceClassification",
+        "Gemma2ForSequenceClassification",
+    ] {
+        let mut cfg = ModelConfig::tiny(100);
+        cfg.architectures = vec![arch.into()];
+        cfg.num_labels = Some(3);
+        let mut lm = cfg.clone();
+        lm.architectures = vec![sglang_base(arch)];
+        let m = Llama::random(&cfg, 4, &Device::Cpu).unwrap();
+        assert!(m.is_classifier());
+        assert_eq!(m.hidden_output_dim(), 3);
+        // The decoder weights come first from the same seed, so the causal
+        // LM's final hidden state is the classifier's input.
+        let base = Llama::random(&lm, 4, &Device::Cpu).unwrap();
+        let toks = [5u32, 9, 2, 77];
+        let h = last_hidden(&base, &toks);
+        let w = Llama::random_weights(&cfg, 4, &Device::Cpu).unwrap();
+        assert!(!w.contains_key("lm_head.weight"));
+        let want = matvec(&w["score.weight"], None, &h);
+        let got = last_hidden(&m, &toks);
+        assert!(max_diff(&got, &want) < 1e-4, "{arch}");
+        // No LM head: generation is refused.
+        let mut kv = m.new_kv_pool(8);
+        assert!(m
+            .forward(
+                &[RowInput {
+                    tokens: &toks,
+                    start: 0,
+                    kv_indices: &[0, 1, 2, 3],
+                    logits: Logits::Last,
+                }],
+                &mut kv,
+            )
+            .is_err());
+    }
+}
+
+fn sglang_base(arch: &str) -> String {
+    crate::base_architecture(arch)
+}
+
+#[test]
+fn reward_model_mlp_head() {
+    let mut cfg = ModelConfig::tiny(100);
+    cfg.architectures = vec!["Qwen2ForRewardModel".into()];
+    assert_eq!(cfg.num_labels(), 1);
+    assert_eq!(cfg.family(), Family::Llama);
+    assert!(cfg.qkv_bias());
+    let mut lm = cfg.clone();
+    lm.architectures = vec!["Qwen2ForCausalLM".into()];
+    let m = Llama::random(&cfg, 9, &Device::Cpu).unwrap();
+    let base = Llama::random(&lm, 9, &Device::Cpu).unwrap();
+    let toks = [1u32, 2, 3];
+    let h = last_hidden(&base, &toks);
+    let w = Llama::random_weights(&cfg, 9, &Device::Cpu).unwrap();
+    let a: Vec<f32> = matvec(&w["score.0.weight"], Some(&w["score.0.bias"]), &h)
+        .into_iter()
+        .map(|x| x.max(0.0))
+        .collect();
+    let want = matvec(&w["score.2.weight"], Some(&w["score.2.bias"]), &a);
+    assert!(max_diff(&last_hidden(&m, &toks), &want) < 1e-4);
+}
+
+#[test]
+fn classification_labels_come_from_the_config() {
+    let cfg: ModelConfig = serde_json::from_value(serde_json::json!({
+        "architectures": ["LlamaForSequenceClassification"],
+        "vocab_size": 10, "hidden_size": 8, "intermediate_size": 8,
+        "num_hidden_layers": 1, "num_attention_heads": 2,
+        "id2label": {"0": "negative", "1": "positive"},
+        "problem_type": "single_label_classification"
+    }))
+    .unwrap();
+    assert!(cfg.is_supported());
+    assert_eq!(cfg.num_labels(), 2);
+    assert_eq!(cfg.label_names(), vec!["negative", "positive"]);
+    let mut c2 = cfg.clone();
+    c2.id2label = None;
+    c2.num_labels = Some(3);
+    assert_eq!(c2.label_names(), vec!["LABEL_0", "LABEL_1", "LABEL_2"]);
+    c2.architectures = vec!["InternLM2ForRewardModel".into()];
+    assert!(!c2.is_supported());
+}

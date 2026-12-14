@@ -2563,3 +2563,137 @@ async fn streaming_session_appends_and_forks() {
         "Streaming sessions do not support drop_previous_output."
     );
 }
+
+#[tokio::test]
+async fn classify_returns_labels_and_probabilities() {
+    let tok = Arc::new(test_tokenizer());
+    let mut mcfg = ModelConfig::tiny(tok.vocab_size());
+    mcfg.architectures = vec!["Qwen2ForSequenceClassification".into()];
+    mcfg.id2label = Some(
+        [("0", "neg"), ("1", "neu"), ("2", "pos")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    );
+    let labels = mcfg.label_names();
+    let reference = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let t2 = tok.clone();
+    let m2 = mcfg.clone();
+    let engine = EngineHandle::spawn(move || {
+        let model = Llama::random(&m2, 11, &Device::Cpu).unwrap();
+        Engine::new(model, t2, EngineConfig::new(512)).unwrap()
+    })
+    .unwrap();
+    let state = ServerState::new(
+        engine,
+        tok.clone(),
+        None,
+        "cls".into(),
+        "dummy".into(),
+        2048,
+        json!({}),
+    )
+    .with_classifier(Classifier {
+        labels: labels.clone(),
+        multi_label: false,
+    });
+    let app = router(Arc::new(state));
+
+    let texts = ["the cat sat", "hello world"];
+    let (st, v) = post(&app, "/v1/classify", json!({"input": texts})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["object"], "list");
+    assert!(v["id"].as_str().unwrap().starts_with("classify-"));
+    assert_eq!(v["usage"]["completion_tokens"], 0);
+    for (i, t) in texts.iter().enumerate() {
+        let ids = tok.encode(t, true).unwrap();
+        let mut kv = reference.new_kv_pool(64);
+        let slots: Vec<usize> = (0..ids.len()).collect();
+        let scores = reference
+            .forward(
+                &[sglang_model::RowInput {
+                    tokens: &ids,
+                    start: 0,
+                    kv_indices: &slots,
+                    logits: sglang_model::Logits::HiddenLast,
+                }],
+                &mut kv,
+            )
+            .unwrap()
+            .remove(0);
+        let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let z: f32 = scores.iter().map(|x| (x - m).exp()).sum();
+        let d = &v["data"][i];
+        assert_eq!(d["index"], i);
+        assert_eq!(d["num_classes"], 3);
+        let probs: Vec<f64> = d["probs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect();
+        for (p, s) in probs.iter().zip(&scores) {
+            assert!((p - ((s - m).exp() / z) as f64).abs() < 1e-5);
+        }
+        let arg = (0..3)
+            .max_by(|a, b| scores[*a].total_cmp(&scores[*b]))
+            .unwrap();
+        assert_eq!(d["label"], labels[arg]);
+    }
+    // Embeddings are the raw head scores, not normalized.
+    let (st, v) = post(&app, "/v1/embeddings", json!({"input": "the cat sat"})).await;
+    assert_eq!(st, StatusCode::OK);
+    let e = v["data"][0]["embedding"].as_array().unwrap();
+    assert_eq!(e.len(), 3);
+    let (st, v) = post(&app, "/v1/classify", json!({"input": "  "})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    // A classification model cannot generate.
+    let (st, _) = post(
+        &app,
+        "/generate",
+        json!({"text": "hi", "sampling_params": greedy(2)}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // A cross-encoder rerank: each pair scored by the head's first output.
+    let docs = ["the cat sat", "on the mat", "hello"];
+    let (st, v) = post(
+        &app,
+        "/v1/rerank",
+        json!({"query": "where is the cat", "documents": docs, "top_n": 2, "return_documents": true}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let r = v.as_array().unwrap();
+    assert_eq!(r.len(), 2);
+    let mut want: Vec<(f32, usize)> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let ids = tok.encode_pair("where is the cat", d, true).unwrap();
+            let mut kv = reference.new_kv_pool(64);
+            let slots: Vec<usize> = (0..ids.len()).collect();
+            let s = reference
+                .forward(
+                    &[sglang_model::RowInput {
+                        tokens: &ids,
+                        start: 0,
+                        kv_indices: &slots,
+                        logits: sglang_model::Logits::HiddenLast,
+                    }],
+                    &mut kv,
+                )
+                .unwrap();
+            (s[0][0], i)
+        })
+        .collect();
+    want.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (got, (score, i)) in r.iter().zip(&want) {
+        assert_eq!(got["index"], *i);
+        assert!((got["score"].as_f64().unwrap() - *score as f64).abs() < 1e-4);
+        assert_eq!(got["document"], docs[*i]);
+    }
+    // A generation model has no /v1/classify.
+    let (st, _) = post(&app_with(None), "/v1/classify", json!({"input": "hi"})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}

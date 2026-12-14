@@ -6,7 +6,7 @@ use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::{Embedding, Linear, VarBuilder};
 
 use crate::lora::{LoraAdapter, LoraModule};
-use crate::{Family, KvPool, ModelConfig};
+use crate::{Family, Head, KvPool, ModelConfig};
 
 /// One sequence's slice of a forward pass (SGLang's ragged batch: every
 /// row's new tokens go through the projections together, attention runs
@@ -85,6 +85,13 @@ struct Layer {
     local_rope: bool,
 }
 
+/// A sequence-classification or reward head.
+enum ScoreHead {
+    Linear(Linear),
+    /// `score.0` (linear), ReLU, `score.2` (linear).
+    Mlp(Linear, Linear),
+}
+
 /// A decoder-only transformer (Llama, Mistral, Qwen2/3, Gemma 1/2/3,
 /// Phi-3, Mixtral, Qwen2/3-MoE) that reads and writes KV through the
 /// scheduler's slot indices.
@@ -94,7 +101,11 @@ pub struct Llama {
     embed: Embedding,
     layers: Vec<Layer>,
     norm: Tensor,
-    lm_head: Linear,
+    /// `None` for a classification or reward model, which cannot generate.
+    lm_head: Option<Linear>,
+    /// The score head of a classification or reward model, applied to the
+    /// hidden states a row asks for.
+    score: Option<ScoreHead>,
     cos: Tensor,
     sin: Tensor,
     /// Gemma 3's local rotary table.
@@ -263,11 +274,29 @@ impl Llama {
             });
         }
         let norm_w = norm(&m, "norm.weight", h, gemma)?;
-        let lm_head = if cfg.tie_word_embeddings || (gemma && !vb.contains_tensor("lm_head.weight"))
-        {
-            Linear::new(embed_w.clone(), None)
+        let head = cfg.head();
+        let lm_head = if head != Head::Lm {
+            None
+        } else if cfg.tie_word_embeddings || (gemma && !vb.contains_tensor("lm_head.weight")) {
+            Some(Linear::new(embed_w.clone(), None))
         } else {
-            linear(&vb, "lm_head", h, cfg.vocab_size, false)?
+            Some(linear(&vb, "lm_head", h, cfg.vocab_size, false)?)
+        };
+        let labels = cfg.num_labels();
+        let score = match head {
+            Head::Lm => None,
+            Head::Classify => {
+                if vb.contains_tensor("score.bias") {
+                    return Err(candle_core::Error::Msg(
+                        "Checkpoint has score.bias, but the sequence-classification score head is bias-free (as in HF transformers).".into(),
+                    ));
+                }
+                Some(ScoreHead::Linear(linear(&vb, "score", h, labels, false)?))
+            }
+            Head::RewardMlp => Some(ScoreHead::Mlp(
+                linear(&vb, "score.0", h, h, true)?,
+                linear(&vb, "score.2", h, labels, true)?,
+            )),
         };
         let device = vb.device().clone();
         let (cos, sin) = rope_tables(cfg, cfg.rope_theta, cfg.rope_scaling.as_ref(), &device)?;
@@ -288,6 +317,7 @@ impl Llama {
             layers,
             norm: norm_w,
             lm_head,
+            score,
             cos,
             sin,
             local_rope,
@@ -473,11 +503,7 @@ impl Llama {
     pub fn from_dir(dir: &Path, device: &Device) -> Result<Self> {
         let cfg: ModelConfig = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)
             .map_err(|e| candle_core::Error::Msg(format!("config.json: {e}")))?;
-        if !cfg
-            .architectures
-            .iter()
-            .any(|a| crate::SUPPORTED_ARCHITECTURES.contains(&a.as_str()))
-        {
+        if !cfg.is_supported() {
             return Err(candle_core::Error::Msg(format!(
                 "unsupported architecture {:?}",
                 cfg.architectures
@@ -631,7 +657,21 @@ impl Llama {
         }
         let v = norm_w(h, &mut normal);
         put("model.norm.weight".into(), vec![h], v)?;
-        if !cfg.tie_word_embeddings && !gemma {
+        match cfg.head() {
+            Head::Lm => {}
+            Head::Classify => {
+                let n = cfg.num_labels();
+                put("score.weight".into(), vec![n, h], normal(n * h, s))?;
+            }
+            Head::RewardMlp => {
+                let n = cfg.num_labels();
+                put("score.0.weight".into(), vec![h, h], normal(h * h, s))?;
+                put("score.0.bias".into(), vec![h], normal(h, 0.1))?;
+                put("score.2.weight".into(), vec![n, h], normal(n * h, s))?;
+                put("score.2.bias".into(), vec![n], normal(n, 0.1))?;
+            }
+        }
+        if cfg.head() == Head::Lm && !cfg.tie_word_embeddings && !gemma {
             put(
                 "lm_head.weight".into(),
                 vec![cfg.vocab_size, h],
@@ -649,6 +689,22 @@ impl Llama {
 
     pub fn config(&self) -> &ModelConfig {
         &self.cfg
+    }
+
+    /// Whether the model has a score head instead of an LM head.
+    pub fn is_classifier(&self) -> bool {
+        self.score.is_some()
+    }
+
+    /// Floats per token in `Logits::HiddenLast`/`HiddenAll` output: the
+    /// number of labels for a classification or reward model, else the
+    /// hidden size.
+    pub fn hidden_output_dim(&self) -> usize {
+        if self.score.is_some() {
+            self.cfg.num_labels()
+        } else {
+            self.cfg.hidden_size
+        }
     }
 
     pub fn device(&self) -> &Device {
@@ -869,9 +925,22 @@ impl Llama {
             let hidden = matches!(r.logits, Logits::HiddenLast | Logits::HiddenAll);
             out.push(match take {
                 None => Vec::new(),
-                Some((s, k)) if hidden => h.narrow(0, s, k)?.flatten_all()?.to_vec1::<f32>()?,
+                Some((s, k)) if hidden => {
+                    let x = h.narrow(0, s, k)?;
+                    let x = match &self.score {
+                        None => x,
+                        Some(ScoreHead::Linear(w)) => self.lin(w, &x)?,
+                        Some(ScoreHead::Mlp(a, b)) => self.lin(b, &self.lin(a, &x)?.relu()?)?,
+                    };
+                    x.flatten_all()?.to_vec1::<f32>()?
+                }
                 Some((s, k)) => {
-                    let l = self.lin(&self.lm_head, &h.narrow(0, s, k)?)?;
+                    let Some(lm_head) = &self.lm_head else {
+                        return Err(candle_core::Error::Msg(
+                            "a classification or reward model has no LM head".into(),
+                        ));
+                    };
+                    let l = self.lin(lm_head, &h.narrow(0, s, k)?)?;
                     let l = match cfg.final_logit_softcapping {
                         Some(c) => ((l / c)?.tanh()? * c)?,
                         None => l,

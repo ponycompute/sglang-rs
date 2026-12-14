@@ -725,8 +725,21 @@ on disconnect.
   messages, by `query`/`document` role when the template compares roles
   with those names and as `user` otherwise (SGLang parses the template to
   decide this; here the source text is searched), adds `instruct`, scores
-  the yes and no tokens and sorts. Cross-encoder reranking needs a
-  sequence-classification head and is refused with an error.
+  the yes and no tokens and sorts. Without such a template, a
+  sequence-classification model takes the cross-encoder path: each
+  (query, document) pair goes through the tokenizer's pair encoding and
+  scores by the head's first output.
+* Classification and reward models (`*ForSequenceClassification`,
+  `Qwen2ForRewardModel`, `Qwen3ForRewardModel`) load as the causal model
+  they are built on, with the LM head replaced by the score head (a
+  bias-free linear layer, or linear-ReLU-linear for the reward models).
+  The head runs inside the forward pass on the hidden states a row asks
+  for, so an embedding request returns scores; the engine pools them from
+  the last token whatever pooling was asked (SGLang's `Pooler(LAST)`) and
+  refuses generation. The server skips L2 normalization for them and
+  serves `/v1/classify` (`classify.rs`): softmax, or sigmoid for
+  `multi_label_classification`, the argmax's `id2label` name, and
+  SGLang's validation messages.
 * `--enable-metrics` serves Prometheus text at `/metrics` (`metrics.rs`).
   The engine thread records each request's arrival and outputs, so time to
   first token, inter-token latency (an output carrying several tokens counts

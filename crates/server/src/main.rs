@@ -418,6 +418,13 @@ fn main() -> Result<(), String> {
         .then(|| Arc::new(sglang_server::metrics::Metrics::new(&name)));
     let path = a.model_path.clone();
     let tok2 = tokenizer.clone();
+    let classifier = model_cfg
+        .as_ref()
+        .filter(|c| c.head() != sglang_model::Head::Lm)
+        .map(|c| sglang_server::Classifier {
+            labels: c.label_names(),
+            multi_label: c.problem_type.as_deref() == Some("multi_label_classification"),
+        });
     let vocab = tokenizer.vocab_size();
     let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
     let engine = EngineHandle::spawn_with_metrics(
@@ -473,7 +480,7 @@ fn main() -> Result<(), String> {
         .recv()
         .map_err(|_| "the engine thread stopped".to_string())??;
 
-    let state = ServerState::new(
+    let mut state = ServerState::new(
         engine,
         tokenizer,
         template,
@@ -496,6 +503,9 @@ fn main() -> Result<(), String> {
         "cls" => sglang_engine::Pooling::Cls,
         _ => sglang_engine::Pooling::Last,
     });
+    if let Some(c) = classifier {
+        state = state.with_classifier(c);
+    }
     let app = router(Arc::new(state));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

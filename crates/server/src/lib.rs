@@ -5,6 +5,7 @@
 //! the Anthropic, Ollama, Responses and Cohere embed wire formats.
 
 pub(crate) mod anthropic;
+mod classify;
 mod cohere;
 mod compat;
 pub mod metrics;
@@ -37,6 +38,7 @@ use sglang_sampling::{
 };
 use sglang_tokenizer::{ChatTemplate, Tokenizer};
 
+pub use classify::Classifier;
 use protocol::*;
 pub use worker::EngineHandle;
 use worker::{LoraCmd, OutputRx};
@@ -58,6 +60,9 @@ pub struct ServerState {
     pub reasoning_parser: Option<String>,
     /// How `/v1/embeddings` and `/encode` pool hidden states.
     pub embedding_pooling: Pooling,
+    /// Set for a sequence-classification or reward model: `/v1/classify`
+    /// works, and embeddings are the raw head scores (not normalized).
+    pub classifier: Option<Classifier>,
     /// Served at `/metrics` when set (`--enable-metrics`).
     pub metrics: Option<Arc<metrics::Metrics>>,
     /// `--enable-custom-logit-processor`.
@@ -99,6 +104,7 @@ impl ServerState {
             tool_call_parser: None,
             reasoning_parser: None,
             embedding_pooling: Pooling::Last,
+            classifier: None,
             metrics: None,
             enable_custom_logit_processor: false,
             watermark: None,
@@ -185,6 +191,12 @@ impl ServerState {
         self
     }
 
+    /// Marks the model as a classification or reward model.
+    pub fn with_classifier(mut self, classifier: Classifier) -> Self {
+        self.classifier = Some(classifier);
+        self
+    }
+
     /// Sets how embeddings are pooled.
     pub fn with_embedding_pooling(mut self, pooling: Pooling) -> Self {
         self.embedding_pooling = pooling;
@@ -227,6 +239,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/encode", post(encode_native))
+        .route("/v1/classify", post(classify::classify))
         .route("/v1/score", post(score))
         .route("/v1/rerank", post(rerank))
         .route("/v1/messages", post(anthropic::messages))
@@ -907,7 +920,11 @@ async fn embed(
                 }
                 e.truncate(d);
             }
-            normalize(&mut e);
+            // A score head's output is not normalized (SGLang's
+            // Pooler(LAST, normalize=False) for these models).
+            if s.classifier.is_none() {
+                normalize(&mut e);
+            }
             Ok((e, c.prompt_tokens, c.cached_tokens))
         })
         .collect()
@@ -2171,17 +2188,6 @@ async fn rerank(
             ));
         }
     }
-    let Some(tmpl) = s
-        .chat_template
-        .as_ref()
-        .filter(|t| is_yes_no_reranker(t.source()))
-    else {
-        return Err(AppError::bad(
-            "this server reranks only with a yes/no reranker chat template \
-             (Qwen3-Reranker style); cross-encoder rerankers need a \
-             sequence-classification model, which is not supported",
-        ));
-    };
     let nontext =
         |e: String| AppError::bad(format!("only text rerank inputs are supported, got {e}"));
     let query = rerank_text(&req.query).map_err(nontext)?;
@@ -2190,6 +2196,36 @@ async fn rerank(
         .iter()
         .map(|d| rerank_text(d).map_err(nontext))
         .collect::<Result<_>>()?;
+    let Some(tmpl) = s
+        .chat_template
+        .as_ref()
+        .filter(|t| is_yes_no_reranker(t.source()))
+    else {
+        if s.classifier.is_none() {
+            return Err(AppError::bad(
+                "this server reranks with a yes/no reranker chat template \
+                 (Qwen3-Reranker style) or a sequence-classification \
+                 (cross-encoder) model; this model is neither",
+            ));
+        }
+        // Cross-encoder: each (query, document) pair through the
+        // tokenizer's pair encoding, scored by the head's first output.
+        let pairs = docs
+            .iter()
+            .map(|d| {
+                s.tokenizer
+                    .encode_pair(&query, d, true)
+                    .map_err(|e| AppError::bad(e.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let n = pairs.len();
+        let out = embed(&s, pairs, None, vec![None; n]).await?;
+        let scores: Vec<f64> = out
+            .iter()
+            .map(|(e, _, _)| e.first().copied().unwrap_or_default() as f64)
+            .collect();
+        return Ok(Json(rerank_body(&req, scores)).into_response());
+    };
 
     let yes_no = |w: &str| -> Result<u32> {
         match encode(&s, w, false)?.as_slice() {
@@ -2231,7 +2267,7 @@ async fn rerank(
     }
     let labels = vec![vec![yes, no]; prompts.len()];
     let out = label_logprobs(&s, prompts, &labels).await?;
-    let mut results: Vec<(f64, usize)> = out
+    let results: Vec<(f64, usize)> = out
         .iter()
         .enumerate()
         .map(|(i, (lps, _))| {
@@ -2240,11 +2276,21 @@ async fn rerank(
             (if sum == 0.0 { 0.0 } else { p[0] / sum }, i)
         })
         .collect();
+    Ok(Json(rerank_body(
+        &req,
+        results.into_iter().map(|r| r.0).collect(),
+    ))
+    .into_response())
+}
+
+/// Results sorted by score, best first, cut to `top_n`.
+fn rerank_body(req: &RerankRequest, scores: Vec<f64>) -> Vec<Value> {
+    let mut results: Vec<(f64, usize)> = scores.into_iter().zip(0..).collect();
     results.sort_by(|a, b| b.0.total_cmp(&a.0));
     if let Some(n) = req.top_n {
         results.truncate(n as usize);
     }
-    let body: Vec<Value> = results
+    results
         .into_iter()
         .map(|(score, i)| {
             let mut r = json!({"score": score, "index": i, "meta_info": null});
@@ -2253,6 +2299,5 @@ async fn rerank(
             }
             r
         })
-        .collect();
-    Ok(Json(body).into_response())
+        .collect()
 }

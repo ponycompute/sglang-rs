@@ -999,3 +999,51 @@ fn lora_limits_and_disabled_lora() {
     assert!(Engine::new(m, tok, bad).is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn classification_models_score_the_last_token_and_refuse_generation() {
+    let tok = Arc::new(test_tokenizer());
+    let mut mcfg = ModelConfig::tiny(tok.vocab_size());
+    mcfg.architectures = vec!["LlamaForSequenceClassification".into()];
+    mcfg.num_labels = Some(4);
+    let reference = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let prompt = "hello world, the cat sat on the mat";
+    let ids = tok.encode(prompt, false).unwrap();
+    let mut kv = reference.new_kv_pool(64);
+    let slots: Vec<usize> = (0..ids.len()).collect();
+    let want = reference
+        .forward(
+            &[sglang_model::RowInput {
+                tokens: &ids,
+                start: 0,
+                kv_indices: &slots,
+                logits: sglang_model::Logits::HiddenLast,
+            }],
+            &mut kv,
+        )
+        .unwrap()
+        .remove(0);
+    assert_eq!(want.len(), 4);
+    for chunk in [None, Some(4)] {
+        let mut c = EngineConfig::new(512);
+        c.scheduler.chunked_prefill_size = chunk;
+        let mut e = Engine::new(
+            Llama::random(&mcfg, 11, &Device::Cpu).unwrap(),
+            tok.clone(),
+            c,
+        )
+        .unwrap();
+        assert!(e.is_classifier());
+        // Whatever pooling is asked for, the head reads the last token.
+        let r = GenerateRequest {
+            embed: Some(Pooling::Mean),
+            ..req(&e, prompt, greedy(1))
+        };
+        let got = e.generate(vec![r]).unwrap();
+        assert_close(got[0].embedding.as_ref().unwrap(), &want, "classifier");
+        assert!(matches!(
+            e.add_request(req(&e, prompt, greedy(3))),
+            Err(EngineError::InvalidRequest(_))
+        ));
+    }
+}

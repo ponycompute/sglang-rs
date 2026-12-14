@@ -79,6 +79,22 @@ impl Tokenizer {
         self.inner.get_vocab_size(true)
     }
 
+    /// Encodes a sentence pair with the tokenizer's pair template (a
+    /// cross-encoder's `tokenizer(query, document)`).
+    pub fn encode_pair(
+        &self,
+        first: &str,
+        second: &str,
+        add_special_tokens: bool,
+    ) -> Result<Vec<u32>, TokenizerError> {
+        Ok(self
+            .inner
+            .encode((first, second), add_special_tokens)
+            .map_err(err)?
+            .get_ids()
+            .to_vec())
+    }
+
     pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, TokenizerError> {
         Ok(self
             .inner

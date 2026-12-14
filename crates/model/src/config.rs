@@ -76,6 +76,40 @@ pub struct ModelConfig {
     pub decoder_sparse_step: Option<usize>,
     #[serde(default)]
     pub mlp_only_layers: Option<Vec<usize>>,
+
+    /// Sequence classification and reward models: the number of scores.
+    #[serde(default)]
+    pub num_labels: Option<usize>,
+    /// Class names by index (Hugging Face writes the keys as strings).
+    #[serde(default)]
+    pub id2label: Option<std::collections::BTreeMap<String, String>>,
+    /// `multi_label_classification` makes `/v1/classify` use sigmoid.
+    #[serde(default)]
+    pub problem_type: Option<String>,
+}
+
+/// What a model computes from its final hidden states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Head {
+    /// Next-token logits (`*ForCausalLM`).
+    Lm,
+    /// A bias-free linear score head on the last token
+    /// (`*ForSequenceClassification`).
+    Classify,
+    /// Linear, ReLU, linear (with biases) on the last token
+    /// (`Qwen2ForRewardModel`, `Qwen3ForRewardModel`).
+    RewardMlp,
+}
+
+/// The causal-LM architecture a classification or reward architecture is
+/// built on (`Qwen2ForRewardModel` is `Qwen2ForCausalLM` plus a head).
+pub fn base_architecture(arch: &str) -> String {
+    for suffix in ["ForSequenceClassification", "ForRewardModel"] {
+        if let Some(stem) = arch.strip_suffix(suffix) {
+            return format!("{stem}ForCausalLM");
+        }
+    }
+    arch.to_string()
 }
 
 impl Default for ModelConfig {
@@ -113,6 +147,9 @@ impl Default for ModelConfig {
             norm_topk_prob: None,
             decoder_sparse_step: None,
             mlp_only_layers: None,
+            num_labels: None,
+            id2label: None,
+            problem_type: None,
         }
     }
 }
@@ -193,6 +230,7 @@ impl ModelConfig {
     /// The decoder family of the first supported architecture.
     pub fn family(&self) -> Family {
         for a in &self.architectures {
+            let a = base_architecture(a);
             let f = match a.as_str() {
                 "Qwen3ForCausalLM" => Family::Qwen3,
                 "GemmaForCausalLM" => Family::Gemma,
@@ -307,10 +345,58 @@ impl ModelConfig {
 
     pub fn qkv_bias(&self) -> bool {
         self.attention_bias
-            || self
-                .architectures
-                .iter()
-                .any(|a| a == "Qwen2ForCausalLM" || a == "Qwen2MoeForCausalLM")
+            || self.architectures.iter().any(|a| {
+                let a = base_architecture(a);
+                a == "Qwen2ForCausalLM" || a == "Qwen2MoeForCausalLM"
+            })
+    }
+
+    /// The head on top of the decoder, from the architecture name.
+    pub fn head(&self) -> Head {
+        for a in &self.architectures {
+            if a.ends_with("ForSequenceClassification") {
+                return Head::Classify;
+            }
+            if a == "Qwen2ForRewardModel" || a == "Qwen3ForRewardModel" {
+                return Head::RewardMlp;
+            }
+        }
+        Head::Lm
+    }
+
+    /// The number of scores a classification or reward head returns:
+    /// `num_labels`, else the size of `id2label`, else Hugging Face's
+    /// default (2 for classification, 1 for reward models).
+    pub fn num_labels(&self) -> usize {
+        self.num_labels
+            .or_else(|| self.id2label.as_ref().map(|m| m.len()))
+            .unwrap_or(match self.head() {
+                Head::RewardMlp => 1,
+                _ => 2,
+            })
+    }
+
+    /// Class names by index: `id2label`, or `LABEL_i`.
+    pub fn label_names(&self) -> Vec<String> {
+        (0..self.num_labels())
+            .map(|i| {
+                self.id2label
+                    .as_ref()
+                    .and_then(|m| m.get(&i.to_string()).cloned())
+                    .unwrap_or_else(|| format!("LABEL_{i}"))
+            })
+            .collect()
+    }
+
+    /// The architecture names `from_dir` accepts: the supported causal LMs
+    /// and their sequence-classification and reward variants.
+    pub fn is_supported(&self) -> bool {
+        self.architectures.iter().any(|a| {
+            let ok_head = !a.ends_with("ForRewardModel")
+                || a == "Qwen2ForRewardModel"
+                || a == "Qwen3ForRewardModel";
+            ok_head && SUPPORTED_ARCHITECTURES.contains(&base_architecture(a).as_str())
+        })
     }
 
     /// Floats per token per layer for K (and again for V).

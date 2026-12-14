@@ -45,7 +45,8 @@ tests use small randomly initialised models.
 | Max running requests | `--max-running-requests` | `lib.rs` | done |
 | Priority scheduling and preemption | `prefill_admission.py` (`preempt_to_schedule`), `schedule_policies/` | `policy.rs`, `lib.rs` (`preempt_for`) | done |
 | Overlap scheduling (CPU/GPU pipelining) | `managers/overlap_*`, `tp_worker` | scheduler: `DecodeRow::input` = future token; engine: runner thread one pass ahead (`EngineConfig::overlap`), stale tokens of retracted requests rolled back | done |
-| Bounded LPM, dynamic chunk sizing | `schedule_policies/bounded_lpm.py` | | not started |
+| Bounded LPM | `schedule_policies/bounded_lpm.py`, `lpm_opportunity.py` | `crates/scheduler/src/bounded_lpm.rs`: on an LPM queue longer than 128 (no priority scheduling), every 32 passes the gate runs SGLang's `competition_opportunity` over the first 64 requests (reuse pairs sharing 4096 leading tokens per namespace whose intervening working set exceeds KV capacity; engage when the risk reaches 1.5x capacity); admission then takes the fixed 64-request batch in LPM order, and one fallback batch once a member is skipped. Off with the session radix cache, as in SGLang | done (CPU) |
+| Dynamic chunk sizing | `scheduler_components/dynamic_chunk_sizer.py` | SGLang uses it only with pipeline parallelism (`pp_size > 1`) | needs GPU |
 | PD disaggregation | `disaggregation/` | | needs GPU |
 | Data / tensor / pipeline / expert parallelism | `managers/data_parallel_*`, `distributed/` | | needs GPU |
 

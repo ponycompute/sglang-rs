@@ -175,6 +175,21 @@ chunked request waits and closes the pass (`chunked_req_waits`).
 Not ported: dynamic chunk sizing, `chunked_req_limit` from the planner,
 Mamba/SWA grid alignment, exact chunk fill, pipeline-parallel chunk handling.
 
+### Bounded LPM
+
+LPM falls back to FCFS on a queue longer than 128 so ranking stays cheap.
+SGLang's bounded LPM keeps cache-aware order in that case when it pays:
+every 32 passes a gate looks at the first 64 requests, finds pairs that
+share their first 4096 tokens in one namespace, and adds up the prefixes
+whose intervening requests (their distinct tokens, counted along sorted
+order) would push the prefix out of the KV pool. When that risk reaches
+1.5x the pool, those 64 requests become a fixed batch: each pass ranks
+them by LPM and admits only from them until they are gone, then the next
+batch is picked. A member skipped for a temporary reason (the LoRA limit)
+opens one fallback batch of the next 64. `bounded_lpm.rs` keeps the batch
+by rid; `Scheduler::admit_bounded` runs the batch and the fallback, and
+the rest of the queue keeps its order.
+
 ### Retraction and the new-token ratio
 
 SGLang admits requests by reserving room for the tokens that running

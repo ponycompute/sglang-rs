@@ -242,17 +242,7 @@ impl SchedulePlanner {
                 });
                 return head == waiting.len();
             }
-            SchedulePolicy::Lpm => {
-                let deprioritized = compute_prefix_matches(waiting, cache, None);
-                // Stable sort keeps arrival order among equal keys.
-                waiting.sort_by_key(|r| {
-                    if deprioritized.contains(&r.rid) {
-                        (1, 0)
-                    } else {
-                        (0, usize::MAX - r.prefix_len())
-                    }
-                });
-            }
+            SchedulePolicy::Lpm => rank_lpm(waiting, cache),
             SchedulePolicy::DfsWeight => {
                 compute_prefix_matches(waiting, cache, None);
                 let nodes: Vec<_> = waiting.iter().map(|r| r.last_node).collect();
@@ -384,6 +374,20 @@ fn cmp_f64_key(a: (f64, u64), b: (f64, u64)) -> Ordering {
 }
 
 /// Uncached prompt and output tokens of `r`, at least 1 (SGLang: `prefill_work`).
+/// LPM order: longest cached prefix first; requests whose shared prefix
+/// another one in the batch computes go last. Matches every request.
+pub fn rank_lpm(waiting: &mut [Request], cache: &mut RadixCache) {
+    let deprioritized = compute_prefix_matches(waiting, cache, None);
+    // Stable sort keeps arrival order among equal keys.
+    waiting.sort_by_key(|r| {
+        if deprioritized.contains(&r.rid) {
+            (1, 0)
+        } else {
+            (0, usize::MAX - r.prefix_len())
+        }
+    });
+}
+
 pub fn prefill_work(r: &Request) -> usize {
     r.input_ids.len().saturating_sub(r.prefix_len()).max(1)
 }

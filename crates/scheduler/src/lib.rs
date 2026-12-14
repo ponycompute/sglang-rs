@@ -8,6 +8,7 @@
 //! [`PrefillBatch`] and reporting tokens with [`Scheduler::on_decode_token`].
 
 mod adder;
+pub mod bounded_lpm;
 mod policy;
 mod pool;
 mod ratio;
@@ -286,10 +287,22 @@ impl std::fmt::Display for SchedulerError {
 
 impl std::error::Error for SchedulerError {}
 
+/// What [`Scheduler::try_admit`] did with a request.
+enum Admit {
+    Admitted(u64),
+    /// Left in the queue for a temporary reason; admission goes on.
+    Skipped(u64),
+    /// Did not fit; admission stops this pass.
+    Stop,
+}
+
 /// Owns the waiting queue, the running set, the radix cache and the KV pool.
 #[derive(Debug)]
 pub struct Scheduler {
     planner: SchedulePlanner,
+    /// Bounded LPM on long LPM queues (off with priority scheduling, as
+    /// in SGLang).
+    bounded: Option<bounded_lpm::BoundedLpm>,
     max_prefill_tokens: usize,
     chunked_prefill_size: Option<usize>,
     pub cache: RadixCache,
@@ -322,6 +335,8 @@ impl Scheduler {
     pub fn new(config: SchedulerConfig) -> Self {
         Self {
             planner: config.planner().expect("invalid schedule policy options"),
+            bounded: (config.policy == SchedulePolicy::Lpm && config.priority.is_none())
+                .then(|| bounded_lpm::BoundedLpm::new(policy::PREFIX_MATCH_MAX_QUEUE)),
             processed_tokens: 0,
             max_running_requests: config.max_running_requests,
             max_loras_per_batch: config.max_loras_per_batch,
@@ -848,6 +863,18 @@ impl Scheduler {
     fn admit_waiting(&mut self, adder: &mut PrefillAdder, extra_running: usize) -> Vec<u64> {
         let mut preempted = Vec::new();
         let mut waiting = std::mem::take(&mut self.waiting);
+        let mut loras: Option<HashSet<Option<u64>>> = self.max_loras_per_batch.map(|_| {
+            self.running
+                .values()
+                .map(|r| r.req.lora_id)
+                .chain(self.chunked.iter().map(|r| r.req.lora_id))
+                .chain(adder.can_run.iter().map(|a| a.req.lora_id))
+                .collect()
+        });
+        if self.refresh_bounded(&waiting) {
+            self.admit_bounded(waiting, adder, extra_running, &mut loras, &mut preempted);
+            return preempted;
+        }
         let routing_keys = (self.planner.policy() == SchedulePolicy::RoutingKey).then(|| {
             let mut counts: HashMap<String, usize> = HashMap::new();
             for k in self
@@ -875,54 +902,137 @@ impl Scheduler {
                 );
             }
         }
-        let mut loras: Option<HashSet<Option<u64>>> = self.max_loras_per_batch.map(|_| {
-            self.running
-                .values()
-                .map(|r| r.req.lora_id)
-                .chain(self.chunked.iter().map(|r| r.req.lora_id))
-                .chain(adder.can_run.iter().map(|a| a.req.lora_id))
-                .collect()
-        });
         let mut queue = waiting.into_iter();
         for req in queue.by_ref() {
-            if let (Some(set), Some(max)) = (&loras, self.max_loras_per_batch) {
-                if !set.contains(&req.lora_id) && set.len() >= max {
-                    // SGLang skips it and keeps scanning the queue.
-                    self.waiting.push(req);
-                    continue;
-                }
-            }
-            let lora_id = req.lora_id;
-            let running = self.running.len()
-                + adder.can_run.len()
-                + usize::from(self.chunked.is_some())
-                + extra_running;
-            let at_limit = self.max_running_requests.is_some_and(|m| running >= m);
-            if at_limit && !self.preempt_for(&req, adder, true, &mut preempted) {
-                self.waiting.push(req);
-                break;
-            }
-            match adder.add_one_req(req, &mut self.cache) {
-                Ok(()) => {}
-                Err((req, AddReqResult::NoToken))
-                    if self.preempt_for(&req, adder, false, &mut preempted) =>
-                {
-                    if let Err((req, _)) = adder.add_one_req(req, &mut self.cache) {
-                        self.waiting.push(req);
-                        break;
-                    }
-                }
-                Err((req, _reason)) => {
-                    self.waiting.push(req);
-                    break;
-                }
-            }
-            if let Some(set) = &mut loras {
-                set.insert(lora_id);
+            match self.try_admit(req, adder, extra_running, &mut loras, &mut preempted) {
+                Admit::Admitted(_) | Admit::Skipped(_) => {}
+                Admit::Stop => break,
             }
         }
         self.waiting.extend(queue);
         preempted
+    }
+
+    /// Whether admission is limited to bounded LPM's batch.
+    pub fn bounded_lpm_active(&self) -> bool {
+        self.bounded.as_ref().is_some_and(|b| b.active)
+    }
+
+    /// Engages, keeps or releases bounded LPM for this pass. Returns
+    /// whether admission is limited to its batches.
+    fn refresh_bounded(&mut self, waiting: &[Request]) -> bool {
+        let gate_open = self.closed_sessions.is_none();
+        let capacity = self.pool.capacity();
+        match &mut self.bounded {
+            Some(b) => {
+                b.refresh(waiting, capacity, gate_open);
+                b.active
+            }
+            None => false,
+        }
+    }
+
+    /// Admission under bounded LPM (SGLang's `admission_candidates`): the
+    /// current batch in LPM order, then, if a member was skipped, at most
+    /// one fallback batch; the rest of the queue waits in arrival order.
+    fn admit_bounded(
+        &mut self,
+        waiting: Vec<Request>,
+        adder: &mut PrefillAdder,
+        extra_running: usize,
+        loras: &mut Option<HashSet<Option<u64>>>,
+        preempted: &mut Vec<u64>,
+    ) {
+        let b = self.bounded.as_mut().expect("bounded LPM is on");
+        b.reset_skipped();
+        let members: HashSet<u64> = b.members.iter().copied().collect();
+        let (mut batch, mut rest): (Vec<Request>, Vec<Request>) =
+            waiting.into_iter().partition(|r| members.contains(&r.rid));
+        policy::rank_lpm(&mut batch, &mut self.cache);
+        let mut stopped = false;
+        let mut left = Vec::new();
+        let mut it = batch.into_iter();
+        for req in it.by_ref() {
+            match self.try_admit(req, adder, extra_running, loras, preempted) {
+                Admit::Admitted(rid) => self.bounded.as_mut().unwrap().retire(rid),
+                Admit::Skipped(rid) => self.bounded.as_mut().unwrap().mark_skipped(rid),
+                Admit::Stop => {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        left.extend(it);
+        let b = self.bounded.as_mut().unwrap();
+        if !stopped && b.any_skipped() {
+            let rids: Vec<u64> = rest.iter().map(|r| r.rid).collect();
+            let next: HashSet<u64> = b.next_batch(&rids).into_iter().collect();
+            let (mut fallback, others): (Vec<Request>, Vec<Request>) =
+                rest.into_iter().partition(|r| next.contains(&r.rid));
+            rest = others;
+            policy::rank_lpm(&mut fallback, &mut self.cache);
+            let mut it = fallback.into_iter();
+            for req in it.by_ref() {
+                match self.try_admit(req, adder, extra_running, loras, preempted) {
+                    Admit::Admitted(rid) => self.bounded.as_mut().unwrap().retire(rid),
+                    Admit::Skipped(_) => {}
+                    Admit::Stop => break,
+                }
+            }
+            left.extend(it);
+        }
+        // try_admit put skipped and refused requests back already.
+        self.waiting.extend(left);
+        self.waiting.extend(rest);
+    }
+
+    /// Tries to admit one request. A refused request goes back to the
+    /// waiting queue.
+    fn try_admit(
+        &mut self,
+        req: Request,
+        adder: &mut PrefillAdder,
+        extra_running: usize,
+        loras: &mut Option<HashSet<Option<u64>>>,
+        preempted: &mut Vec<u64>,
+    ) -> Admit {
+        let rid = req.rid;
+        if let (Some(set), Some(max)) = (&*loras, self.max_loras_per_batch) {
+            if !set.contains(&req.lora_id) && set.len() >= max {
+                // SGLang skips it and keeps scanning the queue.
+                self.waiting.push(req);
+                return Admit::Skipped(rid);
+            }
+        }
+        let lora_id = req.lora_id;
+        let running = self.running.len()
+            + adder.can_run.len()
+            + usize::from(self.chunked.is_some())
+            + extra_running;
+        let at_limit = self.max_running_requests.is_some_and(|m| running >= m);
+        if at_limit && !self.preempt_for(&req, adder, true, preempted) {
+            self.waiting.push(req);
+            return Admit::Stop;
+        }
+        match adder.add_one_req(req, &mut self.cache) {
+            Ok(()) => {}
+            Err((req, AddReqResult::NoToken))
+                if self.preempt_for(&req, adder, false, preempted) =>
+            {
+                if let Err((req, _)) = adder.add_one_req(req, &mut self.cache) {
+                    self.waiting.push(req);
+                    return Admit::Stop;
+                }
+            }
+            Err((req, _reason)) => {
+                self.waiting.push(req);
+                return Admit::Stop;
+            }
+        }
+        if let Some(set) = loras {
+            set.insert(lora_id);
+        }
+        Admit::Admitted(rid)
     }
 
     /// Retracts running requests less urgent than `req` so that it fits

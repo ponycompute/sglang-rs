@@ -1194,3 +1194,44 @@ fn session_kv_is_evicted_after_unreferenced_kv() {
     assert_eq!(run(false), 39);
     assert_eq!(run(true), 0);
 }
+
+#[test]
+fn bounded_lpm_keeps_ranking_a_long_queue() {
+    let run = |policy: SchedulePolicy| {
+        let mut s = sched(policy, 10_000, 6_000);
+        // 130 requests: even ones share a 5000-token prefix, odd ones are
+        // large and unrelated. FCFS would evict the shared prefix between
+        // its uses; the gate sees that.
+        for i in 0..130u64 {
+            let ids = if i % 2 == 0 {
+                prompt(1, 5000, 10 + i as usize % 7)
+            } else {
+                prompt(100 + i as u32, 0, 6000)
+            };
+            s.add_request(Request::new(i, ids, 1, i));
+        }
+        let b1 = s.get_next_batch().unwrap();
+        assert_eq!(b1.cached_tokens, 0);
+        let first = b1.rids()[0];
+        run_to_end(&mut s, first, 1);
+        let b2 = s.get_next_batch().unwrap();
+        (s.bounded_lpm_active(), b2.cached_tokens)
+    };
+    let (active, cached) = run(SchedulePolicy::Lpm);
+    assert!(active);
+    // Every shared-prefix member fits beside the cached prefix now.
+    assert!(cached >= 5000, "{cached}");
+    // FCFS (what LPM falls back to on a long queue without the bounded
+    // batch) runs the unrelated request next.
+    assert_eq!(run(SchedulePolicy::Fcfs), (false, 0));
+}
+
+#[test]
+fn bounded_lpm_stays_off_without_shared_prefixes() {
+    let mut s = sched(SchedulePolicy::Lpm, 100_000, 6_000);
+    for i in 0..130u64 {
+        s.add_request(Request::new(i, prompt(i as u32, 0, 20), 1, i));
+    }
+    s.get_next_batch().unwrap();
+    assert!(!s.bounded_lpm_active());
+}

@@ -468,20 +468,14 @@ impl RadixCache {
         for (i, n) in self.nodes.iter().enumerate() {
             let Some(n) = n else { continue };
             assert_eq!(n.key.len(), n.value.len(), "node {i}: key/value length");
-            if n.parent.is_none() {
-                assert!(n.key.is_empty(), "root shape");
-                assert!(
-                    i == 0 || self.ns_roots.values().any(|r| r.0 == i),
-                    "node {i}: orphan root"
-                );
-            } else {
+            if let Some(parent) = n.parent {
                 assert!(!n.key.is_empty(), "node {i}: empty key");
                 assert_eq!(
                     n.key.len() % self.page_size,
                     0,
                     "node {i}: not page aligned"
                 );
-                let p = self.node(n.parent.expect("parent"));
+                let p = self.node(parent);
                 assert_eq!(p.children.get(self.first_page(&n.key)), Some(&NodeId(i)));
                 assert!(p.lock_ref >= n.lock_ref || p.parent.is_none());
                 if n.lock_ref == 0 {
@@ -489,6 +483,12 @@ impl RadixCache {
                 } else {
                     protected += n.key.len();
                 }
+            } else {
+                assert!(n.key.is_empty(), "root shape");
+                assert!(
+                    i == 0 || self.ns_roots.values().any(|r| r.0 == i),
+                    "node {i}: orphan root"
+                );
             }
             for (k, c) in &n.children {
                 assert_eq!(self.node(*c).parent, Some(NodeId(i)), "child parent link");

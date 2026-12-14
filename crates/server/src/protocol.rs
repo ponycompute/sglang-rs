@@ -159,6 +159,10 @@ pub struct GenerateBody {
     /// none.
     #[serde(default)]
     pub logprob_start_len: Option<i64>,
+    /// With `return_logprob`, token ids whose logprobs are returned at
+    /// every output position (`output_token_ids_logprobs`).
+    #[serde(default)]
+    pub token_ids_logprob: Option<Vec<u32>>,
     #[serde(default)]
     pub priority: Option<i64>,
 }
@@ -266,4 +270,82 @@ pub struct EncodeBody {
     pub input_ids: Option<IdsOrBatch>,
     #[serde(default)]
     pub dimensions: Option<usize>,
+}
+
+/// A text or pre-tokenized `/v1/score` query.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ScoreQuery {
+    Text(String),
+    Ids(Vec<u32>),
+}
+
+/// `/v1/score` items: one text, several texts, or token-id lists.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ScoreItems {
+    Text(String),
+    Texts(Vec<String>),
+    IdLists(Vec<Vec<u32>>),
+}
+
+/// Label ids shared by every item, or one list per item.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum LabelIds {
+    Shared(Vec<u32>),
+    PerItem(Vec<Vec<u32>>),
+}
+
+/// SGLang's `/v1/score` body (`ScoringRequest`), without embedding
+/// overrides and setwise readout.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScoringRequest {
+    #[serde(default)]
+    pub query: Option<ScoreQuery>,
+    #[serde(default)]
+    pub items: Option<ScoreItems>,
+    #[serde(default)]
+    pub label_token_ids: Option<LabelIds>,
+    #[serde(default)]
+    pub apply_softmax: bool,
+    #[serde(default = "one")]
+    pub temperature: f64,
+    #[serde(default)]
+    pub return_token_logprobs: bool,
+    #[serde(default)]
+    pub item_first: bool,
+    #[serde(default)]
+    pub return_pooled_hidden_states: bool,
+    #[serde(default)]
+    pub score_extraction_token: Option<String>,
+    #[serde(default)]
+    pub embed_override_token_id: Option<u32>,
+    #[serde(default)]
+    pub rid: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+/// SGLang's `/v1/rerank` body (`V1RerankReqInput`), text documents only.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RerankRequest {
+    pub query: Value,
+    pub documents: Vec<Value>,
+    #[serde(default)]
+    pub instruct: Option<String>,
+    #[serde(default)]
+    pub top_n: Option<i64>,
+    #[serde(default = "yes")]
+    pub return_documents: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+fn yes() -> bool {
+    true
 }

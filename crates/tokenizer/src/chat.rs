@@ -38,6 +38,7 @@ impl std::error::Error for ChatTemplateError {}
 /// A compiled chat template plus the special tokens it may refer to.
 pub struct ChatTemplate {
     env: Environment<'static>,
+    source: String,
     pub bos_token: Option<String>,
     pub eos_token: Option<String>,
 }
@@ -111,6 +112,7 @@ impl ChatTemplate {
             .map_err(|e| ChatTemplateError(e.to_string()))?;
         Ok(Self {
             env,
+            source: source.to_string(),
             bos_token,
             eos_token,
         })
@@ -140,6 +142,26 @@ impl ChatTemplate {
             _ => None,
         };
         Self::new(&source, token("bos_token"), token("eos_token"))
+    }
+
+    /// The template's Jinja source.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Renders the source with only `vars` defined, the way SGLang's
+    /// reranker renders a template (a plain Jinja environment: no block
+    /// trimming and no special tokens).
+    pub fn render_plain(
+        &self,
+        vars: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<String, ChatTemplateError> {
+        let mut env = Environment::new();
+        minijinja_contrib::add_to_environment(&mut env);
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_function("raise_exception", raise_exception);
+        env.render_str(&self.source, Value::from_serialize(vars))
+            .map_err(|e| ChatTemplateError(e.to_string()))
     }
 
     pub fn render(

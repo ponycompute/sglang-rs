@@ -32,6 +32,12 @@ pub const EOS: &str = "<|eos|>";
 /// Byte-level BPE with the 256 byte tokens (ids 0..256 in byte order), a
 /// few English merges, and `<|eos|>` as a special token.
 pub fn test_tokenizer() -> Tokenizer {
+    test_tokenizer_with_merges(&[])
+}
+
+/// [`test_tokenizer`] with `extra` merges after its own (each adds one
+/// token, so `("y", "e"), ("ye", "s")` makes `yes` a single token).
+pub fn test_tokenizer_with_merges(extra: &[(&str, &str)]) -> Tokenizer {
     let chars = bytes_to_unicode();
     let mut vocab: HashMap<String, u32> = HashMap::new();
     for (b, c) in chars.iter().enumerate() {
@@ -52,7 +58,7 @@ pub fn test_tokenizer() -> Tokenizer {
         ("Ġth", "e"),
     ];
     let mut merges = Vec::new();
-    for (a, b) in merges_src {
+    for &(a, b) in merges_src.iter().chain(extra) {
         let id = vocab.len() as u32;
         vocab.insert(format!("{a}{b}"), id);
         merges.push((a.to_string(), b.to_string()));

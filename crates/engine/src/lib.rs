@@ -81,6 +81,9 @@ pub struct GenerateRequest {
     /// Return a pooled hidden state instead of generating (an embedding
     /// request). Sampling params other than the length limit are ignored.
     pub embed: Option<Pooling>,
+    /// With `return_logprob`, also return these tokens' logprobs at every
+    /// sampled position (SGLang's `token_ids_logprob`, used by `/v1/score`).
+    pub token_ids_logprob: Vec<u32>,
 }
 
 /// How an embedding is pooled from the final hidden states (SGLang's
@@ -586,6 +589,11 @@ impl Engine {
                 req.top_logprobs_num
             } else {
                 0
+            },
+            token_ids_logprob: if req.return_logprob {
+                req.token_ids_logprob.clone()
+            } else {
+                Vec::new()
             },
             prompt: req.input_ids.clone(),
             params: params.clone(),

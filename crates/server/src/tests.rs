@@ -16,7 +16,21 @@ fn app_with(tool_call_parser: Option<&str>) -> Router {
 }
 
 fn app_full(tool_call_parser: Option<&str>, reasoning_parser: Option<&str>) -> Router {
-    let tok = Arc::new(test_tokenizer());
+    app_custom(
+        test_tokenizer(),
+        PLAIN_CHAT_TEMPLATE,
+        tool_call_parser,
+        reasoning_parser,
+    )
+}
+
+fn app_custom(
+    tok: sglang_tokenizer::Tokenizer,
+    template: &str,
+    tool_call_parser: Option<&str>,
+    reasoning_parser: Option<&str>,
+) -> Router {
+    let tok = Arc::new(tok);
     let t2 = tok.clone();
     let engine = EngineHandle::spawn(move || {
         let mcfg = ModelConfig::tiny(t2.vocab_size());
@@ -24,7 +38,7 @@ fn app_full(tool_call_parser: Option<&str>, reasoning_parser: Option<&str>) -> R
         Engine::new(model, t2, EngineConfig::new(512)).unwrap()
     })
     .unwrap();
-    let tmpl = ChatTemplate::new(PLAIN_CHAT_TEMPLATE, None, None).unwrap();
+    let tmpl = ChatTemplate::new(template, None, None).unwrap();
     let state = ServerState::new(
         engine,
         tok,
@@ -833,4 +847,247 @@ async fn chat_reasoning_content_split_streamed_and_toggled() {
     let m = &v["choices"][0]["message"];
     assert!(m["reasoning_content"].is_null(), "{v}");
     assert_eq!(m["content"], json!(format!("{thought}</think>{answer}")));
+}
+
+#[tokio::test]
+async fn score_label_probabilities() {
+    let app = app();
+    let a = "a".as_bytes()[0] as u32;
+    let b = "b".as_bytes()[0] as u32;
+    let (s, v) = post(
+        &app,
+        "/v1/score",
+        json!({"query": "the cat ", "items": ["sat", "ran"], "label_token_ids": [a, b]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["object"], "scoring");
+    let scores = v["scores"].as_array().unwrap();
+    assert_eq!(scores.len(), 2);
+    for row in scores {
+        let row = row.as_array().unwrap();
+        assert_eq!(row.len(), 2);
+        let sum: f64 = row.iter().map(|x| x.as_f64().unwrap()).sum();
+        assert!(sum > 0.0 && sum < 1.0, "{row:?}");
+    }
+
+    // The scores are the probabilities /generate reports for the same
+    // prompt's next token.
+    let (_, g) = post(
+        &app,
+        "/generate",
+        json!({"text": "the cat sat", "sampling_params": greedy(1),
+               "return_logprob": true, "token_ids_logprob": [a, b]}),
+    )
+    .await;
+    let ids = &g["meta_info"]["output_token_ids_logprobs"][0];
+    assert_eq!(ids[0][1], a);
+    let lp_a = ids[0][0].as_f64().unwrap();
+    assert!((lp_a.exp() - scores[0][0].as_f64().unwrap()).abs() < 1e-5);
+    assert_eq!(
+        v["usage"]["prompt_tokens"].as_u64().unwrap(),
+        2 * g["meta_info"]["prompt_tokens"].as_u64().unwrap()
+    );
+
+    // Softmax over the labels sums to one; a temperature sharpens it.
+    let (_, sm) = post(
+        &app,
+        "/v1/score",
+        json!({"query": "the cat ", "items": "sat", "label_token_ids": [a, b],
+               "apply_softmax": true, "return_token_logprobs": true}),
+    )
+    .await;
+    let row: Vec<f64> = sm["scores"][0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap())
+        .collect();
+    assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+    assert_eq!(sm["token_logprobs"][0].as_array().unwrap().len(), 2);
+    let (_, cold) = post(
+        &app,
+        "/v1/score",
+        json!({"query": "the cat ", "items": "sat", "label_token_ids": [a, b],
+               "apply_softmax": true, "temperature": 0.5}),
+    )
+    .await;
+    let c0 = cold["scores"][0][0].as_f64().unwrap();
+    assert!((c0 - 0.5).abs() >= (row[0] - 0.5).abs());
+
+    // Token ids, item_first, per-item labels.
+    let (s, v) = post(
+        &app,
+        "/v1/score",
+        json!({"query": [1, 2], "items": [[3], [4, 5]], "label_token_ids": [[a], [b, a]],
+               "item_first": true}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["scores"][1].as_array().unwrap().len(), 2);
+    assert_eq!(v["usage"]["prompt_tokens"], 3 + 4);
+
+    // Empty items give an empty result.
+    let (_, v) = post(
+        &app,
+        "/v1/score",
+        json!({"query": "x", "items": [], "label_token_ids": [a]}),
+    )
+    .await;
+    assert_eq!(v["scores"], json!([]));
+
+    for (body, msg) in [
+        (json!({"items": ["x"]}), "label_token_ids is required"),
+        (
+            json!({"query": "x", "label_token_ids": [a]}),
+            "items must be provided",
+        ),
+        (
+            json!({"items": ["x"], "label_token_ids": [a, a]}),
+            "duplicate",
+        ),
+        (
+            json!({"items": ["x"], "label_token_ids": [999999]}),
+            "out of vocabulary",
+        ),
+        (
+            json!({"items": ["x", "y"], "label_token_ids": [[a]]}),
+            "one list per item",
+        ),
+        (
+            json!({"items": ["x"], "label_token_ids": [a], "temperature": 2.0}),
+            "requires apply_softmax",
+        ),
+        (
+            json!({"items": ["x"], "label_token_ids": [a], "temperature": 0.0, "apply_softmax": true}),
+            "greater than zero",
+        ),
+        (
+            json!({"query": [1], "items": ["x"], "label_token_ids": [a]}),
+            "both be text",
+        ),
+    ] {
+        let (s, v) = post(&app, "/v1/score", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["message"].as_str().unwrap().contains(msg), "{v}");
+    }
+}
+
+const RERANK_TEMPLATE: &str = "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: {{ instruct | default('Given a web search query, retrieve relevant passages that answer the query') }}\n<Query>: {{ messages[0]['content'] }}\n<Document>: {{ messages[1]['content'] }}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+#[tokio::test]
+async fn rerank_yes_no_template() {
+    let tok = sglang_tokenizer::testing::test_tokenizer_with_merges(&[
+        ("y", "e"),
+        ("ye", "s"),
+        ("n", "o"),
+    ]);
+    let app = app_custom(tok, RERANK_TEMPLATE, None, None);
+    let docs = json!(["cats sit on mats", "dogs run in parks", [{"type": "text", "text": "birds"}, {"type": "text", "text": "fly"}]]);
+    let (s, v) = post(
+        &app,
+        "/v1/rerank",
+        json!({"query": "where do cats sit?", "documents": docs}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let out = v.as_array().unwrap();
+    assert_eq!(out.len(), 3);
+    let mut seen: Vec<u64> = out.iter().map(|r| r["index"].as_u64().unwrap()).collect();
+    let scores: Vec<f64> = out.iter().map(|r| r["score"].as_f64().unwrap()).collect();
+    assert!(scores.windows(2).all(|w| w[0] >= w[1]), "{scores:?}");
+    assert!(scores.iter().all(|s| (0.0..=1.0).contains(s)));
+    for r in out {
+        assert_eq!(r["document"], docs[r["index"].as_u64().unwrap() as usize]);
+    }
+    seen.sort();
+    assert_eq!(seen, vec![0, 1, 2]);
+
+    // The score is p(yes) / (p(yes) + p(no)) of the rendered prompt.
+    let first = out[0]["index"].as_u64().unwrap() as usize;
+    let doc = ["cats sit on mats", "dogs run in parks", "birds fly"][first];
+    let prompt = RERANK_TEMPLATE
+        .replace(
+            "{{ instruct | default('Given a web search query, retrieve relevant passages that answer the query') }}",
+            "Given a web search query, retrieve relevant passages that answer the query",
+        )
+        .replace("{{ messages[0]['content'] }}", "where do cats sit?")
+        .replace("{{ messages[1]['content'] }}", doc);
+    // Jinja drops one trailing newline.
+    let prompt = prompt.strip_suffix('\n').unwrap();
+    let (_, sc) = post(
+        &app,
+        "/v1/score",
+        json!({"items": [prompt], "label_token_ids": [
+            test_tokenizer_with_yes_no_id("yes"), test_tokenizer_with_yes_no_id("no")]}),
+    )
+    .await;
+    let (py, pn) = (
+        sc["scores"][0][0].as_f64().unwrap(),
+        sc["scores"][0][1].as_f64().unwrap(),
+    );
+    assert!((py / (py + pn) - scores[0]).abs() < 1e-6, "{sc} {scores:?}");
+
+    // top_n, return_documents, instruct.
+    let (_, v) = post(
+        &app,
+        "/v1/rerank",
+        json!({"query": "q", "documents": ["a", "b", "c"], "top_n": 2,
+               "return_documents": false, "instruct": "Find letters"}),
+    )
+    .await;
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert!(v[0].get("document").is_none());
+
+    for (body, msg) in [
+        (
+            json!({"query": "", "documents": ["a"]}),
+            "Query cannot be empty",
+        ),
+        (
+            json!({"query": "  ", "documents": ["a"]}),
+            "whitespace only",
+        ),
+        (
+            json!({"query": "q", "documents": []}),
+            "Documents cannot be empty",
+        ),
+        (json!({"query": "q", "documents": [" "]}), "whitespace only"),
+        (
+            json!({"query": "q", "documents": ["a"], "top_n": 0}),
+            "larger than 0",
+        ),
+        (
+            json!({"query": "q", "documents": [[{"type": "image_url", "image_url": {"url": "x"}}]]}),
+            "only text",
+        ),
+    ] {
+        let (s, v) = post(&app, "/v1/rerank", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["message"].as_str().unwrap().contains(msg), "{v}");
+    }
+
+    // Without a reranker template the request is refused.
+    let (s, v) = post(
+        &app_with(None),
+        "/v1/rerank",
+        json!({"query": "q", "documents": ["a"]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["message"]
+        .as_str()
+        .unwrap()
+        .contains("reranker chat template"));
+}
+
+fn test_tokenizer_with_yes_no_id(w: &str) -> u32 {
+    let t = sglang_tokenizer::testing::test_tokenizer_with_merges(&[
+        ("y", "e"),
+        ("ye", "s"),
+        ("n", "o"),
+    ]);
+    let ids = t.encode(w, false).unwrap();
+    assert_eq!(ids.len(), 1);
+    ids[0]
 }

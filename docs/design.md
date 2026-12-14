@@ -549,6 +549,23 @@ on disconnect.
 * `/v1/embeddings` follows `serving_embedding.py` (`input` as a string,
   strings, ids or id lists; `encoding_format`; `dimensions`), and `/encode`
   takes `EmbeddingReqInput` and returns `embedding` and `meta_info`.
+* `/v1/score` follows `score_request`: each query and item pair (text
+  joined then tokenized, or token ids concatenated; `item_first` swaps
+  them) runs as a one-token greedy request with `token_ids_logprob` set to
+  its labels. The runner reads those ids from the same log-softmax that
+  the sampled token's logprob comes from, after bias, penalties and the
+  grammar mask, where SGLang reads them from the logits of a zero-token
+  request; with no penalties the two are the same. Scores are `exp(lp)`,
+  or a softmax over the labels at `temperature`.
+* `/v1/rerank` takes the decoder path of `serving_rerank.py` when the chat
+  template says the answer can only be "yes" or "no": it renders the
+  template in a plain Jinja environment (no block trimming, no special
+  tokens, as SGLang's sandboxed one) with the query and document as two
+  messages, by `query`/`document` role when the template compares roles
+  with those names and as `user` otherwise (SGLang parses the template to
+  decide this; here the source text is searched), adds `instruct`, scores
+  the yes and no tokens and sorts. Cross-encoder reranking needs a
+  sequence-classification head and is refused with an error.
 * `--enable-metrics` serves Prometheus text at `/metrics` (`metrics.rs`).
   The engine thread records each request's arrival and outputs, so time to
   first token, inter-token latency (an output carrying several tokens counts
@@ -562,7 +579,7 @@ on disconnect.
   a partial stop string, because the engine holds it back.
 * Errors use OpenAI's body (`{"object": "error", "message", "type", "code"}`).
 
-Not ported: images, rerank and score, the Responses API, API keys and
+Not ported: images, cross-encoder rerank, the Responses API, API keys and
 multiple tokenizer workers.
 
 ## 9. Suggested next steps

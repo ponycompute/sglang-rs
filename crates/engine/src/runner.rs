@@ -18,6 +18,8 @@ pub(crate) struct SamplerInit {
     pub grammar: Option<Box<dyn Grammar>>,
     pub rng: SplitMix64,
     pub top_logprobs: usize,
+    /// Token ids whose logprobs are returned with every sampled token.
+    pub token_ids_logprob: Vec<u32>,
     pub prompt: Vec<u32>,
 }
 
@@ -30,6 +32,7 @@ struct SamplerState {
     mask: Option<TokenBitmask>,
     rng: SplitMix64,
     top_logprobs: usize,
+    token_ids_logprob: Vec<u32>,
     /// Prompt and accepted outputs, for n-gram drafts.
     history: Vec<u32>,
     /// The grammar rejected a sampled token; the engine aborts the request.
@@ -78,6 +81,10 @@ pub struct SampledToken {
     pub token: u32,
     pub logprob: f32,
     pub top_logprobs: Vec<(u32, f32)>,
+    /// Logprobs of the request's `token_ids_logprob` ids, in that order,
+    /// from the same distribution as `logprob` (SGLang's
+    /// `output_token_ids_logprobs`).
+    pub token_ids_logprobs: Vec<(u32, f32)>,
 }
 
 /// What one row of a pass produced.
@@ -151,6 +158,7 @@ impl Runner {
                         mask,
                         rng: init.rng,
                         top_logprobs: init.top_logprobs,
+                        token_ids_logprob: init.token_ids_logprob,
                         history: init.prompt,
                         failed: false,
                     },
@@ -309,6 +317,7 @@ fn score_token(logits: &[f32], target: u32, top_k: usize) -> SampledToken {
         token: target,
         logprob: lp[target as usize],
         top_logprobs: top,
+        token_ids_logprobs: Vec::new(),
     }
 }
 
@@ -323,6 +332,27 @@ impl SamplerState {
             g.fill_vocab_mask(mask);
             mask.apply(logits);
         }
+        let token_ids_logprobs = if self.token_ids_logprob.is_empty() {
+            Vec::new()
+        } else {
+            // The distribution `sample` reports `logprob` from: greedy
+            // requests use temperature 1.
+            let t = if self.params.is_greedy() {
+                1.0
+            } else {
+                self.params.temperature
+            };
+            let lp = sglang_sampling::log_softmax(logits, t);
+            self.token_ids_logprob
+                .iter()
+                .map(|&id| {
+                    (
+                        id,
+                        lp.get(id as usize).copied().unwrap_or(f32::NEG_INFINITY),
+                    )
+                })
+                .collect()
+        };
         let o = sample(logits, &self.params, &mut self.rng, self.top_logprobs);
         if let Some(g) = self.grammar.as_mut() {
             if g.accept_token(o.token).is_err() {
@@ -335,6 +365,7 @@ impl SamplerState {
             token: o.token,
             logprob: o.logprob,
             top_logprobs: o.top_logprobs,
+            token_ids_logprobs,
         }
     }
 }

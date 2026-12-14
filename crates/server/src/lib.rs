@@ -144,6 +144,8 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/embeddings", post(embeddings))
         .route("/encode", post(encode_native))
+        .route("/v1/score", post(score))
+        .route("/v1/rerank", post(rerank))
         .with_state(state)
 }
 
@@ -449,6 +451,18 @@ fn native_body(id: &str, c: &Choice, return_logprob: bool) -> Value {
         let (tok, top) = native_logprobs(&c.logprobs);
         meta["output_token_logprobs"] = tok;
         meta["output_top_logprobs"] = top;
+        if c.logprobs.iter().any(|l| !l.token_ids_logprobs.is_empty()) {
+            meta["output_token_ids_logprobs"] = c
+                .logprobs
+                .iter()
+                .map(|l| {
+                    l.token_ids_logprobs
+                        .iter()
+                        .map(|(t, p)| json!([p, t, null]))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        }
         if !c.input_logprobs.is_empty() {
             let (tok, top) = native_input_logprobs(&c.input_logprobs);
             meta["input_token_logprobs"] = tok;
@@ -498,6 +512,7 @@ async fn generate(
                 logprob_start_len,
                 priority: body.priority.unwrap_or(0),
                 embed: None,
+                token_ids_logprob: body.token_ids_logprob.clone().unwrap_or_default(),
             });
         }
     }
@@ -816,6 +831,7 @@ async fn completions(
                 logprob_start_len: (req.echo && return_logprob).then_some(0),
                 priority: req.extras.priority.unwrap_or(0),
                 embed: None,
+                token_ids_logprob: Vec::new(),
             });
         }
     }
@@ -1272,6 +1288,7 @@ async fn chat_completions(
             logprob_start_len: None,
             priority: req.extras.priority.unwrap_or(0),
             embed: None,
+            token_ids_logprob: Vec::new(),
         })
         .collect();
     let id = s.id("chatcmpl");
@@ -1453,3 +1470,399 @@ pub const PLAIN_CHAT_TEMPLATE: &str = "{% for m in messages %}{{ m.role }}: {{ m
 
 #[cfg(test)]
 mod tests;
+
+// ---------------------------------------------------------------------------
+// /v1/score and /v1/rerank
+
+/// Scores from label logprobs (SGLang's `_convert_logprobs_to_scores`).
+fn label_scores(lps: &[f32], apply_softmax: bool, temperature: f64) -> Vec<f64> {
+    if apply_softmax {
+        let max = lps.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        if max == f64::NEG_INFINITY {
+            return vec![0.0; lps.len()];
+        }
+        let w: Vec<f64> = lps
+            .iter()
+            .map(|&l| ((l as f64 - max) / temperature).exp())
+            .collect();
+        let sum: f64 = w.iter().sum();
+        w.into_iter().map(|x| x / sum).collect()
+    } else {
+        lps.iter()
+            .map(|&l| {
+                if l == f32::NEG_INFINITY {
+                    0.0
+                } else {
+                    (l as f64).exp()
+                }
+            })
+            .collect()
+    }
+}
+
+/// Runs each prompt one step and returns the logprobs of its labels at
+/// the next position, with the prompt token counts.
+async fn label_logprobs(
+    s: &ServerState,
+    prompts: Vec<Vec<u32>>,
+    labels: &[Vec<u32>],
+) -> Result<Vec<(Vec<f32>, usize)>> {
+    let reqs: Vec<GenerateRequest> = prompts
+        .into_iter()
+        .zip(labels)
+        .map(|(ids, l)| GenerateRequest {
+            input_ids: ids,
+            sampling_params: SamplingParams {
+                max_new_tokens: Some(1),
+                temperature: 0.0,
+                ignore_eos: true,
+                ..Default::default()
+            },
+            return_logprob: true,
+            token_ids_logprob: l.clone(),
+            ..Default::default()
+        })
+        .collect();
+    let n = reqs.len();
+    let choices = collect(s.engine.submit(reqs), n).await?;
+    choices
+        .into_iter()
+        .zip(labels)
+        .map(|(c, l)| {
+            if let Some(FinishReason::Abort(m)) = &c.finish {
+                return Err(AppError::bad(m.clone()));
+            }
+            let got = c
+                .logprobs
+                .first()
+                .map(|t| t.token_ids_logprobs.clone())
+                .unwrap_or_default();
+            let lps = l
+                .iter()
+                .map(|id| {
+                    got.iter()
+                        .find(|(t, _)| t == id)
+                        .map(|(_, p)| *p)
+                        .unwrap_or(f32::NEG_INFINITY)
+                })
+                .collect();
+            Ok((lps, c.prompt_tokens))
+        })
+        .collect()
+}
+
+async fn score(
+    State(s): State<Arc<ServerState>>,
+    Json(req): Json<ScoringRequest>,
+) -> Result<Response> {
+    if !req.temperature.is_finite() || req.temperature <= 0.0 {
+        return Err(AppError::bad(
+            "temperature must be finite and greater than zero",
+        ));
+    }
+    if req.temperature != 1.0 && !req.apply_softmax {
+        return Err(AppError::bad("temperature requires apply_softmax=True"));
+    }
+    if req.return_pooled_hidden_states {
+        return Err(AppError::bad(
+            "return_pooled_hidden_states is only supported for non-generation models",
+        ));
+    }
+    if req.score_extraction_token.is_some() || req.embed_override_token_id.is_some() {
+        return Err(AppError::bad(
+            "score_extraction_token and embedding overrides are not supported",
+        ));
+    }
+    let Some(labels) = req.label_token_ids.clone() else {
+        return Err(AppError::bad(
+            "label_token_ids is required for generation (CausalLM) models.",
+        ));
+    };
+    let Some(items) = req.items.clone() else {
+        return Err(AppError::bad("items must be provided"));
+    };
+    let model = req.model.clone().unwrap_or_else(|| s.model_name.clone());
+    let num_items = match &items {
+        ScoreItems::Text(_) => 1,
+        ScoreItems::Texts(v) => v.len(),
+        ScoreItems::IdLists(v) => v.len(),
+    };
+    if num_items == 0 {
+        let mut body = json!({
+            "scores": [], "pooled_hidden_states": null, "token_logprobs": null,
+            "model": model, "usage": {"prompt_tokens": 0, "total_tokens": 0,
+            "completion_tokens": 0}, "object": "scoring",
+        });
+        if req.return_token_logprobs {
+            body["token_logprobs"] = json!([]);
+        }
+        return Ok(Json(body).into_response());
+    }
+    let labels: Vec<Vec<u32>> = match labels {
+        LabelIds::Shared(l) => {
+            if l.is_empty() {
+                return Err(AppError::bad("label_token_ids must be a nonempty list"));
+            }
+            vec![l; num_items]
+        }
+        LabelIds::PerItem(ls) => {
+            if ls.is_empty() {
+                return Err(AppError::bad("label_token_ids must be a nonempty list"));
+            }
+            if ls.len() != num_items {
+                return Err(AppError::bad("label_token_ids must have one list per item"));
+            }
+            ls
+        }
+    };
+    let vocab = s.tokenizer.vocab_size();
+    for l in &labels {
+        if l.is_empty() {
+            return Err(AppError::bad(
+                "each item must have a nonempty candidate list",
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if !l.iter().all(|t| seen.insert(*t)) {
+            return Err(AppError::bad(
+                "label_token_ids must not contain duplicate tokens",
+            ));
+        }
+        if let Some(t) = l.iter().find(|&&t| t as usize >= vocab) {
+            return Err(AppError::bad(format!(
+                "Token ID {t} is out of vocabulary (vocab size: {vocab})"
+            )));
+        }
+    }
+    let prompts: Vec<Vec<u32>> = match (&req.query, &items) {
+        (None | Some(ScoreQuery::Text(_)), ScoreItems::Text(_) | ScoreItems::Texts(_)) => {
+            let q = match &req.query {
+                Some(ScoreQuery::Text(q)) => q.as_str(),
+                _ => "",
+            };
+            let texts: Vec<&str> = match &items {
+                ScoreItems::Text(t) => vec![t],
+                ScoreItems::Texts(ts) => ts.iter().map(String::as_str).collect(),
+                ScoreItems::IdLists(_) => unreachable!(),
+            };
+            texts
+                .into_iter()
+                .map(|item| {
+                    let text = if req.item_first {
+                        format!("{item}{q}")
+                    } else {
+                        format!("{q}{item}")
+                    };
+                    encode(&s, &text, true)
+                })
+                .collect::<Result<_>>()?
+        }
+        (None | Some(ScoreQuery::Ids(_)), ScoreItems::IdLists(lists)) => {
+            let q: &[u32] = match &req.query {
+                Some(ScoreQuery::Ids(q)) => q,
+                _ => &[],
+            };
+            lists
+                .iter()
+                .map(|item| {
+                    if req.item_first {
+                        [item.as_slice(), q].concat()
+                    } else {
+                        [q, item.as_slice()].concat()
+                    }
+                })
+                .collect()
+        }
+        _ => {
+            return Err(AppError::bad(
+                "query and items must both be text or both be token ids",
+            ))
+        }
+    };
+    if prompts.iter().any(|p| p.is_empty()) {
+        return Err(AppError::bad("a query and item pair is empty"));
+    }
+    let out = label_logprobs(&s, prompts, &labels).await?;
+    let prompt_tokens: usize = out.iter().map(|o| o.1).sum();
+    let scores: Vec<Vec<f64>> = out
+        .iter()
+        .map(|(lps, _)| label_scores(lps, req.apply_softmax, req.temperature))
+        .collect();
+    let token_logprobs = req.return_token_logprobs.then(|| {
+        out.iter()
+            .map(|(lps, _)| {
+                lps.iter()
+                    .map(|&l| if l.is_finite() { json!(l) } else { json!(null) })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    });
+    Ok(Json(json!({
+        "scores": scores,
+        "pooled_hidden_states": null,
+        "token_logprobs": token_logprobs,
+        "model": model,
+        "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens,
+                  "completion_tokens": 0},
+        "object": "scoring",
+    }))
+    .into_response())
+}
+
+/// A rerank input as text: a string, or the text parts of a content list
+/// joined with spaces. `Err` names the first non-text part.
+fn rerank_text(v: &Value) -> std::result::Result<String, String> {
+    match v {
+        Value::String(t) => Ok(t.clone()),
+        Value::Array(parts) => {
+            let mut texts = Vec::new();
+            for p in parts {
+                match p["type"].as_str() {
+                    Some("text") => texts.push(p["text"].as_str().unwrap_or("").to_string()),
+                    Some(other) => return Err(other.to_string()),
+                    None => return Err("unknown".into()),
+                }
+            }
+            Ok(texts.join(" "))
+        }
+        _ => Err("unknown".into()),
+    }
+}
+
+/// Whether a template is a Qwen3-style yes/no reranker template.
+fn is_yes_no_reranker(src: &str) -> bool {
+    let t = src.to_lowercase();
+    t.contains("answer can only be \"yes\" or \"no\"")
+        || (t.contains("answer can only be") && t.contains("\"yes\"") && t.contains("\"no\""))
+}
+
+/// Whether the template filters messages by `role == <role>` (SGLang reads
+/// this from the parsed template; this checks the source text).
+fn compares_role(src: &str, role: &str) -> bool {
+    let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
+    ["==", "isequalto", "iseq"].iter().any(|op| {
+        ["'", "\""]
+            .iter()
+            .any(|q| compact.contains(&format!("role{op}{q}{role}{q}")))
+    })
+}
+
+async fn rerank(
+    State(s): State<Arc<ServerState>>,
+    Json(req): Json<RerankRequest>,
+) -> Result<Response> {
+    if req.top_n.is_some_and(|n| n < 1) {
+        return Err(AppError::bad(
+            "Value error, parameter top_n should be larger than 0.",
+        ));
+    }
+    let empty = |v: &Value| match v {
+        Value::Null => true,
+        Value::String(t) => t.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    if empty(&req.query) {
+        return Err(AppError::bad("Query cannot be empty"));
+    }
+    if req.query.as_str().is_some_and(|q| q.trim().is_empty()) {
+        return Err(AppError::bad("Query cannot be empty or whitespace only"));
+    }
+    if req.documents.is_empty() {
+        return Err(AppError::bad("Documents cannot be empty"));
+    }
+    for d in &req.documents {
+        if empty(d) {
+            return Err(AppError::bad("Each document must be a non-empty string"));
+        }
+        if d.as_str().is_some_and(|t| t.trim().is_empty()) {
+            return Err(AppError::bad(
+                "Each document cannot be empty or whitespace only",
+            ));
+        }
+    }
+    let Some(tmpl) = s
+        .chat_template
+        .as_ref()
+        .filter(|t| is_yes_no_reranker(t.source()))
+    else {
+        return Err(AppError::bad(
+            "this server reranks only with a yes/no reranker chat template \
+             (Qwen3-Reranker style); cross-encoder rerankers need a \
+             sequence-classification model, which is not supported",
+        ));
+    };
+    let nontext =
+        |e: String| AppError::bad(format!("only text rerank inputs are supported, got {e}"));
+    let query = rerank_text(&req.query).map_err(nontext)?;
+    let docs: Vec<String> = req
+        .documents
+        .iter()
+        .map(|d| rerank_text(d).map_err(nontext))
+        .collect::<Result<_>>()?;
+
+    let yes_no = |w: &str| -> Result<u32> {
+        match encode(&s, w, false)?.as_slice() {
+            [id] => Ok(*id),
+            _ => s.tokenizer.token_to_id(w).ok_or_else(|| {
+                AppError::bad(format!("the tokenizer has no single token for {w:?}"))
+            }),
+        }
+    };
+    let (yes, no) = (yes_no("yes")?, yes_no("no")?);
+
+    let src = tmpl.source();
+    let by_role = compares_role(src, "query") && compares_role(src, "document");
+    let adds_system = compares_role(src, "system");
+    let (qr, dr) = if by_role {
+        ("query", "document")
+    } else {
+        ("user", "user")
+    };
+    let mut prompts = Vec::with_capacity(docs.len());
+    for doc in &docs {
+        let mut messages = vec![
+            json!({"role": qr, "content": query}),
+            json!({"role": dr, "content": doc}),
+        ];
+        let instruct = req.instruct.as_deref().filter(|i| !i.is_empty());
+        if let (Some(i), true, true) = (instruct, by_role, adds_system) {
+            messages.insert(0, json!({"role": "system", "content": i}));
+        }
+        let mut vars = serde_json::Map::new();
+        vars.insert("messages".into(), Value::Array(messages));
+        if let Some(i) = instruct {
+            vars.insert("instruct".into(), json!(i));
+        }
+        let text = tmpl
+            .render_plain(&vars)
+            .map_err(|e| AppError::bad(e.to_string()))?;
+        prompts.push(encode(&s, &text, true)?);
+    }
+    let labels = vec![vec![yes, no]; prompts.len()];
+    let out = label_logprobs(&s, prompts, &labels).await?;
+    let mut results: Vec<(f64, usize)> = out
+        .iter()
+        .enumerate()
+        .map(|(i, (lps, _))| {
+            let p = label_scores(lps, false, 1.0);
+            let sum = p[0] + p[1];
+            (if sum == 0.0 { 0.0 } else { p[0] / sum }, i)
+        })
+        .collect();
+    results.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if let Some(n) = req.top_n {
+        results.truncate(n as usize);
+    }
+    let body: Vec<Value> = results
+        .into_iter()
+        .map(|(score, i)| {
+            let mut r = json!({"score": score, "index": i, "meta_info": null});
+            if req.return_documents {
+                r["document"] = req.documents[i].clone();
+            }
+            r
+        })
+        .collect();
+    Ok(Json(body).into_response())
+}

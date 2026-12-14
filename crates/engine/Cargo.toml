@@ -17,6 +17,8 @@ sglang-tokenizer = { path = "../tokenizer" }
 sglang-grammar = { path = "../grammar", default-features = false }
 sglang-sampling = { path = "../sampling" }
 sglang-model = { path = "../model" }
+regex = "1"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "unicode", "hybrid"] }
 
 [dev-dependencies]
 serde_json = "1"

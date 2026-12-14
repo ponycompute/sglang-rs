@@ -32,6 +32,10 @@ impl OneOrMany {
 pub struct SamplingParams {
     pub max_new_tokens: Option<usize>,
     pub stop: Option<OneOrMany>,
+    /// Regexes that end generation when the output text matches
+    /// (SGLang's `stop_regex`; Rust `regex` syntax, so no look-around or
+    /// backreferences).
+    pub stop_regex: Option<OneOrMany>,
     pub stop_token_ids: Option<Vec<u32>>,
     pub temperature: f32,
     pub top_p: f32,
@@ -61,6 +65,7 @@ impl Default for SamplingParams {
         SamplingParams {
             max_new_tokens: Some(128),
             stop: None,
+            stop_regex: None,
             stop_token_ids: None,
             temperature: 1.0,
             top_p: 1.0,
@@ -85,6 +90,10 @@ impl Default for SamplingParams {
         }
     }
 }
+
+/// SGLang's limits on `stop_regex`.
+pub const MAX_STOP_REGEX_LEN: usize = 256;
+pub const MAX_STOP_REGEX_COUNT: usize = 32;
 
 /// Why sampling parameters were rejected (SGLang raises `ValueError`).
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +133,13 @@ impl SamplingParams {
 
     pub fn is_greedy(&self) -> bool {
         self.top_k == 1 || self.temperature < SAMPLING_EPS
+    }
+
+    pub fn stop_regexes(&self) -> Vec<String> {
+        self.stop_regex
+            .clone()
+            .map(OneOrMany::into_vec)
+            .unwrap_or_default()
     }
 
     pub fn stop_strings(&self) -> Vec<String> {
@@ -199,6 +215,21 @@ impl SamplingParams {
                         "logit_bias values must be finite numbers with magnitude <= 1e30, got {v} for token {k}."
                     ));
                 }
+            }
+        }
+        let regexes = self.stop_regexes();
+        if regexes.len() > MAX_STOP_REGEX_COUNT {
+            return err(format!(
+                "at most {MAX_STOP_REGEX_COUNT} stop_regex patterns are allowed, got {}",
+                regexes.len()
+            ));
+        }
+        for r in &regexes {
+            if r.len() > MAX_STOP_REGEX_LEN {
+                return err(format!(
+                    "stop_regex is {} bytes, over the {MAX_STOP_REGEX_LEN}-byte limit",
+                    r.len()
+                ));
             }
         }
         let constraints = [

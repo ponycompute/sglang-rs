@@ -390,6 +390,18 @@ the prefix cache, so a prompt that was entirely cached had nothing left to
 compute and no logits for its first token. It now matches all but the last
 token, as SGLang's `adjust_max_prefix_ids` does.
 
+### Stop regex
+
+`stop_regex` uses Rust's `regex`, which runs in linear time, so SGLang's
+admission checks against catastrophic backtracking (`stop_regex.py`) are not
+needed; look-around and backreferences are refused instead. The engine
+searches the whole output text after each token. Two deliberate differences
+from SGLang: the match is trimmed from the text like a stop string (SGLang's
+detokenizer searches for the pattern's source text, so it only trims literal
+patterns), and streaming holds back up to 64 bytes that a lazy DFA says could
+still grow into a match, so streamed text never shows a match that is later
+cut.
+
 ## 8. HTTP server (`crates/server`)
 
 SGLang's `http_server.py` hands requests to the `TokenizerManager`, which
@@ -422,4 +434,4 @@ Responses API, metrics, API keys and multiple tokenizer workers.
 1. Benchmarks comparing the Rust radix cache with the Python one on
    shared-prefix workloads, and end-to-end throughput on a small model.
 2. Tool-call parsing for chat completions.
-3. Stop regex and prompt logprobs.
+3. Prompt logprobs.

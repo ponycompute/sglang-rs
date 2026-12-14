@@ -1851,6 +1851,8 @@ dependencies = [
 name = "sglang-engine"
 version = "0.1.0"
 dependencies = [
+ "regex",
+ "regex-automata",
  "serde_json",
  "sglang-grammar",
  "sglang-model",

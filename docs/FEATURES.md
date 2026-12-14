@@ -56,7 +56,7 @@ tests use small randomly initialised models.
 | temperature / top-k / top-p / min-p, greedy, `sampling_seed` | `sampling/sampling_params.py`, `layers/sampler.py` | `sglang-sampling`: `SamplingParams` (same JSON fields, `normalize`/`verify`), `sample` with sorted top-k → top-p → min-p truncation, seeded SplitMix64 | done |
 | frequency / presence / repetition penalties, min_new_tokens | `sampling/penalties.py` | `PenaltyState` (output token counts; additive and scaling penalties as in `_compute_logit_penalties`) | done |
 | logit bias | `sampling/logit_bias.py` | `apply_logit_bias`, keys checked in `verify` | done |
-| Stop strings / stop token ids / stop regex, ignore_eos | `sampling_params.py`, `stop_regex.py` | stop strings: `crates/tokenizer/src/stop.rs`; stop token ids, EOS, `ignore_eos`, length: `check_finish`; stop regex pending | partial |
+| Stop strings / stop token ids / stop regex, ignore_eos | `sampling_params.py`, `stop_regex.py` | stop strings: `crates/tokenizer/src/stop.rs`; stop token ids, EOS, `ignore_eos`, length: `check_finish`; `stop_regex`: `crates/engine/src/stop_regex.rs` (Rust `regex` syntax, trimmed like a stop string, held back while streaming) | done |
 | `n > 1` parallel sampling | `sampling_params.py` | at the API layer: `n` requests with seeds `seed + i`, sharing the prompt through the prefix cache | done |
 | Logprobs (top-k logprobs) | `layers/logits_processor.py` | `SampleOutput::{logprob, top_logprobs}` from the temperature-scaled distribution; prompt logprobs pending | partial |
 | Custom logit processors | `sampling/custom_logit_processor.py` | | not started |

@@ -290,6 +290,69 @@ fn streamed_text_never_shows_a_stop_string() {
 }
 
 #[test]
+fn stop_regex_cuts_and_streams_without_the_match() {
+    let mut e = engine_with(|_| {});
+    let full = e
+        .generate(vec![req(&e, "abc abc", greedy(20))])
+        .unwrap()
+        .remove(0);
+    let chars: Vec<char> = full.text.chars().collect();
+    assert!(chars.len() >= 8, "{:?}", full.text);
+    // Two literal characters around a wildcard, taken from the greedy text.
+    let pattern = format!(
+        "{}.{}",
+        regex::escape(&chars[5].to_string()),
+        regex::escape(&chars[7].to_string())
+    );
+    let m = regex::Regex::new(&pattern)
+        .unwrap()
+        .find(&full.text)
+        .unwrap();
+    for no_stop_trim in [false, true] {
+        let params = SamplingParams {
+            stop_regex: Some(sglang_sampling::OneOrMany::One(pattern.clone())),
+            no_stop_trim,
+            ..greedy(20)
+        };
+        let mut e = engine_with(|_| {});
+        let rid = e.add_request(req(&e, "abc abc", params)).unwrap();
+        let mut streamed = String::new();
+        let mut finish = None;
+        while e.has_work() {
+            for o in e.step().unwrap() {
+                assert_eq!(o.rid, rid);
+                streamed.push_str(&o.text);
+                if !no_stop_trim {
+                    assert!(!streamed.contains(m.as_str()), "{streamed:?}");
+                }
+                if o.finish_reason.is_some() {
+                    finish = o.finish_reason;
+                }
+            }
+        }
+        assert_eq!(finish, Some(FinishReason::StopRegex(pattern.clone())));
+        let end = if no_stop_trim { m.end() } else { m.start() };
+        assert_eq!(streamed, &full.text[..end]);
+    }
+}
+
+#[test]
+fn bad_stop_regex_is_refused() {
+    let mut e = engine_with(|_| {});
+    for p in [r"(?=a)b", r"(a)\1", "("] {
+        let params = SamplingParams {
+            stop_regex: Some(sglang_sampling::OneOrMany::One(p.into())),
+            ..greedy(4)
+        };
+        let r = req(&e, "hello", params);
+        assert!(
+            matches!(e.add_request(r), Err(EngineError::InvalidRequest(_))),
+            "{p}"
+        );
+    }
+}
+
+#[test]
 fn eos_stops_and_is_trimmed() {
     // A large bias on EOS makes it the first token.
     let mut e = engine_with(|_| {});

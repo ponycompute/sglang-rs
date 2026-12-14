@@ -306,7 +306,7 @@ where
 fn matched_stop(f: &FinishReason) -> Value {
     match f {
         FinishReason::StopToken(t) => json!(t),
-        FinishReason::StopString(s) => json!(s),
+        FinishReason::StopString(s) | FinishReason::StopRegex(s) => json!(s),
         _ => Value::Null,
     }
 }
@@ -323,7 +323,9 @@ fn native_finish(f: &Option<FinishReason>) -> Value {
         None => Value::Null,
         Some(FinishReason::Length(n)) => json!({"type": "length", "length": n}),
         Some(FinishReason::StopToken(t)) => json!({"type": "stop", "matched": t}),
-        Some(FinishReason::StopString(s)) => json!({"type": "stop", "matched": s}),
+        Some(FinishReason::StopString(s)) | Some(FinishReason::StopRegex(s)) => {
+            json!({"type": "stop", "matched": s})
+        }
         Some(FinishReason::Abort(m)) => json!({"type": "abort", "message": m}),
     }
 }

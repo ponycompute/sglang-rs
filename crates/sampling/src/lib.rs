@@ -230,6 +230,9 @@ pub enum FinishReason {
     StopToken(TokenId),
     /// A stop string matched (`"stop"`, `matched` = the string).
     StopString(String),
+    /// A `stop_regex` pattern matched (`"stop"`, `matched` = the pattern,
+    /// SGLang's `FINISHED_MATCHED_REGEX`).
+    StopRegex(String),
     /// Aborted, e.g. invalid grammar or client disconnect.
     Abort(String),
 }
@@ -239,7 +242,9 @@ impl FinishReason {
     pub fn openai(&self) -> &'static str {
         match self {
             FinishReason::Length(_) => "length",
-            FinishReason::StopToken(_) | FinishReason::StopString(_) => "stop",
+            FinishReason::StopToken(_)
+            | FinishReason::StopString(_)
+            | FinishReason::StopRegex(_) => "stop",
             FinishReason::Abort(_) => "abort",
         }
     }

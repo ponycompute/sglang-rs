@@ -338,6 +338,15 @@ async fn bad_requests_get_openai_errors() {
     assert_eq!(v["object"], "error");
     assert_eq!(v["code"], 400);
 
+    let (s, v) = post(
+        &app,
+        "/v1/completions",
+        json!({"prompt": "hi", "stop_regex": "(?=a)"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("stop_regex"));
+
     let (s, _) = post(&app, "/v1/chat/completions", json!({"messages": []})).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 

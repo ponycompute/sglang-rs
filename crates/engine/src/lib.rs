@@ -10,6 +10,7 @@
 
 mod ngram;
 mod runner;
+mod stop_regex;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -144,6 +145,7 @@ struct ReqState {
     output_ids: Vec<u32>,
     detok: IncrementalDetokenizer,
     stops: StopStrings,
+    stop_regexes: Vec<stop_regex::StopRegex>,
     eos: Vec<u32>,
     text: String,
     emitted: usize,
@@ -338,6 +340,13 @@ impl Engine {
                 None => None,
             };
 
+        let stop_regexes = params
+            .stop_regexes()
+            .iter()
+            .map(|p| stop_regex::StopRegex::new(p))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(EngineError::InvalidRequest)?;
+
         let rid = self.next_rid;
         self.next_rid += 1;
         self.clock += 1;
@@ -364,6 +373,7 @@ impl Engine {
             rid,
             ReqState {
                 stops: StopStrings::new(params.stop_strings()),
+                stop_regexes,
                 detok: IncrementalDetokenizer::new(&req.input_ids, params.skip_special_tokens),
                 params,
                 prompt_len,
@@ -684,6 +694,18 @@ impl Engine {
                     finish = Some(FinishReason::StopString(s));
                 }
             }
+            if finish.is_none() || matches!(finish, Some(FinishReason::Length(_))) {
+                let first = st
+                    .stop_regexes
+                    .iter()
+                    .filter_map(|r| r.find(&st.text).map(|m| (m, r.pattern().to_string())))
+                    .min_by_key(|((start, _), _)| *start);
+                if let Some(((start, end), pattern)) = first {
+                    let cut = if st.params.no_stop_trim { end } else { start };
+                    st.text.truncate(cut.max(st.emitted));
+                    finish = Some(FinishReason::StopRegex(pattern));
+                }
+            }
             if finish.is_some() {
                 break;
             }
@@ -693,7 +715,10 @@ impl Engine {
             Some(f) => self.finish(rid, new_ids, logprobs, f, outputs),
             None => {
                 let st = self.states.get_mut(&rid).expect("state");
-                let hold = st.stops.partial_suffix_len(&st.text);
+                let mut hold = st.stops.partial_suffix_len(&st.text);
+                for r in &mut st.stop_regexes {
+                    hold = hold.max(r.partial_suffix_len(&st.text));
+                }
                 let upto = (st.text.len() - hold).max(st.emitted);
                 let text = st.text[st.emitted..upto].to_string();
                 st.emitted = upto;

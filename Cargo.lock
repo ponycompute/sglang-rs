@@ -1863,6 +1863,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sglang-function-call"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sglang-grammar"
 version = "0.1.0"
 dependencies = [
@@ -1914,6 +1922,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sglang-engine",
+ "sglang-function-call",
  "sglang-grammar",
  "sglang-model",
  "sglang-sampling",

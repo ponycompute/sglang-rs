@@ -123,6 +123,10 @@ pub struct ChatRequest {
     pub seed: Option<i64>,
     pub response_format: Option<ResponseFormat>,
     pub tools: Option<Value>,
+    /// `"none"`, `"auto"`, `"required"` or `{"type": "function",
+    /// "function": {"name": ...}}`.
+    pub tool_choice: Option<Value>,
+    pub parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub user: Option<String>,
     #[serde(flatten)]

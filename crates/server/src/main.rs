@@ -68,6 +68,10 @@ struct Args {
     grammar_backend: String,
     #[arg(long)]
     context_length: Option<usize>,
+    /// The model's tool-call markup: deepseekv3, deepseekv31, glm, hermes,
+    /// kimi_k2, llama3, mistral, pythonic, qwen (qwen25), qwen3_coder.
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(sglang_function_call::PARSER_NAMES))]
+    tool_call_parser: Option<String>,
     #[arg(long, default_value_t = 0)]
     random_seed: u64,
     /// cpu, or cuda (needs a build with `--features cuda`; untested).
@@ -213,6 +217,7 @@ fn main() -> Result<(), String> {
         "disable_overlap_schedule": !ec.overlap,
         "speculative_algorithm": a.speculative_algorithm,
         "grammar_backend": a.grammar_backend,
+        "tool_call_parser": a.tool_call_parser,
         "page_size": a.page_size,
         "device": a.device,
     });
@@ -261,7 +266,8 @@ fn main() -> Result<(), String> {
             .unwrap_or("dummy".into()),
         context_length,
         args_json,
-    );
+    )
+    .with_tool_call_parser(a.tool_call_parser.clone());
     let app = router(Arc::new(state));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

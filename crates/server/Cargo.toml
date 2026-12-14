@@ -18,6 +18,7 @@ cuda = ["sglang-model/cuda"]
 
 [dependencies]
 sglang-engine = { path = "../engine", default-features = false }
+sglang-function-call = { path = "../function-call" }
 sglang-grammar = { path = "../grammar", default-features = false }
 sglang-model = { path = "../model" }
 sglang-sampling = { path = "../sampling" }

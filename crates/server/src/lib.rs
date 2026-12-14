@@ -20,6 +20,7 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sglang_engine::{GenerateRequest, PromptLogprob, RequestOutput, SampledToken};
+use sglang_function_call::{format_by_name, parse_complete, CallDelta, Tool, ToolCallParser};
 use sglang_grammar::GrammarSpec;
 use sglang_sampling::{FinishReason, SamplingParams};
 use sglang_tokenizer::{ChatTemplate, Tokenizer};
@@ -38,6 +39,8 @@ pub struct ServerState {
     pub context_length: usize,
     /// Settings shown by `/get_server_info`.
     pub server_args: Value,
+    /// `--tool-call-parser`: the format tool calls are parsed from.
+    pub tool_call_parser: Option<String>,
     created: u64,
     next_id: AtomicU64,
 }
@@ -60,9 +63,17 @@ impl ServerState {
             model_path,
             context_length,
             server_args,
+            tool_call_parser: None,
             created: now(),
             next_id: AtomicU64::new(1),
         }
+    }
+
+    /// Sets the tool-call parser (a name from
+    /// [`sglang_function_call::PARSER_NAMES`]).
+    pub fn with_tool_call_parser(mut self, name: Option<String>) -> Self {
+        self.tool_call_parser = name;
+        self
     }
 
     fn id(&self, prefix: &str) -> String {
@@ -723,6 +734,21 @@ fn chat_messages_json(msgs: &[ChatMessageIn]) -> Result<Value> {
             }
         };
         let mut obj = m.rest.clone();
+        // Templates index into arguments, so JSON-string arguments of
+        // earlier calls become objects (SGLang's
+        // normalize_assistant_tool_call_arguments).
+        if let Some(Value::Array(calls)) = obj.get_mut("tool_calls") {
+            for c in calls {
+                if let Some(a) = c.pointer_mut("/function/arguments") {
+                    if let Some(parsed) = a
+                        .as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    {
+                        *a = parsed;
+                    }
+                }
+            }
+        }
         obj.insert("role".into(), json!(m.role));
         obj.insert("content".into(), json!(content));
         out.push(Value::Object(obj));
@@ -766,6 +792,148 @@ fn response_format_constraint(rf: &Option<ResponseFormat>) -> Result<Option<Gram
     }
 }
 
+/// How a chat request uses tools.
+struct ToolSetup {
+    tools: Vec<Tool>,
+    /// The format calls are parsed from (`None`: no parsing).
+    format: Option<String>,
+    /// The tools given to the chat template.
+    template_tools: Option<Value>,
+    /// The constraint a forcing `tool_choice` puts on the output.
+    constraint: Option<GrammarSpec>,
+    /// For Kimi K2's call ids: the calls already in the conversation.
+    history_calls: usize,
+}
+
+impl ToolSetup {
+    fn parser(&self) -> Option<ToolCallParser> {
+        let f = format_by_name(self.format.as_deref()?)?;
+        Some(ToolCallParser::new(f, self.tools.clone()))
+    }
+
+    fn call_id(&self, s: &ServerState, name: &str, index: usize) -> String {
+        if self.format.as_deref() == Some("kimi_k2") {
+            format!("functions.{name}:{}", self.history_calls + index)
+        } else {
+            format!(
+                "call_{:08x}{:016x}",
+                s.created as u32,
+                s.next_id.fetch_add(1, Ordering::Relaxed)
+            )
+        }
+    }
+}
+
+/// Works out the tools, the parser and any constraint for a chat request,
+/// as SGLang's `serving_chat.py` does: `tool_choice` `"none"` hides the
+/// tools; `"auto"` (the default with tools) parses the model's own markup
+/// when `--tool-call-parser` is set; `"required"` or a named function
+/// constrains the output to a JSON array of calls, which needs no parser.
+fn tool_setup(s: &ServerState, req: &ChatRequest) -> Result<ToolSetup> {
+    let tools = match &req.tools {
+        Some(v) if !v.is_null() => Tool::from_openai(v).map_err(AppError::bad)?,
+        _ => Vec::new(),
+    };
+    let default = if tools.is_empty() { "none" } else { "auto" };
+    let (kind, named) = match &req.tool_choice {
+        None | Some(Value::Null) => (default.to_string(), None),
+        Some(Value::String(c)) if ["none", "auto", "required"].contains(&c.as_str()) => {
+            (c.clone(), None)
+        }
+        Some(Value::Object(o)) => {
+            let name = o
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::bad("tool_choice.function.name is required"))?;
+            ("named".to_string(), Some(name.to_string()))
+        }
+        Some(other) => return Err(AppError::bad(format!("invalid tool_choice: {other}"))),
+    };
+    let history_calls = req
+        .messages
+        .iter()
+        .filter_map(|m| m.rest.get("tool_calls").and_then(Value::as_array))
+        .map(Vec::len)
+        .sum();
+    let mut setup = ToolSetup {
+        tools,
+        format: None,
+        template_tools: None,
+        constraint: None,
+        history_calls,
+    };
+    match kind.as_str() {
+        "none" => {}
+        "auto" => {
+            if !setup.tools.is_empty() {
+                setup.template_tools = req.tools.clone();
+                setup.format = s.tool_call_parser.clone();
+            }
+        }
+        _ => {
+            if setup.tools.is_empty() {
+                return Err(AppError::bad(format!("tool_choice {kind} requires tools")));
+            }
+            if req
+                .response_format
+                .as_ref()
+                .is_some_and(|r| r.kind != "text")
+            {
+                return Err(AppError::bad(
+                    "response_format cannot be combined with a tool_choice that forces a call",
+                ));
+            }
+            let schema = sglang_function_call::required_schema(
+                &setup.tools,
+                named.as_deref(),
+                req.parallel_tool_calls.unwrap_or(true),
+            )
+            .ok_or_else(|| {
+                AppError::bad(format!(
+                    "tool_choice names a function that is not in tools: {}",
+                    named.as_deref().unwrap_or("")
+                ))
+            })?;
+            // Compact JSON keeps a weak model from padding with whitespace.
+            let mut schema = schema;
+            schema["x-guidance"] = json!({"whitespace_flexible": false});
+            setup.constraint = Some(GrammarSpec::JsonSchema(schema.to_string()));
+            setup.format = Some("json_array".into());
+            setup.template_tools = match &named {
+                Some(n) => req.tools.as_ref().and_then(Value::as_array).map(|a| {
+                    Value::Array(
+                        a.iter()
+                            .filter(|t| {
+                                t.pointer("/function/name").and_then(Value::as_str) == Some(n)
+                            })
+                            .cloned()
+                            .collect(),
+                    )
+                }),
+                None => req.tools.clone(),
+            };
+        }
+    }
+    Ok(setup)
+}
+
+/// OpenAI's streamed `tool_calls` entries for some call deltas.
+fn tool_call_deltas(s: &ServerState, setup: &ToolSetup, deltas: &[CallDelta]) -> Value {
+    Value::Array(
+        deltas
+            .iter()
+            .map(|d| match &d.name {
+                Some(name) => json!({
+                    "index": d.index, "id": setup.call_id(s, name, d.index), "type": "function",
+                    "function": {"name": name, "arguments": d.arguments},
+                }),
+                None => json!({"index": d.index, "function": {"arguments": d.arguments}}),
+            })
+            .collect(),
+    )
+}
+
 async fn chat_completions(
     State(s): State<Arc<ServerState>>,
     Json(req): Json<ChatRequest>,
@@ -778,11 +946,15 @@ async fn chat_completions(
         return Err(AppError::bad("messages is empty"));
     }
     let msgs = chat_messages_json(&req.messages)?;
+    let tools = Arc::new(tool_setup(&s, &req)?);
     let prompt = template
-        .render_json(&msgs, true, req.tools.as_ref())
+        .render_json(&msgs, true, tools.template_tools.as_ref())
         .map_err(|e| AppError::bad(e.to_string()))?;
     let ids = encode(&s, &prompt, false)?;
-    let constraint = response_format_constraint(&req.response_format)?;
+    let constraint = match &tools.constraint {
+        Some(c) => Some(c.clone()),
+        None => response_format_constraint(&req.response_format)?,
+    };
     let n = req.n.unwrap_or(1).max(1);
     let params = openai_params(
         req.max_completion_tokens.or(req.max_tokens),
@@ -795,6 +967,11 @@ async fn chat_completions(
         req.seed,
         &req.extras,
     );
+    let mut params = params;
+    if tools.format.is_some() {
+        // Tool-call markers are often special tokens.
+        params.skip_special_tokens = false;
+    }
     let reqs: Vec<GenerateRequest> = (0..n)
         .map(|j| GenerateRequest {
             input_ids: ids.clone(),
@@ -816,6 +993,7 @@ async fn chat_completions(
         let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
         let mut started = vec![false; n];
         let mut usage = vec![(0usize, 0usize, 0usize); n];
+        let mut parsers: Vec<Option<ToolCallParser>> = (0..n).map(|_| tools.parser()).collect();
         let st = s.clone();
         let chunk = move |choice: Value| {
             json!({
@@ -843,17 +1021,45 @@ async fn chat_completions(
                     })));
                 }
                 usage[i] = (o.prompt_tokens, o.completion_tokens, o.cached_tokens);
-                if !o.text.is_empty() || (return_logprob && !o.logprobs.is_empty()) {
+                let (content, calls) = match parsers[i].as_mut() {
+                    Some(p) => {
+                        let mut d = p.push(&o.text);
+                        if o.finish_reason.is_some() {
+                            let f = p.finish();
+                            d.normal_text.push_str(&f.normal_text);
+                            d.calls.extend(f.calls);
+                        }
+                        (d.normal_text, d.calls)
+                    }
+                    None => (o.text.clone(), Vec::new()),
+                };
+                let mut lp = if return_logprob && !o.logprobs.is_empty() {
+                    chat_logprobs(&st, &o.logprobs)
+                } else {
+                    Value::Null
+                };
+                if !content.is_empty() || (!lp.is_null() && calls.is_empty()) {
                     out.push(chunk(json!({
-                        "index": i, "delta": {"content": o.text},
-                        "logprobs": if return_logprob { chat_logprobs(&st, &o.logprobs) } else { Value::Null },
-                        "finish_reason": null,
+                        "index": i, "delta": {"content": content},
+                        "logprobs": std::mem::take(&mut lp), "finish_reason": null,
+                    })));
+                }
+                if !calls.is_empty() {
+                    out.push(chunk(json!({
+                        "index": i, "delta": {"tool_calls": tool_call_deltas(&st, &tools, &calls)},
+                        "logprobs": lp, "finish_reason": null,
                     })));
                 }
                 if let Some(f) = &o.finish_reason {
+                    let called = parsers[i].as_ref().is_some_and(ToolCallParser::has_calls);
+                    let (reason, matched) = if called && f.openai() == "stop" {
+                        ("tool_calls", Value::Null)
+                    } else {
+                        (f.openai(), matched_stop(f))
+                    };
                     out.push(chunk(json!({
                         "index": i, "delta": {}, "logprobs": null,
-                        "finish_reason": f.openai(), "matched_stop": matched_stop(f),
+                        "finish_reason": reason, "matched_stop": matched,
                     })));
                 }
                 out
@@ -877,12 +1083,40 @@ async fn chat_completions(
         .iter()
         .enumerate()
         .map(|(i, c)| {
+            let mut message = json!({"role": "assistant", "content": c.text});
+            let mut finish = json!(finish_reason_str(&c.finish));
+            let mut matched = c.finish.as_ref().map(matched_stop).unwrap_or(Value::Null);
+            if let Some(f) = tools.format.as_deref().and_then(format_by_name) {
+                let (content, calls) = parse_complete(f.as_ref(), &tools.tools, &c.text);
+                message["content"] = json!(content);
+                if !calls.is_empty() {
+                    if content.is_empty() {
+                        message["content"] = Value::Null;
+                    }
+                    message["tool_calls"] = Value::Array(
+                        calls
+                            .iter()
+                            .enumerate()
+                            .map(|(k, call)| {
+                                json!({
+                                    "id": tools.call_id(&s, &call.name, k), "index": k, "type": "function",
+                                    "function": {"name": call.name, "arguments": call.arguments},
+                                })
+                            })
+                            .collect(),
+                    );
+                    if finish == "stop" {
+                        finish = json!("tool_calls");
+                        matched = Value::Null;
+                    }
+                }
+            }
             json!({
                 "index": i,
-                "message": {"role": "assistant", "content": c.text},
+                "message": message,
                 "logprobs": if return_logprob { chat_logprobs(&s, &c.logprobs) } else { Value::Null },
-                "finish_reason": finish_reason_str(&c.finish),
-                "matched_stop": c.finish.as_ref().map(matched_stop).unwrap_or(Value::Null),
+                "finish_reason": finish,
+                "matched_stop": matched,
             })
         })
         .collect();

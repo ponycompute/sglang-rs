@@ -8,6 +8,10 @@ use sglang_tokenizer::testing::test_tokenizer;
 use tower::ServiceExt;
 
 fn app() -> Router {
+    app_with(None)
+}
+
+fn app_with(tool_call_parser: Option<&str>) -> Router {
     let tok = Arc::new(test_tokenizer());
     let t2 = tok.clone();
     let engine = EngineHandle::spawn(move || {
@@ -25,7 +29,8 @@ fn app() -> Router {
         "dummy".into(),
         2048,
         json!({"load_format": "dummy"}),
-    );
+    )
+    .with_tool_call_parser(tool_call_parser.map(str::to_string));
     router(Arc::new(state))
 }
 
@@ -443,4 +448,142 @@ async fn generate_prompt_logprobs() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+fn weather_tools() -> Value {
+    json!([
+        {"type": "function", "function": {"name": "get_weather", "parameters": {
+            "type": "object",
+            "properties": {"unit": {"enum": ["c", "f"]}, "days": {"type": "integer", "minimum": 1, "maximum": 7}},
+            "required": ["unit", "days"], "additionalProperties": false}}},
+        {"type": "function", "function": {"name": "get_time", "parameters": {
+            "type": "object", "properties": {"utc": {"type": "boolean"}},
+            "required": ["utc"], "additionalProperties": false}}},
+    ])
+}
+
+#[tokio::test]
+async fn chat_forced_tool_choice_returns_tool_calls() {
+    let app = app();
+    let body = |choice: Value, stream: bool| {
+        json!({"messages": [{"role": "user", "content": "weather?"}], "tools": weather_tools(),
+               "tool_choice": choice, "parallel_tool_calls": false, "max_tokens": 200,
+               "temperature": 0.0, "stream": stream})
+    };
+    // A named function: one call to it, with arguments that fit its schema.
+    let named = json!({"type": "function", "function": {"name": "get_weather"}});
+    let (s, v) = post(&app, "/v1/chat/completions", body(named.clone(), false)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let c = &v["choices"][0];
+    assert_eq!(c["finish_reason"], "tool_calls", "{v}");
+    let calls = c["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["type"], "function");
+    assert!(calls[0]["id"].as_str().unwrap().starts_with("call_"));
+    assert_eq!(calls[0]["function"]["name"], "get_weather");
+    let args: Value =
+        serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert!(["c", "f"].contains(&args["unit"].as_str().unwrap()));
+    let days = args["days"].as_i64().unwrap();
+    assert!((1..=7).contains(&days));
+    assert!(c["message"]["content"].is_null());
+
+    // Streaming gives the same call: a name delta, then argument text.
+    let (s, text) = call(
+        &app,
+        "POST",
+        "/v1/chat/completions",
+        Some(body(named, true)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let mut name = None;
+    let mut arguments = String::new();
+    let mut finish = None;
+    for e in sse_events(&text) {
+        if e == "[DONE]" {
+            continue;
+        }
+        let v: Value = serde_json::from_str(&e).unwrap();
+        let ch = &v["choices"][0];
+        if let Some(tc) = ch["delta"]["tool_calls"].as_array() {
+            for t in tc {
+                assert_eq!(t["index"], 0);
+                if let Some(n) = t["function"]["name"].as_str() {
+                    assert!(name.is_none());
+                    assert!(t["id"].as_str().unwrap().starts_with("call_"));
+                    name = Some(n.to_string());
+                }
+                arguments.push_str(t["function"]["arguments"].as_str().unwrap());
+            }
+        }
+        assert!(
+            ch["delta"]["content"].as_str().unwrap_or("").is_empty(),
+            "{e}"
+        );
+        if let Some(f) = ch["finish_reason"].as_str() {
+            finish = Some(f.to_string());
+        }
+    }
+    assert_eq!(name.as_deref(), Some("get_weather"));
+    assert_eq!(serde_json::from_str::<Value>(&arguments).unwrap(), args);
+    assert_eq!(finish.as_deref(), Some("tool_calls"));
+
+    // "required": any declared tool.
+    let (s, v) = post(&app, "/v1/chat/completions", body(json!("required"), false)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let n = v["choices"][0]["message"]["tool_calls"][0]["function"]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(n == "get_weather" || n == "get_time");
+}
+
+#[tokio::test]
+async fn chat_auto_tools_without_markup_is_plain_content() {
+    let app = app_with(Some("hermes"));
+    let (s, v) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({"messages": [{"role": "user", "content": "hi"},
+                            {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function",
+                              "function": {"name": "get_time", "arguments": "{\"utc\": true}"}}]},
+                            {"role": "tool", "tool_call_id": "call_1", "content": "12:00"}],
+               "tools": weather_tools(), "max_tokens": 5, "temperature": 0.0, "ignore_eos": true}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let c = &v["choices"][0];
+    assert_eq!(c["finish_reason"], "length");
+    assert!(c["message"].get("tool_calls").is_none());
+    assert!(c["message"]["content"].is_string());
+}
+
+#[tokio::test]
+async fn chat_tool_choice_errors() {
+    let app = app();
+    let msgs = json!([{"role": "user", "content": "hi"}]);
+    for (body, needle) in [
+        (
+            json!({"messages": msgs, "tool_choice": "required"}),
+            "requires tools",
+        ),
+        (
+            json!({"messages": msgs, "tools": weather_tools(),
+                   "tool_choice": {"type": "function", "function": {"name": "nope"}}}),
+            "not in tools",
+        ),
+        (
+            json!({"messages": msgs, "tools": weather_tools(), "tool_choice": "always"}),
+            "tool_choice",
+        ),
+        (
+            json!({"messages": msgs, "tools": [{"type": "function", "function": {}}]}),
+            "name",
+        ),
+    ] {
+        let (s, v) = post(&app, "/v1/chat/completions", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["message"].as_str().unwrap().contains(needle), "{v}");
+    }
 }

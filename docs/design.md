@@ -419,6 +419,39 @@ are kept. `/generate` returns `input_token_logprobs` and
 `input_top_logprobs`; `/v1/completions` with `echo` and `logprobs` puts the
 prompt tokens in front of the generated ones, with text offsets from 0.
 
+## 7b. Tool calls (`crates/function-call`)
+
+SGLang has one detector class per model markup, each a hand-written
+streaming state machine on top of `BaseFormatDetector` and a partial JSON
+parser. Here a format is a pure function: `Format::find_start` says where
+the tool-call section begins (or how much text to hold back because it
+could still become a marker), and `Format::parse` turns the section seen
+so far into a snapshot of calls, each with its name once whole and the
+argument JSON so far. `ToolCallParser` diffs successive snapshots into
+OpenAI's deltas: a call's first delta carries its name, later ones the new
+argument text. This works as long as each call's argument text only grows,
+which the formats keep: JSON arguments are passed through raw (a small
+scanner finds where values end without parsing them), and the XML formats
+(GLM, Qwen3-Coder) add a `"key": value` pair only once its closing tag
+arrives and close the object when the call ends. XML values are typed by the
+tool's schema as in SGLang (`string` stays a string, other types are parsed
+as JSON, `null` is null), and Pythonic arguments are read by a small parser
+for Python literals. Two differences: argument text is the model's own
+JSON, not re-serialized with `json.dumps` spacing, and Hermes calls end at
+the end of their JSON object, so `</tool_call>` may appear inside an
+argument string. Calls to tools the request did not declare are dropped.
+
+The chat endpoint follows `serving_chat.py`: `tool_choice` `"none"` keeps
+the tools out of the template; `"auto"` (the default when tools are given)
+parses the model's markup if `--tool-call-parser` is set, with special
+tokens kept in the text because many markers are special tokens;
+`"required"` or a named function constrains the output to a JSON array of
+`{"name", "parameters"}` objects (SGLang's `get_json_schema_constraint`,
+plus `additionalProperties: false` so a weak model cannot wander off after
+the arguments) and parses that array, so it works without a parser. A
+finish by stop becomes `"tool_calls"` when there are calls, and Kimi K2
+gets its `functions.NAME:INDEX` call ids.
+
 ## 8. HTTP server (`crates/server`)
 
 SGLang's `http_server.py` hands requests to the `TokenizerManager`, which
@@ -443,11 +476,10 @@ on disconnect.
   a partial stop string, because the engine holds it back.
 * Errors use OpenAI's body (`{"object": "error", "message", "type", "code"}`).
 
-Not ported: tool-call and reasoning parsers, images, embeddings, the
+Not ported: reasoning parsers, images, embeddings, the
 Responses API, metrics, API keys and multiple tokenizer workers.
 
 ## 9. Suggested next steps
 
 1. Benchmarks comparing the Rust radix cache with the Python one on
    shared-prefix workloads, and end-to-end throughput on a small model.
-2. Tool-call parsing for chat completions.

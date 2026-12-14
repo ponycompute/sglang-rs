@@ -88,6 +88,8 @@ pub struct GenerateRequest {
     /// cached prefixes are shared only between requests with equal values.
     pub extra_key: Option<String>,
     pub cache_salt: Option<String>,
+    /// Key for the routing-key schedule policy (SGLang's `routing_key`).
+    pub routing_key: Option<String>,
 }
 
 /// The radix-cache namespace of `extra_key` and `cache_salt`.
@@ -583,6 +585,7 @@ impl Engine {
         let sreq = Request::new(rid, req.input_ids.clone(), max_new.max(1), self.clock)
             .with_priority(req.priority)
             .with_extra_key(cache_namespace(&req.extra_key, &req.cache_salt))
+            .with_routing_key(req.routing_key.clone())
             .with_max_prefix_len(match req.embed {
                 // Every position's hidden state is needed, so nothing comes
                 // from the cache.

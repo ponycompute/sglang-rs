@@ -29,6 +29,23 @@ pub struct Request {
     /// Cache namespace (SGLang's `extra_key`, e.g. a LoRA id or a cache
     /// salt): prefixes are shared only between requests with the same key.
     pub extra_key: Option<String>,
+    /// Key for the routing-key policy (SGLang's `routing_key`).
+    pub routing_key: Option<String>,
+    /// The scheduler's processed-prefill-token count when this request last
+    /// entered the waiting queue (HRRN and shortest-prefill aging clock).
+    pub arrival_processed_tokens: u64,
+    /// Seconds since process start when this request last entered the
+    /// waiting queue (UniBoost's wall clock).
+    pub wait_entry_secs: f64,
+}
+
+/// Seconds since the first call, a process-wide monotonic clock.
+pub fn now_secs() -> f64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
 }
 
 impl Request {
@@ -40,6 +57,9 @@ impl Request {
             priority: 0,
             max_prefix_len: None,
             extra_key: None,
+            routing_key: None,
+            arrival_processed_tokens: 0,
+            wait_entry_secs: now_secs(),
             input_ids,
             max_new_tokens,
             arrival,
@@ -55,6 +75,11 @@ impl Request {
 
     pub fn with_extra_key(mut self, key: Option<String>) -> Self {
         self.extra_key = key.filter(|k| !k.is_empty());
+        self
+    }
+
+    pub fn with_routing_key(mut self, key: Option<String>) -> Self {
+        self.routing_key = key.filter(|k| !k.is_empty());
         self
     }
 

@@ -47,9 +47,16 @@ struct Args {
     enable_mixed_chunk: bool,
     #[arg(long)]
     max_running_requests: Option<usize>,
-    /// lpm, fcfs, lof (also random and dfs-weight, which map to their nearest).
-    #[arg(long, default_value = "fcfs")]
+    #[arg(long, default_value = "fcfs",
+          value_parser = clap::builder::PossibleValuesParser::new(SchedulePolicy::NAMES))]
     schedule_policy: String,
+    /// Shortest-prefill-first lowers a waiting request's rank by this many
+    /// tokens per prefill token processed while it waited.
+    #[arg(long, default_value_t = 0.0)]
+    shortest_prefill_aging_factor: f64,
+    /// UniBoost decay rate per second.
+    #[arg(long, default_value_t = 10.0)]
+    uniboost_gamma: f64,
     #[arg(long)]
     disable_overlap_schedule: bool,
     #[arg(long)]
@@ -170,10 +177,18 @@ fn main() -> Result<(), String> {
     };
 
     let mut sc = sglang_scheduler::SchedulerConfig::new(a.max_total_tokens, a.max_prefill_tokens);
-    sc.policy = match a.schedule_policy.as_str() {
-        "random" => SchedulePolicy::Fcfs,
-        "dfs-weight" => SchedulePolicy::Lpm,
-        p => p.parse().map_err(|e: String| e)?,
+    sc.policy = a.schedule_policy.parse().map_err(|e: String| e)?;
+    sc.policy_options = sglang_scheduler::PolicyOptions {
+        shortest_prefill_aging_factor: a.shortest_prefill_aging_factor,
+        uniboost_gamma: a.uniboost_gamma,
+        uniboost_alpha_s_per_token: std::env::var("SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map_or(
+                sglang_scheduler::PolicyOptions::default().uniboost_alpha_s_per_token,
+                |us| us / 1e6,
+            ),
+        uniboost_rank_invariant: false,
     };
     sc.chunked_prefill_size =
         (a.chunked_prefill_size > 0).then_some(a.chunked_prefill_size as usize);
@@ -188,6 +203,7 @@ fn main() -> Result<(), String> {
             ..Default::default()
         });
     }
+    sc.planner()?;
     let speculative = match a.speculative_algorithm.as_deref() {
         None => None,
         Some(s) if s.eq_ignore_ascii_case("ngram") => Some(NgramConfig {
@@ -241,6 +257,8 @@ fn main() -> Result<(), String> {
         "enable_metrics": a.enable_metrics,
         "page_size": a.page_size,
         "radix_eviction_policy": a.radix_eviction_policy,
+        "shortest_prefill_aging_factor": a.shortest_prefill_aging_factor,
+        "uniboost_gamma": a.uniboost_gamma,
         "device": a.device,
     });
 

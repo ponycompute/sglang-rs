@@ -445,6 +445,77 @@ impl RadixCache {
         freed
     }
 
+    /// Orders the requests whose matched prefixes end at `nodes`: depth
+    /// first, heavier subtrees (more requests) first, and a node's own
+    /// requests after its children's (SGLang: `dfs_weight_order`). Returns
+    /// indices into `nodes`. The default namespace is walked first, then the
+    /// other namespaces by name; nodes no longer in the tree go last.
+    pub fn dfs_weight_order(&self, nodes: &[NodeId]) -> Vec<usize> {
+        let mut at: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        for (i, &n) in nodes.iter().enumerate() {
+            at.entry(n).or_default().push(i);
+        }
+        let mut ns: Vec<_> = self.ns_roots.iter().collect();
+        ns.sort();
+        let roots: Vec<NodeId> = std::iter::once(NodeId::ROOT)
+            .chain(ns.into_iter().map(|(_, &id)| id))
+            .collect();
+        let live = |n: &NodeId| self.contains(*n);
+        let mut weight: HashMap<NodeId, usize> = at
+            .iter()
+            .filter(|(n, _)| live(n))
+            .map(|(n, v)| (*n, v.len()))
+            .collect();
+        for &root in &roots {
+            let mut stack = vec![(root, false)];
+            while let Some((n, visited)) = stack.pop() {
+                let node = self.node(n);
+                if visited {
+                    let w = weight.get(&n).copied().unwrap_or(0)
+                        + node
+                            .children
+                            .values()
+                            .map(|c| weight.get(c).copied().unwrap_or(0))
+                            .sum::<usize>();
+                    if w > 0 {
+                        weight.insert(n, w);
+                    }
+                    continue;
+                }
+                stack.push((n, true));
+                stack.extend(node.children.values().map(|&c| (c, false)));
+            }
+        }
+        let mut order = Vec::with_capacity(nodes.len());
+        for &root in &roots {
+            let mut stack = vec![(root, false)];
+            while let Some((n, visited)) = stack.pop() {
+                if visited {
+                    if let Some(ix) = at.remove(&n) {
+                        order.extend(ix);
+                    }
+                    continue;
+                }
+                let node = self.node(n);
+                let mut children: Vec<(&Vec<Token>, NodeId)> =
+                    node.children.iter().map(|(k, &c)| (k, c)).collect();
+                // Heaviest first; the first page breaks ties so the order
+                // does not depend on hash order.
+                children.sort_by(|a, b| {
+                    let wa = weight.get(&a.1).copied().unwrap_or(0);
+                    let wb = weight.get(&b.1).copied().unwrap_or(0);
+                    wb.cmp(&wa).then_with(|| a.0.cmp(b.0))
+                });
+                stack.push((n, true));
+                stack.extend(children.into_iter().rev().map(|(_, c)| (c, false)));
+            }
+        }
+        let mut rest: Vec<usize> = at.into_values().flatten().collect();
+        rest.sort_unstable();
+        order.extend(rest);
+        order
+    }
+
     /// KV indices along the path from the root to `node`, in token order.
     pub fn path_indices(&self, node: NodeId) -> Vec<KvIndex> {
         let mut segments = Vec::new();

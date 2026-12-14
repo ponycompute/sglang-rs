@@ -14,10 +14,10 @@ mod ratio;
 mod request;
 
 pub use adder::{AddReqResult, Admitted, NextChunk, PrefillAdder};
-pub use policy::{SchedulePlanner, SchedulePolicy};
+pub use policy::{PolicyOptions, RankContext, SchedulePlanner, SchedulePolicy};
 pub use pool::KvPool;
 pub use ratio::{NewTokenRatio, NewTokenRatioConfig};
-pub use request::Request;
+pub use request::{now_secs, Request};
 
 pub use sglang_radix_cache::EvictionPolicy;
 use sglang_radix_cache::{KvIndex, RadixCache, Token};
@@ -188,9 +188,20 @@ pub struct SchedulerConfig {
     /// Which cached prefix is evicted first (SGLang:
     /// `--radix-eviction-policy`).
     pub eviction_policy: EvictionPolicy,
+    /// Knobs of the work-ranking schedule policies.
+    pub policy_options: PolicyOptions,
 }
 
 impl SchedulerConfig {
+    /// The planner this config describes, or why the policy knobs are invalid.
+    pub fn planner(&self) -> Result<SchedulePlanner, String> {
+        let p = match self.priority {
+            Some(p) => SchedulePlanner::with_priority(self.policy, p.low_values_first),
+            None => SchedulePlanner::new(self.policy),
+        };
+        p.with_options(self.policy_options)
+    }
+
     /// A config with SGLang's defaults for everything but the sizes.
     pub fn new(kv_capacity: usize, max_prefill_tokens: usize) -> Self {
         Self {
@@ -205,6 +216,7 @@ impl SchedulerConfig {
             enable_mixed_chunk: false,
             speculative_num_draft_tokens: 0,
             eviction_policy: EvictionPolicy::Lru,
+            policy_options: PolicyOptions::default(),
         }
     }
 }
@@ -278,6 +290,9 @@ pub struct Scheduler {
     /// neither the waiting queue nor the running set.
     chunked: Option<RunningRequest>,
     new_token_ratio: Option<NewTokenRatio>,
+    /// Prefill tokens run so far (SGLang: `processed_tokens_counter`), the
+    /// clock of HRRN and shortest-prefill aging.
+    processed_tokens: u64,
     max_running_requests: Option<usize>,
     priority: Option<PriorityConfig>,
     enable_mixed_chunk: bool,
@@ -291,10 +306,8 @@ pub const CLIP_MAX_NEW_TOKENS: usize = 4096;
 impl Scheduler {
     pub fn new(config: SchedulerConfig) -> Self {
         Self {
-            planner: match config.priority {
-                Some(p) => SchedulePlanner::with_priority(config.policy, p.low_values_first),
-                None => SchedulePlanner::new(config.policy),
-            },
+            planner: config.planner().expect("invalid schedule policy options"),
+            processed_tokens: 0,
             max_running_requests: config.max_running_requests,
             priority: config.priority,
             enable_mixed_chunk: config.enable_mixed_chunk,
@@ -320,6 +333,13 @@ impl Scheduler {
     }
 
     pub fn add_request(&mut self, req: Request) {
+        self.enqueue(req);
+    }
+
+    /// Puts `req` in the waiting queue and stamps when it entered.
+    fn enqueue(&mut self, mut req: Request) {
+        req.arrival_processed_tokens = self.processed_tokens;
+        req.wait_entry_secs = request::now_secs();
         self.waiting.push(req);
     }
 
@@ -559,7 +579,7 @@ impl Scheduler {
         req.max_new_tokens = req.max_new_tokens.saturating_sub(r.output_ids.len());
         req.input_ids.extend(r.output_ids);
         req.retraction_count += 1;
-        self.waiting.push(req);
+        self.enqueue(req);
         true
     }
 
@@ -679,6 +699,7 @@ impl Scheduler {
                 self.running.insert(r.req.rid, r);
             }
         }
+        self.processed_tokens += batch.extend_tokens as u64;
         (!batch.entries.is_empty()).then_some(batch)
     }
 
@@ -783,11 +804,26 @@ impl Scheduler {
     fn admit_waiting(&mut self, adder: &mut PrefillAdder, extra_running: usize) -> Vec<u64> {
         let mut preempted = Vec::new();
         let mut waiting = std::mem::take(&mut self.waiting);
-        self.planner.calc_priority(&mut waiting, &mut self.cache);
+        let routing_keys = (self.planner.policy() == SchedulePolicy::RoutingKey).then(|| {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for k in self
+                .running
+                .values()
+                .filter_map(|r| r.req.routing_key.clone())
+            {
+                *counts.entry(k).or_default() += 1;
+            }
+            counts
+        });
+        let ctx = RankContext {
+            processed_tokens: self.processed_tokens,
+            running_routing_keys: routing_keys.as_ref(),
+        };
+        let matched = self
+            .planner
+            .calc_priority(&mut waiting, &mut self.cache, ctx);
         // Policies that skip matching still need a current match to admit.
-        if self.planner.policy() != SchedulePolicy::Lpm
-            || waiting.len() > policy::PREFIX_MATCH_MAX_QUEUE
-        {
+        if !matched {
             for r in waiting.iter_mut() {
                 r.set_match(
                     self.cache

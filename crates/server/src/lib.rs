@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -476,6 +476,7 @@ async fn generate(
     State(s): State<Arc<ServerState>>,
     Json(body): Json<GenerateBody>,
 ) -> Result<Response> {
+    let routing_key = body.routing_key.clone();
     let (inputs, batch): (Vec<Vec<u32>>, bool) = match (&body.text, &body.input_ids) {
         (Some(_), Some(_)) => return Err(AppError::bad("give either text or input_ids, not both")),
         (Some(OneOrManyText::One(t)), None) => (vec![encode(&s, t, true)?], false),
@@ -517,6 +518,7 @@ async fn generate(
                 token_ids_logprob: body.token_ids_logprob.clone().unwrap_or_default(),
                 extra_key: extra_key.clone(),
                 cache_salt: cache_salt.clone(),
+                routing_key: routing_key.clone(),
             });
         }
     }
@@ -794,10 +796,22 @@ fn completion_logprobs(s: &ServerState, items: &[LpItem], offset: &mut usize) ->
     json!({ "tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": top, "text_offset": offsets })
 }
 
+/// The routing key OpenAI-style requests carry in a header (SGLang:
+/// `ROUTING_KEY_HEADER`).
+fn routing_key_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-sgl-routing-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .map(String::from)
+}
+
 async fn completions(
     State(s): State<Arc<ServerState>>,
+    headers: HeaderMap,
     Json(req): Json<CompletionRequest>,
 ) -> Result<Response> {
+    let routing_key = routing_key_header(&headers);
     let prompts: Vec<(Vec<u32>, String)> = match &req.prompt {
         Prompt::Text(t) => vec![(encode(&s, t, true)?, t.clone())],
         Prompt::Texts(ts) => ts
@@ -852,6 +866,7 @@ async fn completions(
                 token_ids_logprob: Vec::new(),
                 extra_key: extra_key.clone(),
                 cache_salt: cache_salt.clone(),
+                routing_key: routing_key.clone(),
             });
         }
     }
@@ -1249,8 +1264,10 @@ fn reasoning_keeps_special_tokens(name: &str, req: &ChatRequest) -> bool {
 
 async fn chat_completions(
     State(s): State<Arc<ServerState>>,
+    headers: HeaderMap,
     Json(req): Json<ChatRequest>,
 ) -> Result<Response> {
+    let routing_key = routing_key_header(&headers);
     let template = s
         .chat_template
         .as_ref()
@@ -1315,6 +1332,7 @@ async fn chat_completions(
             cache_salt: per_prompt(&req.extras.cache_salt, 0, 1, "cache_salt")
                 .ok()
                 .flatten(),
+            routing_key: routing_key.clone(),
         })
         .collect();
     let id = s.id("chatcmpl");

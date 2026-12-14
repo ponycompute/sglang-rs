@@ -23,6 +23,7 @@ fn sched_chunked(
         enable_mixed_chunk: false,
         speculative_num_draft_tokens: 0,
         eviction_policy: EvictionPolicy::Lru,
+        policy_options: Default::default(),
     })
 }
 
@@ -145,14 +146,14 @@ fn lpm_prefers_longer_cached_prefixes() {
 
 #[test]
 fn lpm_pushes_back_requests_sharing_an_uncached_prefix() {
-    let planner = SchedulePlanner::new(SchedulePolicy::Lpm);
+    let mut planner = SchedulePlanner::new(SchedulePolicy::Lpm);
     let mut cache = RadixCache::new(1);
     let mut waiting = vec![
         Request::new(1, prompt(1, 64, 3), 1, 0),
         Request::new(2, prompt(1, 64, 4), 1, 1), // shares 64 tokens with 1
         Request::new(3, prompt(2, 10, 0), 1, 2),
     ];
-    planner.calc_priority(&mut waiting, &mut cache);
+    planner.calc_priority(&mut waiting, &mut cache, RankContext::default());
     let order: Vec<u64> = waiting.iter().map(|r| r.rid).collect();
     assert_eq!(order, vec![1, 3, 2]);
 }
@@ -169,15 +170,214 @@ fn fcfs_and_lof_orders() {
     };
 
     let mut w = mk();
-    SchedulePlanner::new(SchedulePolicy::Fcfs).calc_priority(&mut w, &mut cache);
+    SchedulePlanner::new(SchedulePolicy::Fcfs).calc_priority(
+        &mut w,
+        &mut cache,
+        RankContext::default(),
+    );
     assert_eq!(w.iter().map(|r| r.rid).collect::<Vec<_>>(), vec![3, 2, 1]);
 
     let mut w = mk();
-    SchedulePlanner::new(SchedulePolicy::Lof).calc_priority(&mut w, &mut cache);
+    SchedulePlanner::new(SchedulePolicy::Lof).calc_priority(
+        &mut w,
+        &mut cache,
+        RankContext::default(),
+    );
     assert_eq!(w.iter().map(|r| r.rid).collect::<Vec<_>>(), vec![2, 3, 1]);
 
     assert_eq!("lpm".parse::<SchedulePolicy>(), Ok(SchedulePolicy::Lpm));
-    assert!("dfs-weight".parse::<SchedulePolicy>().is_err());
+    assert!("dfs".parse::<SchedulePolicy>().is_err());
+    for name in SchedulePolicy::NAMES {
+        assert!(name.parse::<SchedulePolicy>().is_ok(), "{name}");
+    }
+}
+
+fn rids(w: &[Request]) -> Vec<u64> {
+    w.iter().map(|r| r.rid).collect()
+}
+
+fn rank(planner: &mut SchedulePlanner, w: &mut [Request], cache: &mut RadixCache, processed: u64) {
+    let ctx = RankContext {
+        processed_tokens: processed,
+        running_routing_keys: None,
+    };
+    planner.calc_priority(w, cache, ctx);
+}
+
+#[test]
+fn dfs_weight_walks_the_heaviest_subtree_first() {
+    let mut cache = RadixCache::new(1);
+    let a: Vec<Token> = (0..10).collect();
+    let b: Vec<Token> = (100..110).collect();
+    cache.insert(&a, &(0..10).collect::<Vec<_>>());
+    cache.insert(&b, &(10..20).collect::<Vec<_>>());
+    let with = |p: &[Token], extra: Token| {
+        let mut v = p.to_vec();
+        v.extend([extra, extra + 1]);
+        v
+    };
+    // One request under `a`, two under `b`, one with nothing cached.
+    let mut w = vec![
+        Request::new(1, with(&a, 500), 1, 0),
+        Request::new(2, vec![900, 901, 902], 1, 1),
+        Request::new(3, with(&b, 600), 1, 2),
+        Request::new(4, with(&b, 700), 1, 3),
+    ];
+    let mut p = SchedulePlanner::new(SchedulePolicy::DfsWeight);
+    rank(&mut p, &mut w, &mut cache, 0);
+    // b's subtree (weight 2) first, then a's, then the root's own request.
+    assert_eq!(rids(&w), vec![3, 4, 1, 2]);
+}
+
+#[test]
+fn hrrn_ages_by_processed_tokens() {
+    let mut cache = RadixCache::new(1);
+    let mut short = Request::new(1, (0..11).collect(), 1, 0);
+    short.arrival_processed_tokens = 90; // waited 10 tokens for 10 uncached
+    let mut long = Request::new(2, (100..201).collect(), 1, 1);
+    long.arrival_processed_tokens = 0; // waited 100 tokens for 100 uncached
+    let mut fresh = Request::new(3, (300..304).collect(), 1, 2);
+    fresh.arrival_processed_tokens = 100; // waited 0 tokens
+    let mut w = vec![short, long, fresh];
+    let mut p = SchedulePlanner::new(SchedulePolicy::Hrrn);
+    rank(&mut p, &mut w, &mut cache, 100);
+    // Response ratios: short 1+10/11, long 1+100/101, fresh 1+0.
+    assert_eq!(rids(&w), vec![2, 1, 3]);
+}
+
+#[test]
+fn shortest_prefill_first_with_aging() {
+    let mut cache = RadixCache::new(1);
+    let cached: Vec<Token> = (0..50).collect();
+    cache.insert(&cached, &(0..50).collect::<Vec<_>>());
+    let mk = || {
+        let mut long_cached = cached.clone();
+        long_cached.extend(1000..1005); // 55 tokens, 49 cached: 6 uncached
+        let mut old = Request::new(1, (200..240).collect(), 1, 0); // 40 uncached
+        old.arrival_processed_tokens = 0;
+        let mut mid = Request::new(2, (300..320).collect(), 1, 1); // 20 uncached
+        mid.arrival_processed_tokens = 100;
+        let mut hit = Request::new(3, long_cached, 1, 2);
+        hit.arrival_processed_tokens = 100;
+        vec![old, mid, hit]
+    };
+    let mut w = mk();
+    let mut p = SchedulePlanner::new(SchedulePolicy::ShortestPrefillFirst);
+    rank(&mut p, &mut w, &mut cache, 100);
+    assert_eq!(rids(&w), vec![3, 2, 1]);
+
+    // With aging 0.5, the old request's rank is 40 - 0.5 * 100 = -10.
+    let options = PolicyOptions {
+        shortest_prefill_aging_factor: 0.5,
+        ..Default::default()
+    };
+    let mut p = SchedulePlanner::new(SchedulePolicy::ShortestPrefillFirst)
+        .with_options(options)
+        .unwrap();
+    let mut w = mk();
+    rank(&mut p, &mut w, &mut cache, 100);
+    assert_eq!(rids(&w), vec![1, 3, 2]);
+
+    let err = SchedulePlanner::new(SchedulePolicy::Fcfs)
+        .with_options(options)
+        .unwrap_err();
+    assert!(err.contains("requires schedule_policy=shortest-prefill-first"));
+}
+
+#[test]
+fn uniboost_boosts_short_prefills_but_not_forever() {
+    let o = PolicyOptions {
+        uniboost_rank_invariant: true,
+        ..Default::default()
+    };
+    // gamma 10/s, alpha 64us/token: 100 tokens = 6.4 ms of work.
+    let mut short = Request::new(1, (0..101).collect(), 1, 1);
+    short.arrival_processed_tokens = 1000;
+    let mut long = Request::new(2, (1000..11001).collect(), 1, 0);
+    long.arrival_processed_tokens = 0;
+    let rs = policy::uniboost_rank(&o, &short, policy::prefill_work(&short));
+    let rl = policy::uniboost_rank(&o, &long, policy::prefill_work(&long));
+    // The short request arrived 64 ms later but its boost, ln(1/(1-e^-0.064))/10
+    // = 0.28 s, outweighs that.
+    assert!(rs < rl, "{rs} {rl}");
+    let mut w = vec![long.clone(), short.clone()];
+    let mut p = SchedulePlanner::new(SchedulePolicy::UniBoost)
+        .with_options(o)
+        .unwrap();
+    rank(&mut p, &mut w, &mut RadixCache::new(1), 1000);
+    assert_eq!(rids(&w), vec![1, 2]);
+
+    // A short request arriving 10 s of tokens later waits its turn.
+    let mut late = short;
+    late.arrival_processed_tokens = 200_000; // 12.8 s
+    let mut w = vec![late, long];
+    rank(&mut p, &mut w, &mut RadixCache::new(1), 200_000);
+    assert_eq!(rids(&w), vec![2, 1]);
+
+    let bad = PolicyOptions {
+        uniboost_gamma: 0.0,
+        ..Default::default()
+    };
+    assert!(SchedulePlanner::new(SchedulePolicy::UniBoost)
+        .with_options(bad)
+        .is_err());
+}
+
+#[test]
+fn random_and_routing_key_orders() {
+    let mut cache = RadixCache::new(1);
+    let mk = || -> Vec<Request> {
+        (0..20u64)
+            .map(|i| Request::new(i, vec![i as Token], 1, i))
+            .collect()
+    };
+    let mut w = mk();
+    let mut p = SchedulePlanner::new(SchedulePolicy::Random).with_seed(7);
+    rank(&mut p, &mut w, &mut cache, 0);
+    let mut sorted = rids(&w);
+    assert_ne!(sorted, (0..20).collect::<Vec<_>>());
+    sorted.sort();
+    assert_eq!(sorted, (0..20).collect::<Vec<_>>());
+
+    let keyed = |rid: u64, k: Option<&str>| {
+        Request::new(rid, vec![rid as Token], 1, rid).with_routing_key(k.map(String::from))
+    };
+    let mut w = vec![
+        keyed(1, None),
+        keyed(2, Some("b")),
+        keyed(3, Some("z")),
+        keyed(4, Some("a")),
+        keyed(5, Some("b")),
+    ];
+    let counts: HashMap<String, usize> = [("a".to_string(), 1), ("b".to_string(), 3)].into();
+    let ctx = RankContext {
+        processed_tokens: 0,
+        running_routing_keys: Some(&counts),
+    };
+    SchedulePlanner::new(SchedulePolicy::RoutingKey).calc_priority(&mut w, &mut cache, ctx);
+    // Most frequent running key first; unknown keys after, by key.
+    assert_eq!(rids(&w), vec![2, 5, 4, 1, 3]);
+}
+
+#[test]
+fn routing_key_policy_follows_running_requests() {
+    let mut s = sched(SchedulePolicy::RoutingKey, 1000, 1000);
+    s.add_request(Request::new(1, vec![1, 2], 8, 0).with_routing_key(Some("x".into())));
+    s.get_next_batch().unwrap();
+    s.add_request(Request::new(2, vec![3, 4], 8, 1).with_routing_key(Some("y".into())));
+    s.add_request(Request::new(3, vec![5, 6], 8, 2).with_routing_key(Some("x".into())));
+    s.max_running_requests = Some(2);
+    let batch = s.get_next_batch().unwrap();
+    assert_eq!(batch.rids(), vec![3]);
+}
+
+#[test]
+fn processed_tokens_stamp_arrivals() {
+    let mut s = sched(SchedulePolicy::Hrrn, 1000, 1000);
+    s.add_request(Request::new(1, (0..10).collect(), 8, 0));
+    s.get_next_batch().unwrap();
+    s.add_request(Request::new(2, (20..30).collect(), 8, 1));
+    assert_eq!(s.waiting[0].arrival_processed_tokens, 10);
 }
 
 #[test]
@@ -403,6 +603,7 @@ fn sched_ratio(kv: usize, max_prefill: usize) -> Scheduler {
         enable_mixed_chunk: false,
         speculative_num_draft_tokens: 0,
         eviction_policy: EvictionPolicy::Lru,
+        policy_options: Default::default(),
     })
 }
 

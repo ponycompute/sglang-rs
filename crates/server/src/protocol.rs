@@ -173,6 +173,8 @@ pub struct GenerateBody {
     pub extra_key: Option<OneOrManyText>,
     #[serde(default)]
     pub cache_salt: Option<OneOrManyText>,
+    /// Key for the routing-key schedule policy.
+    pub routing_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

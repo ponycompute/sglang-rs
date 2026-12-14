@@ -95,9 +95,24 @@ until it says stop.
 
 ### Rust mapping
 
-* `SchedulePolicy` / `SchedulePlanner` with LPM, FCFS and LOF, including the
-  128-request fallback and the 32/32 in-queue check (using a second
-  `RadixCache` as the throwaway tree, as SGLang does).
+* `SchedulePolicy` / `SchedulePlanner` with all nine SGLang policies: LPM,
+  DFS-weight, HRRN, shortest-prefill-first, UniBoost, FCFS, LOF, random and
+  routing-key, including the 128-request FCFS fallback (LPM and HRRN) and the
+  32/32 in-queue check (using a second `RadixCache` as the throwaway tree, as
+  SGLang does). Shortest-prefill-first and UniBoost pick which of the
+  requests sharing an uncached prefix runs by their own rank (SGLang's
+  `leader_key`). `calc_priority` takes a `RankContext` (processed prefill
+  tokens, routing-key counts of running requests) and returns whether every
+  request's prefix match is current, so the scheduler matches the rest.
+* HRRN and shortest-prefill aging use the scheduler's processed-prefill-token
+  count as their clock: each request records it when it enters the waiting
+  queue (`arrival_processed_tokens`), and each prefill batch adds its extend
+  tokens. UniBoost ranks by `arrival - ln(1/(1 - e^(-gamma alpha work)))/gamma`
+  with a wall clock (`wait_entry_secs`), or the token clock when
+  `uniboost_rank_invariant` is set.
+* `RadixCache::dfs_weight_order` walks each namespace's tree depth first,
+  heavier subtrees first, with ties broken by the child's first page so the
+  order does not depend on hash order.
 * `PrefillAdder` with `AddReqResult::{Continue, NoToken, Other}`.
 * `Scheduler` ties together the waiting queue, running set, `RadixCache` and
   a minimal `KvPool` slot allocator. `get_next_batch` admits a batch,
@@ -251,7 +266,7 @@ model runner.
 
 ### Not ported yet
 
-DFS-weight and the other rankers,
+UniBoost's gamma-Ada controller, bounded LPM,
 disaggregated prefill/decode, overlap scheduling, speculative decoding.
 
 ## 3. Tokenizer (`crates/tokenizer`)

@@ -35,7 +35,7 @@ tests use small randomly initialised models.
 | Feature | SGLang module | sglang-rs | Status |
 |---|---|---|---|
 | Policies LPM / FCFS / LOF | `managers/schedule_policies/` | `crates/scheduler/src/policy.rs` | done |
-| Policies DFS-weight / random / HRRN / shortest-prefill / UniBoost / routing-key | `schedule_policies/rankers/` | | not started |
+| Policies DFS-weight / random / HRRN / shortest-prefill / UniBoost / routing-key | `schedule_policies/rankers/` | `policy.rs`; `RadixCache::dfs_weight_order`; `--shortest-prefill-aging-factor`, `--uniboost-gamma`, `SGLANG_UNIBOOST_ALPHA_US_PER_TOKEN`; routing key from `/generate`'s `routing_key` or the `x-sgl-routing-key` header. The scheduler counts processed prefill tokens and stamps each request when it enters the queue, as SGLang does. Not ported: UniBoost's gamma-Ada controller and its first-seen-only matching (the whole queue is matched each pass, then the head window of 64 is deduplicated) | done |
 | In-queue prefix deprioritization | `schedule_policies/planner.py` | `policy.rs` | done |
 | Prefill admission with KV budget | `scheduler_components/prefill_admission.py` | `adder.rs` | done |
 | Chunked prefill | `prefill_admission.py`, `scheduler.py` | `adder.rs`, `lib.rs` | done |

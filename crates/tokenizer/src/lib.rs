@@ -145,6 +145,14 @@ impl Tokenizer {
             .collect()
     }
 
+    /// The beginning-of-sequence token the tokenizer's post-processor puts
+    /// in front of an encoded text, if any.
+    pub fn bos_token_id(&self) -> Option<u32> {
+        let with = self.encode("", true).ok()?;
+        let without = self.encode("", false).ok()?;
+        (without.is_empty() && !with.is_empty()).then(|| with[0])
+    }
+
     /// Ids of the special tokens that end generation by default: the
     /// usual end-of-sequence names that exist in this vocabulary.
     pub fn eos_token_ids(&self) -> Vec<u32> {

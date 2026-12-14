@@ -82,7 +82,7 @@ pub(crate) async fn run_generate(
     let stream = body.get("stream").and_then(Value::as_bool) == Some(true);
     let req: crate::protocol::GenerateBody =
         serde_json::from_value(body).map_err(|e| ChatError::bad(e.to_string()))?;
-    let res = crate::generate(State(s), Json(req))
+    let res = crate::generate_inner(State(s), Json(req))
         .await
         .map_err(|e| ChatError {
             status: e.0,

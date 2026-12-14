@@ -40,6 +40,9 @@ pub struct Request {
     /// The LoRA adapter this request runs with (SGLang's `lora_id`), for
     /// `max_loras_per_batch`.
     pub lora_id: Option<u64>,
+    /// The session this request is a turn of; with session references on,
+    /// its finished KV is tagged with it.
+    pub session_id: Option<String>,
 }
 
 /// Seconds since the first call, a process-wide monotonic clock.
@@ -64,6 +67,7 @@ impl Request {
             arrival_processed_tokens: 0,
             wait_entry_secs: now_secs(),
             lora_id: None,
+            session_id: None,
             input_ids,
             max_new_tokens,
             arrival,
@@ -74,6 +78,11 @@ impl Request {
 
     pub fn with_priority(mut self, priority: i64) -> Self {
         self.priority = priority;
+        self
+    }
+
+    pub fn with_session_id(mut self, id: Option<String>) -> Self {
+        self.session_id = id;
         self
     }
 

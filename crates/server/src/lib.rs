@@ -11,6 +11,7 @@ pub mod metrics;
 mod ollama;
 pub mod protocol;
 mod responses;
+mod sessions;
 pub mod worker;
 
 use std::convert::Infallible;
@@ -65,6 +66,13 @@ pub struct ServerState {
     pub watermark: Option<WatermarkServerConfig>,
     /// Stored Responses-API responses (`--enable-response-store`).
     responses: Option<responses::Store>,
+    /// Open `/open_session` sessions.
+    sessions: sessions::Sessions,
+    /// The tokenizer's beginning-of-sequence token, stripped from a
+    /// session turn's input after its history.
+    bos: Option<u32>,
+    /// `--enable-streaming-session`.
+    enable_streaming_session: bool,
     created: u64,
     next_id: AtomicU64,
 }
@@ -79,6 +87,7 @@ impl ServerState {
         context_length: usize,
         server_args: Value,
     ) -> Self {
+        let bos = tokenizer.bos_token_id();
         ServerState {
             engine,
             tokenizer,
@@ -94,6 +103,9 @@ impl ServerState {
             enable_custom_logit_processor: false,
             watermark: None,
             responses: None,
+            sessions: sessions::Sessions::default(),
+            enable_streaming_session: false,
+            bos,
             created: now(),
             next_id: AtomicU64::new(1),
         }
@@ -123,6 +135,13 @@ impl ServerState {
     /// retrieval and background runs (`--enable-response-store`).
     pub fn with_response_store(mut self, enable: bool) -> Self {
         self.responses = enable.then(responses::Store::default);
+        self
+    }
+
+    /// Lets `/open_session` open streaming sessions
+    /// (`--enable-streaming-session`).
+    pub fn with_streaming_session(mut self, enable: bool) -> Self {
+        self.enable_streaming_session = enable;
         self
     }
 
@@ -220,6 +239,14 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/generate", post(ollama::generate))
         .route("/api/tags", get(ollama::tags))
         .route("/api/show", post(ollama::show))
+        .route(
+            "/open_session",
+            get(sessions::open_session).post(sessions::open_session),
+        )
+        .route(
+            "/close_session",
+            get(sessions::close_session).post(sessions::close_session),
+        )
         .route("/", get(root))
         .route("/load_lora_adapter", post(load_lora_adapter))
         .route("/unload_lora_adapter", post(unload_lora_adapter))
@@ -602,7 +629,19 @@ fn native_body(id: &str, c: &Choice, return_logprob: bool) -> Value {
     json!({ "text": c.text, "output_ids": c.token_ids, "meta_info": meta })
 }
 
-async fn generate(
+/// SGLang's native endpoints answer errors as `{"error": {"message"}}`
+/// (`_create_error_response`), not in the OpenAI shape.
+pub(crate) fn native_error(e: AppError) -> Response {
+    (e.0, Json(json!({"error": {"message": e.1}}))).into_response()
+}
+
+async fn generate(state: State<Arc<ServerState>>, body: Json<GenerateBody>) -> Response {
+    generate_inner(state, body)
+        .await
+        .unwrap_or_else(native_error)
+}
+
+async fn generate_inner(
     State(s): State<Arc<ServerState>>,
     Json(body): Json<GenerateBody>,
 ) -> Result<Response> {
@@ -622,6 +661,31 @@ async fn generate(
     };
     let params = body.sampling_params.clone().unwrap_or_default();
     let n = params.n.max(1);
+    if body.session_id.is_some() && body.session_params.is_some() {
+        return Err(AppError::bad(
+            "session_id and session_params cannot both be set.",
+        ));
+    }
+    // A session turn: its prompt is the session's history plus this input.
+    let mut inputs = inputs;
+    let mut turn: Option<(String, sessions::Plan)> = None;
+    if let Some(sp) = body.session_params.as_ref().filter(|p| p.id.is_some()) {
+        if inputs.len() != 1 || n != 1 {
+            return Err(AppError::bad(
+                "A session request takes a single prompt and n = 1.",
+            ));
+        }
+        let rid = body.rid.clone().unwrap_or_else(|| s.id("gen"));
+        let plan = s.sessions.begin(&s, sp, &rid, inputs.remove(0), s.bos)?;
+        inputs = vec![plan.input_ids.clone()];
+        turn = Some((rid, plan));
+    } else if inputs.iter().any(|i| i.is_empty()) {
+        return Err(AppError::bad("input_ids cannot be empty."));
+    }
+    let radix_session = match &turn {
+        Some((_, p)) => p.radix_session.clone(),
+        None => body.session_id.clone(),
+    };
     let logprob_start_len = match body.logprob_start_len {
         None | Some(-1) => None,
         Some(s) if s >= 0 => Some(s as usize),
@@ -682,11 +746,15 @@ async fn generate(
                 custom_logit_processor,
                 watermark: watermark.clone(),
                 lora_path: lora_path.clone(),
+                session_id: radix_session.clone(),
             });
         }
     }
     let total = reqs.len();
-    let ids: Vec<String> = (0..total).map(|_| s.id("gen")).collect();
+    let (ids, mut guard): (Vec<String>, Option<sessions::TurnGuard>) = match turn {
+        Some((rid, plan)) => (vec![rid], plan.guard),
+        None => ((0..total).map(|_| s.id("gen")).collect(), None),
+    };
     let rx = s.engine.submit(reqs);
     let batch = batch || n > 1;
     if body.stream {
@@ -701,10 +769,20 @@ async fn generate(
                 }
                 vec![v]
             }
-            StreamEvent::End => Vec::new(),
+            StreamEvent::End => {
+                if let Some(mut g) = guard.take() {
+                    g.output = acc[0].token_ids.clone();
+                    g.finish(!matches!(acc[0].finish, Some(FinishReason::Abort(_))));
+                }
+                Vec::new()
+            }
         }));
     }
     let choices = collect(rx, total).await?;
+    if let Some(mut g) = guard.take() {
+        g.output = choices[0].token_ids.clone();
+        g.finish(!matches!(choices[0].finish, Some(FinishReason::Abort(_))));
+    }
     let bodies: Vec<Value> = choices
         .iter()
         .zip(&ids)
@@ -1089,6 +1167,7 @@ async fn completions(
                 custom_logit_processor,
                 watermark: watermark.clone(),
                 lora_path: lora_path.clone(),
+                session_id: None,
             });
         }
     }
@@ -1585,6 +1664,7 @@ async fn chat_completions(
             custom_logit_processor,
             watermark: watermark.clone(),
             lora_path: lora_path.clone(),
+            session_id: None,
         })
         .collect();
     let id = s.id("chatcmpl");

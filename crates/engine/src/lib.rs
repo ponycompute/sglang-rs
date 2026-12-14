@@ -114,6 +114,9 @@ pub struct GenerateRequest {
     /// The LoRA adapter to run with, by its loaded name (SGLang's
     /// `lora_path`).
     pub lora_path: Option<String>,
+    /// The session this request is a turn of (for session cache
+    /// references; the server assembles the turn's tokens).
+    pub session_id: Option<String>,
 }
 
 /// The radix-cache namespace of `extra_key` and `cache_salt`.
@@ -642,6 +645,7 @@ impl Engine {
             .with_extra_key(namespace)
             .with_lora_id(lora.map(|l| l.id))
             .with_routing_key(req.routing_key.clone())
+            .with_session_id(req.session_id.clone())
             .with_max_prefix_len(match req.embed {
                 // Every position's hidden state is needed, so nothing comes
                 // from the cache.
@@ -838,6 +842,17 @@ impl Engine {
 
     /// Unloads an adapter by name. Requests already running on it finish
     /// with it; new requests naming it are refused.
+    /// Starts tagging the KV of session `id`'s turns (with
+    /// `enable_session_radix_cache`).
+    pub fn open_session(&mut self, id: &str) {
+        self.sched.open_session(id);
+    }
+
+    /// Drops session `id`'s cache reference.
+    pub fn close_session(&mut self, id: &str) {
+        self.sched.close_session(id);
+    }
+
     pub fn unload_lora(&mut self, name: &str) -> Result<(), EngineError> {
         let slot = self
             .loras

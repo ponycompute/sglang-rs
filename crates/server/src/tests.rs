@@ -2335,3 +2335,231 @@ async fn cohere_embed_matches_openai_embeddings() {
         assert_eq!(e["error"]["code"], status.as_u16());
     }
 }
+
+fn session_app(streaming: bool) -> Router {
+    router(Arc::new(
+        state_custom(test_tokenizer(), PLAIN_CHAT_TEMPLATE, None, None)
+            .with_streaming_session(streaming),
+    ))
+}
+
+async fn turn(app: &Router, ids: &[u32], sp: Value) -> (StatusCode, Value) {
+    post(
+        app,
+        "/generate",
+        json!({"input_ids": ids, "sampling_params": greedy(4), "session_params": sp}),
+    )
+    .await
+}
+
+async fn plain(app: &Router, ids: &[u32]) -> Vec<u32> {
+    let (s, v) = post(
+        app,
+        "/generate",
+        json!({"input_ids": ids, "sampling_params": greedy(4)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    serde_json::from_value(v["output_ids"].clone()).unwrap()
+}
+
+fn out_ids(v: &Value) -> Vec<u32> {
+    serde_json::from_value(v["output_ids"].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn session_turns_continue_from_history() {
+    let app = session_app(false);
+    let (s, sid) = post(&app, "/open_session", json!({"capacity_of_str_len": 1000})).await;
+    assert_eq!(s, StatusCode::OK);
+    let sid = sid.as_str().unwrap().to_string();
+    assert_eq!(sid.len(), 32);
+
+    let (s, t1) = turn(&app, &[5, 6, 7], json!({"id": sid})).await;
+    assert_eq!(s, StatusCode::OK, "{t1}");
+    let r1 = t1["meta_info"]["id"].as_str().unwrap().to_string();
+    let o1 = out_ids(&t1);
+    assert_eq!(o1, plain(&app, &[5, 6, 7]).await);
+
+    // Appending to turn r1 runs its prompt, its output and the new tokens.
+    let (_, t2) = turn(&app, &[8, 9], json!({"id": sid, "rid": r1})).await;
+    let mut full = vec![5, 6, 7];
+    full.extend(&o1);
+    full.extend([8, 9]);
+    assert_eq!(out_ids(&t2), plain(&app, &full).await);
+    assert_eq!(t2["meta_info"]["prompt_tokens"], full.len());
+
+    // A second branch from the same turn.
+    let (_, t2b) = turn(&app, &[10], json!({"id": sid, "rid": r1})).await;
+    let mut full_b = vec![5, 6, 7];
+    full_b.extend(&o1);
+    full_b.push(10);
+    assert_eq!(out_ids(&t2b), plain(&app, &full_b).await);
+
+    // drop_previous_output keeps only the earlier prompt; an offset cuts.
+    let (_, d) = turn(
+        &app,
+        &[8, 9],
+        json!({"id": sid, "rid": r1, "drop_previous_output": true}),
+    )
+    .await;
+    assert_eq!(out_ids(&d), plain(&app, &[5, 6, 7, 8, 9]).await);
+    let (_, o) = turn(&app, &[8, 9], json!({"id": sid, "rid": r1, "offset": 2})).await;
+    assert_eq!(out_ids(&o), plain(&app, &[5, 6, 8, 9]).await);
+
+    // A caller-chosen rid names the turn.
+    let (_, named) = post(
+        &app,
+        "/generate",
+        json!({"input_ids": [3], "rid": "mine", "sampling_params": greedy(2),
+               "session_params": {"id": sid, "rid": r1}}),
+    )
+    .await;
+    assert_eq!(named["meta_info"]["id"], "mine");
+    let (s, _) = turn(&app, &[4], json!({"id": sid, "rid": "mine"})).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Errors, with SGLang's messages.
+    let msg = |v: &Value| {
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (s, e) = turn(&app, &[1], json!({"id": sid, "rid": "nope"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(msg(&e), "Invalid request session id");
+    let (_, e) = turn(&app, &[1], json!({"id": sid, "replace": true})).await;
+    assert!(msg(&e).starts_with("Session replace is not supported."));
+    let (_, e) = turn(&app, &[1], json!({"id": sid, "share_history": true})).await;
+    assert_eq!(msg(&e), "Only a streaming session shares its history.");
+    let (_, e) = turn(&app, &[], json!({"id": sid})).await;
+    assert_eq!(
+        msg(&e),
+        "A session request must contain input tokens after restoring history."
+    );
+    let (_, e) = post(
+        &app,
+        "/generate",
+        json!({"input_ids": [1], "session_id": "x", "session_params": {"id": sid}}),
+    )
+    .await;
+    assert_eq!(msg(&e), "session_id and session_params cannot both be set.");
+    let (s, e) = post(
+        &app,
+        "/open_session",
+        json!({"capacity_of_str_len": 10, "session_id": sid}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        msg(&e),
+        "Failed to open the session. Check if a session with the same id is still open."
+    );
+    let (_, e) = post(
+        &app,
+        "/open_session",
+        json!({"capacity_of_str_len": 10, "streaming": true}),
+    )
+    .await;
+    assert_eq!(
+        msg(&e),
+        "Streaming sessions are disabled. Please relaunch with --enable-streaming-session."
+    );
+
+    // Close: an empty 200, then the id is gone.
+    let (s, body) = call(
+        &app,
+        "POST",
+        "/close_session",
+        Some(json!({"session_id": sid})),
+    )
+    .await;
+    assert_eq!((s, body.as_str()), (StatusCode::OK, ""));
+    let (_, e) = turn(&app, &[1], json!({"id": sid})).await;
+    assert_eq!(
+        msg(&e),
+        format!("Invalid request: session id {sid} does not exist")
+    );
+    // A named id can be opened again after close.
+    let (s, v) = post(
+        &app,
+        "/open_session",
+        json!({"capacity_of_str_len": 10, "session_id": sid}),
+    )
+    .await;
+    assert_eq!((s, v), (StatusCode::OK, json!(sid)));
+}
+
+#[tokio::test]
+async fn streaming_session_appends_and_forks() {
+    let app = session_app(true);
+    let (_, sid) = post(
+        &app,
+        "/open_session",
+        json!({"capacity_of_str_len": 1000, "session_id": "s1", "streaming": true}),
+    )
+    .await;
+    assert_eq!(sid, "s1");
+    let sp = json!({"id": "s1"});
+    let (_, t1) = turn(&app, &[5, 6, 7], sp.clone()).await;
+    let r1 = t1["meta_info"]["id"].as_str().unwrap().to_string();
+    let o1 = out_ids(&t1);
+    // The next turn continues from the latest one without a rid; it also
+    // runs as a streamed response.
+    let (s, body) = call(
+        &app,
+        "POST",
+        "/generate",
+        Some(
+            json!({"input_ids": [8], "sampling_params": greedy(4), "stream": true,
+                    "session_params": sp}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let events = sse_events(&body);
+    let last: Value = serde_json::from_str(&events[events.len() - 2]).unwrap();
+    let o2 = out_ids(&last);
+    let mut h = vec![5, 6, 7];
+    h.extend(&o1);
+    h.push(8);
+    assert_eq!(o2, plain(&app, &h).await);
+
+    // A fork continues from turn r1's output minus one token and leaves
+    // the session where it was.
+    let (_, f) = turn(&app, &[9], json!({"id": "s1", "rid": r1, "offset": -1})).await;
+    let mut fork = vec![5, 6, 7];
+    fork.extend(&o1[..o1.len() - 1]);
+    fork.push(9);
+    assert_eq!(out_ids(&f), plain(&app, &fork).await);
+    let (_, t3) = turn(&app, &[2], sp.clone()).await;
+    let mut h3 = h.clone();
+    h3.extend(&o2);
+    h3.push(2);
+    assert_eq!(out_ids(&t3), plain(&app, &h3).await);
+
+    let msg = |v: &Value| {
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (_, e) = turn(&app, &[9], json!({"id": "s1", "rid": r1, "offset": -9})).await;
+    assert_eq!(
+        msg(&e),
+        "A fork's offset drops tokens of its turn's output: offset -9 is not in [-4, -1]."
+    );
+    let (_, e) = turn(&app, &[9], json!({"id": "s1", "offset": 2})).await;
+    assert!(msg(&e).starts_with("Streaming sessions do not support a positive offset"));
+    let (_, e) = turn(
+        &app,
+        &[9],
+        json!({"id": "s1", "drop_previous_output": true}),
+    )
+    .await;
+    assert_eq!(
+        msg(&e),
+        "Streaming sessions do not support drop_previous_output."
+    );
+}

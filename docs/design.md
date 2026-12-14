@@ -63,6 +63,22 @@ root node in the arena (created on first use, never evicted); lock walks
 and path walks stop at any node without a parent. The engine combines
 `extra_key` and `cache_salt` into one namespace string.
 
+### Session references
+
+With `--enable-session-radix-cache`, a finished request that carries a
+session id registers the node its insert ended on as one of the session's
+leaves, as SGLang's `UnifiedSessionRefTracker` does for the full-attention
+component. The cache keeps, per session, the set of nodes on its leaves'
+paths; each node counts the sessions that cover it (`session_refs`), and
+`evict`'s key becomes `(session_refs, policy key)`, so unreferenced leaves
+go first and then those with fewer sessions. A leaf below an earlier leaf
+replaces it; one on another branch is added. References are not locks:
+under pressure a referenced leaf is still evicted, and the session falls
+back to its parent. A split copies the count and adds the new node to the
+covering sessions. Closing a session releases its counts and leaves a
+tombstone in the scheduler, so a turn that finishes after the close tags
+nothing until the id is opened again.
+
 ### Not ported yet
 
 The EAGLE bigram key view, the `tlru` and `state_cost` policies, KV
@@ -715,6 +731,16 @@ on disconnect.
   ended on, so `previous_response_id` replays them; `background` runs are
   tokio tasks that cancel drops. Cohere `/v2/embed` (`cohere.rs`) sits on
   the embedding path with request-scoped truncation.
+
+* Sessions (`sessions.rs`) follow SGLang's `SessionController`, but live
+  in the server rather than the scheduler: the session builds a turn's
+  full prompt from the turn it continues (prompt, visible output, new
+  tokens; or a cut at `offset`) before the request reaches the engine, and
+  a guard records the turn's output when the response ends, or marks it
+  aborted if the request fails or the client goes away. Prefix reuse then
+  comes from the radix cache, as it does in SGLang. Native endpoints
+  (`/generate`, `/open_session`, `/close_session`) answer errors as
+  `{"error": {"message"}}`, SGLang's `_create_error_response`.
 
 Not ported: images, cross-encoder rerank, API keys and multiple tokenizer
 workers.

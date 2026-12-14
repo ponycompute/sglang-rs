@@ -328,3 +328,80 @@ fn namespaces_do_not_share() {
     assert_eq!(c.evict(10), vec![10, 11]);
     c.check_invariants();
 }
+
+#[test]
+fn session_references_are_evicted_last() {
+    let mut c = RadixCache::new(1);
+    c.insert(&[1, 2, 3], &[10, 11, 12]);
+    let s = c.insert(&[1, 2, 4], &[10, 11, 13]).last_node;
+    c.insert(&[7, 8], &[20, 21]);
+    c.set_session_leaf("a", s);
+    assert_eq!(c.session_leaves("a"), vec![s]);
+    // LRU would take the [1,2,4] leaf before [7,8]; the reference keeps it.
+    let freed = c.evict(1);
+    assert_eq!(freed, vec![12]);
+    let freed = c.evict(2);
+    assert_eq!(freed, vec![20, 21]);
+    c.check_invariants();
+    // Under more pressure the referenced path goes too, ending the reference.
+    let freed = c.evict(3);
+    assert_eq!(freed.len(), 3);
+    assert!(c.session_leaves("a").is_empty());
+    c.release_session("a");
+    c.check_invariants();
+
+    // Release returns the path to plain LRU order.
+    let mut c = RadixCache::new(1);
+    let s = c.insert(&[1, 2], &[10, 11]).last_node;
+    c.insert(&[5], &[50]);
+    c.set_session_leaf("b", s);
+    c.release_session("b");
+    assert_eq!(c.session_refs(s), 0);
+    assert_eq!(c.evict(1), vec![10, 11]);
+}
+
+#[test]
+fn session_leaves_follow_turns_and_count_sessions() {
+    let mut c = RadixCache::new(1);
+    let t1 = c.insert(&[1, 2], &[10, 11]).last_node;
+    c.set_session_leaf("a", t1);
+    // The next turn extends the first: its leaf replaces the earlier one.
+    let t2 = c.insert(&[1, 2, 3], &[10, 11, 12]).last_node;
+    c.set_session_leaf("a", t2);
+    assert_eq!(c.session_leaves("a"), vec![t2]);
+    assert_eq!(c.session_refs(t1), 1);
+    // A branch adds a second leaf; the shared prefix still counts once.
+    let b = c.insert(&[1, 2, 9], &[10, 11, 19]).last_node;
+    c.set_session_leaf("a", b);
+    assert_eq!(c.session_leaves("a").len(), 2);
+    assert_eq!(c.session_refs(t1), 1);
+    // A second session on one branch: that leaf is kept longest.
+    c.set_session_leaf("b", b);
+    assert_eq!(c.session_refs(b), 2);
+    assert_eq!(c.session_refs(t1), 2);
+    let other = c.insert(&[5], &[50]).last_node;
+    c.inc_lock_ref(other);
+    c.dec_lock_ref(other);
+    assert_eq!(c.evict(1), vec![50]);
+    assert_eq!(c.evict(1), vec![12]);
+    // Evicting a leaf falls back to its parent for that session.
+    assert_eq!(c.session_leaves("a"), vec![b]);
+    c.release_session("a");
+    assert_eq!(c.session_refs(b), 1);
+    c.release_session("b");
+    assert_eq!(c.session_refs(t1), 0);
+    c.check_invariants();
+}
+
+#[test]
+fn split_keeps_session_coverage() {
+    let mut c = RadixCache::new(1);
+    let leaf = c.insert(&[1, 2, 3, 4], &[10, 11, 12, 13]).last_node;
+    c.set_session_leaf("a", leaf);
+    // This insert splits the referenced node at [1,2].
+    c.insert(&[1, 2, 7], &[10, 11, 17]);
+    c.release_session("a");
+    let m = c.match_prefix(&[1, 2]);
+    assert_eq!(c.session_refs(m.last_node), 0);
+    c.check_invariants();
+}

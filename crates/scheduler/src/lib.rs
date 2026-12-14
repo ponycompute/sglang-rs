@@ -195,6 +195,9 @@ pub struct SchedulerConfig {
     /// request whose adapter would go over is skipped, not blocking the
     /// queue. `None` means no limit.
     pub max_loras_per_batch: Option<usize>,
+    /// Tag each session's finished KV so eviction takes unreferenced
+    /// entries first (SGLang: `--enable-session-radix-cache`).
+    pub enable_session_radix_cache: bool,
 }
 
 impl SchedulerConfig {
@@ -223,6 +226,7 @@ impl SchedulerConfig {
             eviction_policy: EvictionPolicy::Lru,
             policy_options: PolicyOptions::default(),
             max_loras_per_batch: None,
+            enable_session_radix_cache: false,
         }
     }
 }
@@ -304,6 +308,10 @@ pub struct Scheduler {
     priority: Option<PriorityConfig>,
     enable_mixed_chunk: bool,
     speculative_num_draft_tokens: usize,
+    /// Closed sessions, whose late-finishing turns no longer tag KV
+    /// (SGLang's tombstones); `None` unless
+    /// `--enable-session-radix-cache` is on.
+    closed_sessions: Option<std::collections::HashSet<String>>,
 }
 
 /// Output tokens beyond this are not reserved for any one request
@@ -328,6 +336,29 @@ impl Scheduler {
             running: HashMap::new(),
             chunked: None,
             new_token_ratio: config.new_token_ratio.map(NewTokenRatio::new),
+            closed_sessions: config
+                .enable_session_radix_cache
+                .then(std::collections::HashSet::new),
+        }
+    }
+
+    /// Lets a closed session id tag KV again (SGLang:
+    /// `open_radix_session`). Tagging needs no open: any request with a
+    /// `session_id` tags its KV when it finishes.
+    pub fn open_session(&mut self, id: &str) {
+        if let Some(s) = &mut self.closed_sessions {
+            s.remove(id);
+        }
+    }
+
+    /// Drops session `id`'s references (SGLang: `release_radix_session`);
+    /// its KV stays cached as ordinary entries. Turns that finish later
+    /// tag nothing until the id is opened again.
+    pub fn close_session(&mut self, id: &str) {
+        if let Some(s) = &mut self.closed_sessions {
+            if s.insert(id.to_string()) {
+                self.cache.release_session(id);
+            }
         }
     }
 
@@ -804,6 +835,11 @@ impl Scheduler {
         self.pool
             .free(r.kv_indices[aligned.max(dup_end)..].iter().copied());
         self.cache.dec_lock_ref(r.req.last_node);
+        if let (Some(closed), Some(sid)) = (&self.closed_sessions, &r.req.session_id) {
+            if !closed.contains(sid) && self.cache.contains(inserted.last_node) {
+                self.cache.set_session_leaf(sid, inserted.last_node);
+            }
+        }
         Ok(r)
     }
 

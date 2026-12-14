@@ -25,6 +25,7 @@ fn sched_chunked(
         eviction_policy: EvictionPolicy::Lru,
         policy_options: Default::default(),
         max_loras_per_batch: None,
+        enable_session_radix_cache: false,
     })
 }
 
@@ -606,6 +607,7 @@ fn sched_ratio(kv: usize, max_prefill: usize) -> Scheduler {
         eviction_policy: EvictionPolicy::Lru,
         policy_options: Default::default(),
         max_loras_per_batch: None,
+        enable_session_radix_cache: false,
     })
 }
 
@@ -1160,4 +1162,35 @@ fn max_loras_per_batch_skips_requests_over_the_limit() {
     }
     let f = s.schedule().unwrap();
     assert_eq!(rids(&f), vec![3]);
+}
+
+#[test]
+fn session_kv_is_evicted_after_unreferenced_kv() {
+    let run = |close: bool| {
+        let mut cfg = SchedulerConfig::new(100, 1000);
+        cfg.enable_session_radix_cache = true;
+        let mut s = Scheduler::new(cfg);
+        // The session's turn finishes first, so plain LRU would evict it
+        // first.
+        let a = prompt(1, 40, 0);
+        s.add_request(Request::new(1, a.clone(), 4, 0).with_session_id(Some("chat".into())));
+        s.get_next_batch().unwrap();
+        run_to_end(&mut s, 1, 4);
+        s.add_request(Request::new(2, prompt(2, 40, 0), 4, 1));
+        s.get_next_batch().unwrap();
+        run_to_end(&mut s, 2, 4);
+        if close {
+            s.close_session("chat");
+        }
+        // This one needs about half the pool: one of the two goes.
+        s.add_request(Request::new(3, prompt(3, 30, 0), 4, 2));
+        s.get_next_batch().unwrap();
+        run_to_end(&mut s, 3, 4);
+        assert_no_leaks(&s);
+        s.add_request(Request::new(4, a, 4, 3));
+        s.get_next_batch().unwrap().cached_tokens
+    };
+    // A full match keeps one token to prefill.
+    assert_eq!(run(false), 39);
+    assert_eq!(run(true), 0);
 }

@@ -48,7 +48,14 @@ struct Node {
     created: u64,
     /// Highest request priority that inserted through this node.
     priority: i64,
+    /// Sessions that reference this node (SGLang's
+    /// `--enable-session-radix-cache`): leaves with fewer are evicted
+    /// first.
+    session_refs: u32,
 }
+
+/// Eviction order: fewer session references first, then the policy.
+type EvictKey = (u32, (i64, i64));
 
 /// Which unlocked leaf [`RadixCache::evict`] removes first (SGLang's
 /// `--radix-eviction-policy`).
@@ -123,6 +130,7 @@ impl Node {
             hit_count: 0,
             created: now,
             priority: 0,
+            session_refs: 0,
         }
     }
 }
@@ -166,6 +174,10 @@ pub struct RadixCache {
     policy: EvictionPolicy,
     /// Root nodes of `extra_key` namespaces.
     ns_roots: HashMap<String, NodeId>,
+    /// The leaves each session references.
+    session_leaves: HashMap<String, Vec<NodeId>>,
+    /// Every node each session references (its leaves' paths).
+    session_cover: HashMap<String, std::collections::HashSet<NodeId>>,
 }
 
 impl Default for RadixCache {
@@ -190,6 +202,8 @@ impl RadixCache {
             protected_size: 0,
             policy: EvictionPolicy::Lru,
             ns_roots: HashMap::new(),
+            session_leaves: HashMap::new(),
+            session_cover: HashMap::new(),
         }
     }
 
@@ -386,6 +400,94 @@ impl RadixCache {
         delta
     }
 
+    /// Registers `node`, where a finished request of session `id` ended,
+    /// as one of the session's leaves (SGLang's session ref tracker): every
+    /// node from it up to the root counts one more referencing session, and
+    /// [`evict`](Self::evict) takes unreferenced leaves first, then ones
+    /// with fewer sessions. A leaf below an earlier leaf of the session
+    /// replaces it; a leaf on another branch is added. Unlike a lock, a
+    /// reference does not pin memory: under pressure referenced nodes are
+    /// still evicted.
+    pub fn set_session_leaf(&mut self, id: &str, node: NodeId) {
+        if self.is_root(node) {
+            return;
+        }
+        if self
+            .session_leaves
+            .get(id)
+            .is_some_and(|l| l.contains(&node))
+        {
+            return;
+        }
+        let mut path = Vec::new();
+        let mut cur = node;
+        while !self.is_root(cur) {
+            path.push(cur);
+            cur = self.node(cur).parent.expect("non-root node has a parent");
+        }
+        let cover = self.session_cover.entry(id.to_string()).or_default();
+        let newly: Vec<NodeId> = path
+            .iter()
+            .copied()
+            .take_while(|n| cover.insert(*n))
+            .collect();
+        for n in &newly {
+            self.node_mut(*n).session_refs += 1;
+        }
+        // An earlier leaf on the path is now an inner node of the
+        // session's coverage.
+        let ancestors: std::collections::HashSet<NodeId> = path[1..].iter().copied().collect();
+        let leaves = self.session_leaves.entry(id.to_string()).or_default();
+        leaves.retain(|l| !ancestors.contains(l));
+        leaves.push(node);
+    }
+
+    /// Drops every reference of session `id` (SGLang's
+    /// `release_radix_session`). The KV stays cached and goes back to the
+    /// normal eviction order.
+    pub fn release_session(&mut self, id: &str) {
+        self.session_leaves.remove(id);
+        let Some(cover) = self.session_cover.remove(id) else {
+            return;
+        };
+        for n in cover {
+            self.node_mut(n).session_refs -= 1;
+        }
+    }
+
+    /// The leaves session `id` references.
+    pub fn session_leaves(&self, id: &str) -> Vec<NodeId> {
+        self.session_leaves.get(id).cloned().unwrap_or_default()
+    }
+
+    /// How many sessions reference `node`.
+    pub fn session_refs(&self, node: NodeId) -> u32 {
+        self.node(node).session_refs
+    }
+
+    /// Evicted leaf `id` leaves the sessions that referenced it; each falls
+    /// back to `parent` (SGLang's `discard_deleted_session_leaf`).
+    fn drop_session_leaf(&mut self, id: NodeId, parent: NodeId) {
+        let root = self.is_root(parent);
+        let siblings: Vec<NodeId> = self.node(parent).children.values().copied().collect();
+        for (sid, cover) in self.session_cover.iter_mut() {
+            if !cover.remove(&id) {
+                continue;
+            }
+            // The parent becomes a leaf only if no other branch of the
+            // session runs through it.
+            let inner = siblings.iter().any(|c| cover.contains(c));
+            if let Some(leaves) = self.session_leaves.get_mut(sid) {
+                if let Some(i) = leaves.iter().position(|l| *l == id) {
+                    leaves.swap_remove(i);
+                    if !root && !inner && !leaves.contains(&parent) {
+                        leaves.push(parent);
+                    }
+                }
+            }
+        }
+    }
+
     /// Releases a lock taken with [`inc_lock_ref`](Self::inc_lock_ref).
     /// Returns the change in evictable size (zero or positive).
     pub fn dec_lock_ref(&mut self, node: NodeId) -> isize {
@@ -414,13 +516,13 @@ impl RadixCache {
     /// returns them to its pool.
     pub fn evict(&mut self, num_tokens: usize) -> Vec<KvIndex> {
         let policy = self.policy;
-        let mut heap: BinaryHeap<Reverse<((i64, i64), NodeId)>> = self
+        let mut heap: BinaryHeap<Reverse<(EvictKey, NodeId)>> = self
             .nodes
             .iter()
             .enumerate()
             .filter_map(|(i, n)| n.as_ref().map(|n| (NodeId(i), n)))
             .filter(|(id, n)| self.is_evictable_leaf(*id, n))
-            .map(|(id, n)| Reverse((policy.key(n), id)))
+            .map(|(id, n)| Reverse(((n.session_refs, policy.key(n)), id)))
             .collect();
 
         let mut freed = Vec::new();
@@ -430,6 +532,9 @@ impl RadixCache {
             };
             let node = self.nodes[id.0].take().expect("heap holds live nodes");
             self.free_ids.push(id.0);
+            if node.session_refs > 0 {
+                self.drop_session_leaf(id, node.parent.expect("leaf has a parent"));
+            }
             self.evictable_size -= node.key.len();
             let parent = node.parent.expect("leaf has a parent");
             let first = self.first_page(&node.key).to_vec();
@@ -439,7 +544,7 @@ impl RadixCache {
 
             let p = self.node(parent);
             if self.is_evictable_leaf(parent, p) {
-                heap.push(Reverse((policy.key(p), parent)));
+                heap.push(Reverse(((p.session_refs, policy.key(p)), parent)));
             }
         }
         freed
@@ -628,7 +733,17 @@ impl RadixCache {
     /// becomes `child`'s parent. Returns the new node.
     fn split(&mut self, child: NodeId, at: usize) -> NodeId {
         debug_assert!(at > 0 && at < self.node(child).key.len());
-        let (parent, prefix_key, prefix_val, lock_ref, hit_count, last_access, created, priority) = {
+        let (
+            parent,
+            prefix_key,
+            prefix_val,
+            lock_ref,
+            hit_count,
+            last_access,
+            created,
+            priority,
+            session_refs,
+        ) = {
             let c = self.node_mut(child);
             let suffix_key = c.key.split_off(at);
             let suffix_val = c.value.split_off(at);
@@ -643,6 +758,7 @@ impl RadixCache {
                 c.last_access,
                 c.created,
                 c.priority,
+                c.session_refs,
             )
         };
         let first = self.first_page(&prefix_key).to_vec();
@@ -651,9 +767,17 @@ impl RadixCache {
         new_node.hit_count = hit_count;
         new_node.created = created;
         new_node.priority = priority;
+        new_node.session_refs = session_refs;
         let child_first = self.first_page(&self.node(child).key).to_vec();
         new_node.children.insert(child_first, child);
         let new_id = self.alloc(new_node);
+        if session_refs > 0 {
+            for cover in self.session_cover.values_mut() {
+                if cover.contains(&child) {
+                    cover.insert(new_id);
+                }
+            }
+        }
         self.node_mut(child).parent = Some(new_id);
         self.node_mut(parent).children.insert(first, new_id);
         new_id

@@ -196,6 +196,16 @@ pub struct GenerateBody {
     /// model).
     #[serde(default)]
     pub lora_path: Option<LoraPath>,
+    /// Continue a session opened with `/open_session`.
+    #[serde(default)]
+    pub session_params: Option<crate::sessions::SessionParams>,
+    /// Tag this request's KV with a session for
+    /// `--enable-session-radix-cache` (no open needed).
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// The request id (`meta_info.id`); generated when absent.
+    #[serde(default)]
+    pub rid: Option<String>,
 }
 
 /// SGLang's `lora_path`: one adapter name, or one per prompt.

@@ -36,6 +36,8 @@ enum Cmd {
     Submit(Vec<GenerateRequest>, OutputTx),
     Stats(oneshot::Sender<EngineStats>),
     Lora(LoraCmd, oneshot::Sender<LoraResult>),
+    /// Opens (`true`) or closes a session's cache references.
+    Session(String, bool),
 }
 
 /// A cloneable handle to the engine thread.
@@ -82,6 +84,11 @@ impl EngineHandle {
             .send(Cmd::Lora(cmd, tx))
             .map_err(|_| "the engine stopped".to_string())?;
         rx.await.map_err(|_| "the engine stopped".to_string())?
+    }
+
+    /// Opens or closes session `id`'s KV references on the engine thread.
+    pub fn session(&self, id: &str, open: bool) {
+        let _ = self.tx.send(Cmd::Session(id.to_string(), open));
     }
 
     pub async fn stats(&self) -> Option<EngineStats> {
@@ -146,6 +153,13 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, metrics: Option<Arc<Metrics>>) {
                             m.on_arrival(rid, Instant::now());
                         }
                         routes.insert(rid, (i, tx.clone()));
+                    }
+                }
+                Cmd::Session(id, open) => {
+                    if open {
+                        engine.open_session(&id);
+                    } else {
+                        engine.close_session(&id);
                     }
                 }
                 Cmd::Stats(tx) => {

@@ -137,6 +137,14 @@ struct Args {
     /// `background` runs and cancel.
     #[arg(long)]
     enable_response_store: bool,
+    /// Tag each session's finished KV (requests with a `session_id`, or
+    /// non-streaming session turns) so eviction takes unreferenced KV
+    /// first.
+    #[arg(long)]
+    enable_session_radix_cache: bool,
+    /// Let `/open_session` open streaming sessions.
+    #[arg(long)]
+    enable_streaming_session: bool,
     /// cpu, or cuda (needs a build with `--features cuda`; untested).
     #[arg(long, default_value = "cpu")]
     device: String,
@@ -329,6 +337,7 @@ fn main() -> Result<(), String> {
     if enable_lora {
         ec.scheduler.max_loras_per_batch = Some(a.max_loras_per_batch);
     }
+    ec.scheduler.enable_session_radix_cache = a.enable_session_radix_cache;
     if a.watermark_config.is_some() && !a.enable_watermark {
         return Err("--watermark-config requires --enable-watermark".into());
     }
@@ -375,6 +384,8 @@ fn main() -> Result<(), String> {
         "max_lora_rank": a.max_lora_rank,
         "lora_target_modules": a.lora_target_modules,
         "enable_response_store": a.enable_response_store,
+        "enable_session_radix_cache": a.enable_session_radix_cache,
+        "enable_streaming_session": a.enable_streaming_session,
         "device": a.device,
     });
 
@@ -441,6 +452,7 @@ fn main() -> Result<(), String> {
     .with_watermark(watermark)
     .with_metrics(metrics)
     .with_response_store(a.enable_response_store)
+    .with_streaming_session(a.enable_streaming_session)
     .with_embedding_pooling(match a.embedding_pooling.as_str() {
         "mean" => sglang_engine::Pooling::Mean,
         "cls" => sglang_engine::Pooling::Cls,

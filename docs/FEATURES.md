@@ -1,0 +1,100 @@
+# SGLang feature inventory
+
+What SGLang (runtime `srt`) supports, where it lives in SGLang, and where
+sglang-rs stands. Reference: SGLang commit `e644b3ed` (2026-12-14).
+
+Status values:
+
+* **done**: implemented in sglang-rs with passing tests.
+* **partial**: the core path works; the listed parts are missing.
+* **in progress**: being worked on now.
+* **not started**
+* **needs GPU**: needs CUDA kernels or multi-GPU hardware. Code may exist
+  behind a Cargo feature, but it is not tested here and not claimed to work.
+
+This environment is CPU-only and cannot download model weights, so model
+tests use small randomly initialised models.
+
+## Memory and caching
+
+| Feature | SGLang module | sglang-rs | Status |
+|---|---|---|---|
+| RadixAttention prefix cache | `mem_cache/radix_cache.py` | `crates/radix-cache` | done |
+| Paged KV (page size > 1) | `mem_cache/radix_cache.py` | `crates/radix-cache` | done |
+| LRU eviction | `mem_cache/evict_policy.py` | `crates/radix-cache` | done |
+| Other eviction policies (LFU, priority, FIFO) | `mem_cache/evict_policy.py` | | not started |
+| `extra_key` namespaces (LoRA / salt isolation) | `mem_cache/radix_cache.py` | | not started |
+| Token-to-KV slot allocator | `mem_cache/allocator/` | `crates/scheduler/src/pool.rs` | done |
+| Hierarchical cache (HiCache, host memory / storage) | `mem_cache/hicache_*`, `memory_pool_host.py` | | not started |
+| Hybrid SWA / Mamba caches | `mem_cache/hybrid_cache/`, `mamba_*` | | not started |
+| Quantized KV cache (FP8 / FP4) | `mem_cache/kv_cache_dtype.py` | | needs GPU |
+| Session-aware radix cache | `mem_cache/session_*` | | not started |
+
+## Scheduling
+
+| Feature | SGLang module | sglang-rs | Status |
+|---|---|---|---|
+| Policies LPM / FCFS / LOF | `managers/schedule_policies/` | `crates/scheduler/src/policy.rs` | done |
+| Policies DFS-weight / random / HRRN / shortest-prefill / UniBoost / routing-key | `schedule_policies/rankers/` | | not started |
+| In-queue prefix deprioritization | `schedule_policies/planner.py` | `policy.rs` | done |
+| Prefill admission with KV budget | `scheduler_components/prefill_admission.py` | `adder.rs` | done |
+| Chunked prefill | `prefill_admission.py`, `scheduler.py` | `adder.rs`, `lib.rs` | done |
+| Retraction under memory pressure | `managers/schedule_batch.py` (`retract_decode`), `scheduler.py` | | not started |
+| Decode batching / mixed batches | `managers/schedule_batch.py` | | not started |
+| Priority scheduling and preemption | `prefill_admission.py`, `--enable-priority-scheduling` | | not started |
+| Overlap scheduling (CPU/GPU pipelining) | `managers/overlap_*`, `tp_worker` | | not started |
+| Bounded LPM, dynamic chunk sizing | `schedule_policies/bounded_lpm.py` | | not started |
+| PD disaggregation | `disaggregation/` | | needs GPU |
+| Data / tensor / pipeline / expert parallelism | `managers/data_parallel_*`, `distributed/` | | needs GPU |
+
+## Sampling and decoding
+
+| Feature | SGLang module | sglang-rs | Status |
+|---|---|---|---|
+| temperature / top-k / top-p / min-p | `sampling/sampling_params.py`, `layers/sampler.py` | | not started |
+| frequency / presence / repetition penalties, min_new_tokens | `sampling/penalties.py` | | not started |
+| logit bias | `sampling/logit_bias.py` | | not started |
+| Stop strings / stop token ids / stop regex, ignore_eos | `sampling_params.py`, `stop_regex.py` | | not started |
+| `n > 1` parallel sampling | `sampling_params.py` | | not started |
+| Logprobs (top-k logprobs) | `layers/logits_processor.py` | | not started |
+| Custom logit processors | `sampling/custom_logit_processor.py` | | not started |
+| Structured output: regex | `constrained/` (xgrammar / outlines / llguidance) | | not started |
+| Structured output: JSON schema | `constrained/` | | not started |
+| Structured output: EBNF, structural tags | `constrained/xgrammar_backend.py` | | not started |
+| Speculative decoding (EAGLE, n-gram, standalone draft) | `speculative/` | | not started |
+| Text watermarking | `sampling/watermarking/` | | not started |
+| Deterministic inference | `--enable-deterministic-inference` | | not started |
+
+## Models and execution
+
+| Feature | SGLang module | sglang-rs | Status |
+|---|---|---|---|
+| Model runner | `model_executor/model_runner.py` | | not started |
+| Llama-family models | `models/llama.py` | | not started |
+| Other architectures (Qwen, Mistral, DeepSeek, Gemma, MoE...) | `models/` | | not started |
+| Attention backends (FlashInfer, FA3, Triton, ...) | `layers/attention/` | | needs GPU |
+| CUDA graphs | `model_executor/cuda_graph_runner.py` | | needs GPU |
+| Quantization (FP8, AWQ, GPTQ, ...) | `layers/quantization/` | | needs GPU |
+| LoRA adapters (multi-LoRA batching) | `lora/` | | not started |
+| Vision / multimodal models | `multimodal/`, `models/*vl*` | | not started |
+| Embedding / reward / classify models | `entrypoints/openai/serving_embedding.py` | | not started |
+| Safetensors weight loading | `model_loader/` | | not started |
+
+## Serving and APIs
+
+| Feature | SGLang module | sglang-rs | Status |
+|---|---|---|---|
+| Tokenizer manager (HF tokenizers) | `managers/tokenizer_manager.py` | | not started |
+| Incremental detokenizer | `managers/detokenizer_manager.py` | | not started |
+| Chat templates | `entrypoints/openai/chat_encoding.py` | | not started |
+| OpenAI `/v1/completions` | `entrypoints/openai/serving_completions.py` | | not started |
+| OpenAI `/v1/chat/completions` (incl. streaming) | `entrypoints/openai/serving_chat.py` | | not started |
+| OpenAI `/v1/models` | `entrypoints/http_server.py` | | not started |
+| Native `/generate`, `/health`, `/get_model_info` | `entrypoints/http_server.py` | | not started |
+| `/v1/embeddings`, `/v1/rerank`, `/v1/score` | `entrypoints/openai/serving_*` | | not started |
+| Tool / function calling parsers | `function_call/` | | not started |
+| Reasoning content parser | `parser/` | | not started |
+| Responses API, Anthropic / Ollama / Cohere APIs | `entrypoints/*` | | not started |
+| Offline engine API | `entrypoints/engine.py` | | not started |
+| Prometheus metrics | `metrics/` | | not started |
+| Frontend language (`sgl.gen`, `fork`, ...) | `python/sglang/lang/` | | not started |

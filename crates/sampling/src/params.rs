@@ -58,6 +58,23 @@ pub struct SamplingParams {
     /// Token id (as a string, like OpenAI) to additive bias.
     pub logit_bias: Option<HashMap<String, f32>>,
     pub sampling_seed: Option<i64>,
+    /// Arguments for the request's custom logit processor.
+    pub custom_params: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The request's `watermark` object, unparsed (the server resolves it
+    /// against `--watermark-config`). Never serialized or printed.
+    #[serde(skip_serializing)]
+    pub watermark: Option<RawWatermark>,
+}
+
+/// A `watermark` field as sent; its `Debug` hides the key.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct RawWatermark(pub serde_json::Value);
+
+impl std::fmt::Debug for RawWatermark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RawWatermark(<redacted>)")
+    }
 }
 
 impl Default for SamplingParams {
@@ -87,6 +104,8 @@ impl Default for SamplingParams {
             stream_interval: None,
             logit_bias: None,
             sampling_seed: None,
+            custom_params: None,
+            watermark: None,
         }
     }
 }

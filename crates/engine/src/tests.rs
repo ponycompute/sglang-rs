@@ -647,3 +647,108 @@ fn embeddings_match_the_model_with_chunks_overlap_cache_and_retraction() {
         }
     }
 }
+
+#[test]
+fn custom_logit_processors_edit_the_logits() {
+    let mut e = engine_with(|_| {});
+    let base = e.generate(vec![req(&e, PROMPTS[0], greedy(6))]).unwrap();
+    let banned: Vec<u32> = base[0].token_ids.clone();
+
+    // Ban every token the greedy run produced: none of them can appear.
+    let mut p = greedy(6);
+    p.custom_params = Some(
+        serde_json::json!({ "token_ids": banned })
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let mut r = req(&e, PROMPTS[0], p);
+    r.custom_logit_processor = Some(CustomLogitProcessor::DisallowedTokens);
+    let out = e.generate(vec![r]).unwrap();
+    assert!(out[0].token_ids.iter().all(|t| !banned.contains(t)));
+
+    // A thinking budget of 2 after an open block forces newline, then end.
+    let (start, end, newline) = (5, 6, 7);
+    let mut p = greedy(4);
+    p.custom_params = Some(
+        serde_json::json!({ "thinking_budget": 2 })
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let mut r = GenerateRequest {
+        input_ids: vec![9, 10, start, 11, 12],
+        sampling_params: p,
+        ..Default::default()
+    };
+    r.custom_logit_processor = Some(CustomLogitProcessor::ThinkingBudget {
+        start,
+        end,
+        newline,
+    });
+    let out = e.generate(vec![r]).unwrap();
+    assert_eq!(out[0].token_ids[..2], [newline, end]);
+}
+
+#[test]
+fn deterministic_inference_is_batch_and_chunk_invariant() {
+    let mut p = greedy(8);
+    p.sampling_seed = Some(3);
+    let lps = |c: &Completion| -> Vec<f32> { c.logprobs.iter().map(|l| l.logprob).collect() };
+    let mut alone_engine = engine_with(|c| c.deterministic_inference = true);
+    let mut r = req(&alone_engine, PROMPTS[0], p.clone());
+    r.return_logprob = true;
+    let alone = alone_engine.generate(vec![r.clone()]).unwrap();
+
+    // In a batch of four, with the prompt prefilled in chunks of 3.
+    let mut e = engine_with(|c| {
+        c.deterministic_inference = true;
+        c.scheduler.chunked_prefill_size = Some(3);
+    });
+    let mut reqs: Vec<_> = PROMPTS.iter().map(|q| req(&e, q, p.clone())).collect();
+    reqs[2] = r;
+    let batch = e.generate(reqs).unwrap();
+    assert_eq!(alone[0].token_ids, batch[2].token_ids);
+    // Bitwise equal, not just close.
+    assert_eq!(lps(&alone[0]), lps(&batch[2]));
+}
+
+#[test]
+fn watermarking_survives_overlap_and_ngram_speculation() {
+    let settings = sglang_sampling::WatermarkServerConfig::resolve(
+        Some(&sglang_sampling::WatermarkServerConfig::load(r#"{"key": "5eed"}"#).unwrap()),
+        Some(&sglang_sampling::WatermarkRequest {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    let params = SamplingParams {
+        temperature: 1.0,
+        sampling_seed: Some(9),
+        max_new_tokens: Some(40),
+        ignore_eos: true,
+        ..Default::default()
+    };
+    let gen = |cfg: &dyn Fn(&mut EngineConfig), wm: bool| -> Vec<Vec<u32>> {
+        let mut e = engine_with(|c| cfg(c));
+        let reqs = PROMPTS
+            .iter()
+            .map(|p| {
+                let mut r = req(&e, p, params.clone());
+                r.watermark = wm.then(|| settings.clone());
+                r
+            })
+            .collect();
+        ids(&e.generate(reqs).unwrap())
+    };
+    let plain = gen(&|_| {}, false);
+    let marked = gen(&|_| {}, true);
+    assert_ne!(plain, marked);
+    assert_eq!(marked, gen(&|c| c.overlap = true, true));
+    assert_eq!(
+        marked,
+        gen(&|c| c.speculative = Some(NgramConfig::default()), true)
+    );
+}

@@ -13,15 +13,23 @@
 //!
 //! [`check_finish`] is SGLang's `Req.check_finished` for one new token.
 
+mod logit_processor;
 mod params;
 mod rng;
 #[cfg(test)]
 mod tests;
+pub mod watermark;
 
+pub use logit_processor::{tail_has_repeat, CustomLogitProcessor, UOCR_PAGE_GUARD_PROCESSOR};
 pub use params::{
-    InvalidParams, OneOrMany, SamplingParams, LOGIT_BIAS_ABS_MAX, SAMPLING_EPS, TOP_K_ALL,
+    InvalidParams, OneOrMany, RawWatermark, SamplingParams, LOGIT_BIAS_ABS_MAX, SAMPLING_EPS,
+    TOP_K_ALL,
 };
 pub use rng::SplitMix64;
+pub use watermark::{
+    Watermark, WatermarkDetection, WatermarkDetector, WatermarkRequest, WatermarkServerConfig,
+    WatermarkSettings,
+};
 
 use std::collections::HashMap;
 
@@ -132,6 +140,21 @@ pub fn sample(
     rng: &mut SplitMix64,
     top_logprobs: usize,
 ) -> SampleOutput {
+    sample_watermarked(logits, params, rng, top_logprobs, None)
+}
+
+/// [`sample`] with an optional watermark: `(state, history)`, where
+/// `history` is the prompt and the output so far. A watermarked position
+/// replaces the random draw with the keyed Gumbel pick over the same
+/// truncated distribution; greedy rows (`top_k <= 1`) never are. The
+/// reported logprobs are the unwatermarked distribution's.
+pub fn sample_watermarked(
+    logits: &[f32],
+    params: &SamplingParams,
+    rng: &mut SplitMix64,
+    top_logprobs: usize,
+    watermark: Option<(&mut Watermark, &[TokenId])>,
+) -> SampleOutput {
     let temperature = if params.is_greedy() {
         1.0
     } else {
@@ -139,9 +162,26 @@ pub fn sample(
     };
     let logprobs = log_softmax(logits, temperature);
     let token = if params.is_greedy() {
+        if let Some((w, _)) = watermark {
+            w.commit(None);
+        }
         argmax(logits)
     } else {
-        sample_truncated(&logprobs, params, rng)
+        let probs = truncated_probs(&logprobs, params);
+        match watermark {
+            Some((w, _)) if params.top_k == 1 => {
+                w.commit(None);
+                draw(&probs, rng)
+            }
+            Some((w, history)) => {
+                let ctx = w.candidate(history);
+                let pick = ctx.and_then(|c| w.select(c, &probs));
+                let forced = if pick.is_some() { ctx } else { None };
+                w.commit(forced);
+                pick.unwrap_or_else(|| draw(&probs, rng))
+            }
+            None => draw(&probs, rng),
+        }
     };
     let top = if top_logprobs > 0 {
         let mut idx: Vec<usize> = (0..logprobs.len()).collect();
@@ -180,8 +220,9 @@ pub fn argmax(logits: &[f32]) -> TokenId {
 
 /// SGLang's `top_k_top_p_min_p_sampling_from_probs_torch`: sort the
 /// probabilities, zero everything past top-k, past the top-p mass and below
-/// `min_p` times the largest, then draw from the rest.
-fn sample_truncated(logprobs: &[f32], params: &SamplingParams, rng: &mut SplitMix64) -> TokenId {
+/// `min_p` times the largest. Returns what is left, most likely first and
+/// renormalized to sum to one.
+pub fn truncated_probs(logprobs: &[f32], params: &SamplingParams) -> Vec<(usize, f64)> {
     let mut probs: Vec<(usize, f64)> = logprobs
         .iter()
         .enumerate()
@@ -189,7 +230,7 @@ fn sample_truncated(logprobs: &[f32], params: &SamplingParams, rng: &mut SplitMi
         .map(|(i, l)| (i, (*l as f64).exp()))
         .collect();
     if probs.is_empty() {
-        return 0;
+        return probs;
     }
     probs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let k = (params.top_k.max(1) as usize).min(probs.len());
@@ -211,8 +252,20 @@ fn sample_truncated(logprobs: &[f32], params: &SamplingParams, rng: &mut SplitMi
         probs.retain(|(_, p)| *p >= threshold);
     }
     let total: f64 = probs.iter().map(|(_, p)| p).sum();
+    for p in &mut probs {
+        p.1 /= total;
+    }
+    probs
+}
+
+/// One draw from [`truncated_probs`].
+fn draw(probs: &[(usize, f64)], rng: &mut SplitMix64) -> TokenId {
+    if probs.is_empty() {
+        return 0;
+    }
+    let total: f64 = probs.iter().map(|(_, p)| p).sum();
     let mut u = rng.next_f64() * total;
-    for &(i, p) in &probs {
+    for &(i, p) in probs {
         if u < p {
             return i as TokenId;
         }

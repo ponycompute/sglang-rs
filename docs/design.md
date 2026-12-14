@@ -345,6 +345,35 @@ token is dropped when the mass before it already exceeds `top_p`), then
 min-p, and one token is drawn with a seeded SplitMix64. Logprobs come from
 the temperature-scaled distribution before truncation.
 
+Custom logit processors run after the grammar mask. SGLang ships pickled
+Python callables (`CustomLogitProcessor.to_str()`); those cannot run here,
+so `CustomLogitProcessor::from_spec` accepts the names of SGLang's
+built-ins (`DisallowedTokensLogitsProcessor`, the thinking-budget
+processors for GLM-4 MoE, Qwen3, DeepSeek-R1 and Inkling, and
+`NoRepeatNGramLogitProcessor`, plus the always-allowed UOCR page guard),
+as a class name, a dotted path or `{"name": ...}`, with their arguments
+from `sampling_params.custom_params`. A JSON spec with a `callable` is
+rejected with a clear error. As in SGLang the server needs
+`--enable-custom-logit-processor`.
+
+Text watermarking (`watermark.rs`) is SGLang's Aaronson-Gumbel scheme with
+the same hash contract, so SGLang's detector reads text from this server
+and `WatermarkDetector` here reads SGLang's. After truncation,
+`sample_watermarked` replaces the draw with `argmax log(u[t]) / p[t]`,
+where `u[t]` hashes the key, the last `context_window` tokens of the
+request's history (prompt plus output) and `t`; `log(u)` uses the `log1p`
+form above `2^31` as SGLang does. A context is forced once per request
+(the rest sample normally), the budget is 4096 contexts, greedy rows and
+rows above `max_probability` are left alone, and dual-key mode picks key
+A or B with the per-context coin. The runner keeps one `Watermark` per
+request; a rollback (n-gram verify, stop trimming) pops the contexts the
+rolled-back tokens forced, so speculative and overlap runs give the same
+tokens as plain decoding. `--watermark-config` (inline JSON or a file,
+4096 bytes at most) and the per-request `watermark` object
+(`enabled`, `key`, `context_window`) follow SGLang's validation table and
+messages. Keys are redacted from `Debug` output and `/get_server_info`.
+SynthID is not ported.
+
 ## 6. Model runner (`crates/model`)
 
 SGLang's `ModelRunner` takes a `ForwardBatch` whose rows are ragged: every
@@ -370,6 +399,16 @@ cannot download weights. Tests check that chunked prefill, decode steps
 on scattered slots, prefix reuse across requests and mixed batches all
 give the same logits as one full prefill (within 1e-4), and that a
 safetensors save and load round trip gives the same model.
+
+`--enable-deterministic-inference` makes the output independent of
+batching and chunking (SGLang does this with batch-invariant kernels).
+Here `Llama::set_deterministic` runs every projection and the LM head one
+row at a time, so a token's matmul never depends on how many rows share
+the pass, and attention runs per query row over exactly its causal prefix
+(no mask over a wider block). A test checks that a request gives bitwise
+the same logprobs alone and in a batch of four with chunk size 3; without
+the flag the results differ in the last digits. It is several times
+slower.
 
 The attention here is plain matmul on f32 and gathers KV on the host; it
 is the reference path, not a fast one. FlashInfer-style paged kernels and

@@ -36,6 +36,12 @@ pub struct Extras {
     /// Prefix-cache namespace: one string, or one per prompt.
     pub extra_key: Option<OneOrManyText>,
     pub cache_salt: Option<OneOrManyText>,
+    /// A built-in custom logit processor's name.
+    pub custom_logit_processor: Option<String>,
+    /// Arguments for the custom logit processor.
+    pub custom_params: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Text watermark control (`enabled`, `key`, `context_window`).
+    pub watermark: Option<sglang_sampling::RawWatermark>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -175,6 +181,12 @@ pub struct GenerateBody {
     pub cache_salt: Option<OneOrManyText>,
     /// Key for the routing-key schedule policy.
     pub routing_key: Option<String>,
+    /// A built-in custom logit processor: one name, or one per prompt.
+    #[serde(default)]
+    pub custom_logit_processor: Option<OneOrManyText>,
+    /// Text watermark control: one object, or one per prompt.
+    #[serde(default)]
+    pub watermark: Option<sglang_sampling::RawWatermark>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -253,6 +265,7 @@ pub fn openai_params(
         ebnf: extras.ebnf.clone(),
         logit_bias,
         sampling_seed: seed,
+        custom_params: extras.custom_params.clone(),
         ..d
     }
 }

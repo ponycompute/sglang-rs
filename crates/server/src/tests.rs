@@ -30,6 +30,20 @@ fn app_custom(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
 ) -> Router {
+    router(Arc::new(state_custom(
+        tok,
+        template,
+        tool_call_parser,
+        reasoning_parser,
+    )))
+}
+
+fn state_custom(
+    tok: sglang_tokenizer::Tokenizer,
+    template: &str,
+    tool_call_parser: Option<&str>,
+    reasoning_parser: Option<&str>,
+) -> ServerState {
     let tok = Arc::new(tok);
     let t2 = tok.clone();
     let engine = EngineHandle::spawn(move || {
@@ -39,7 +53,7 @@ fn app_custom(
     })
     .unwrap();
     let tmpl = ChatTemplate::new(template, None, None).unwrap();
-    let state = ServerState::new(
+    ServerState::new(
         engine,
         tok,
         Some(tmpl),
@@ -49,8 +63,7 @@ fn app_custom(
         json!({"load_format": "dummy"}),
     )
     .with_tool_call_parser(tool_call_parser.map(str::to_string))
-    .with_reasoning_parser(reasoning_parser.map(str::to_string));
-    router(Arc::new(state))
+    .with_reasoning_parser(reasoning_parser.map(str::to_string))
 }
 
 async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, String) {
@@ -1154,4 +1167,119 @@ async fn extra_key_and_cache_salt_separate_cached_prefixes() {
             > 0,
         "{v}"
     );
+}
+
+#[tokio::test]
+async fn custom_logit_processor_needs_the_flag() {
+    let body = json!({
+        "text": "hello world",
+        "custom_logit_processor": "DisallowedTokensLogitsProcessor",
+        "sampling_params": {"max_new_tokens": 3, "temperature": 0, "ignore_eos": true,
+                            "custom_params": {"token_ids": [1, 2, 3]}},
+    });
+    let (s, v) = post(&app(), "/generate", body.clone()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        v.to_string().contains("--enable-custom-logit-processor"),
+        "{v}"
+    );
+
+    let state = state_custom(test_tokenizer(), PLAIN_CHAT_TEMPLATE, None, None)
+        .with_custom_logit_processor(true);
+    let app = router(Arc::new(state));
+    let (s, v) = post(&app, "/generate", body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<u64> = serde_json::from_value(v["output_ids"].clone()).unwrap();
+    assert!(ids.iter().all(|t| ![1, 2, 3].contains(t)), "{ids:?}");
+
+    let (s, v) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+               "custom_logit_processor": "{\"callable\": \"00\"}"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v.to_string().contains("pickled Python"), "{v}");
+}
+
+#[tokio::test]
+async fn watermark_requests_resolve_and_mark_the_text() {
+    let body = |wm: Value| {
+        json!({
+            "input_ids": [5, 6, 7, 8],
+            "sampling_params": {"max_new_tokens": 160, "temperature": 1.0, "ignore_eos": true,
+                                "sampling_seed": 3},
+            "watermark": wm,
+        })
+    };
+    // Off by default.
+    let (s, v) = post(&app(), "/generate", body(json!({"enabled": true}))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v.to_string().contains("--enable-watermark"), "{v}");
+    let (s, _) = post(&app(), "/generate", body(json!({"enabled": false}))).await;
+    assert_eq!(s, StatusCode::OK);
+
+    let cfg = sglang_sampling::WatermarkServerConfig::load(r#"{"key": "c0ffee"}"#).unwrap();
+    let state =
+        state_custom(test_tokenizer(), PLAIN_CHAT_TEMPLATE, None, None).with_watermark(Some(cfg));
+    let app = router(Arc::new(state));
+    let ids = |v: &Value| -> Vec<u32> { serde_json::from_value(v["output_ids"].clone()).unwrap() };
+    let (s, marked) = post(&app, "/generate", body(json!({"enabled": true}))).await;
+    assert_eq!(s, StatusCode::OK, "{marked}");
+    let (_, plain) = post(&app, "/generate", body(Value::Null)).await;
+    // Inside sampling_params works too, and gives the same text.
+    let mut b = body(Value::Null);
+    b["sampling_params"]["watermark"] = json!({"enabled": true});
+    let (_, inner) = post(&app, "/generate", b).await;
+    assert_eq!(ids(&marked), ids(&inner));
+
+    let d = sglang_sampling::WatermarkDetector::new(0xc0ffee, None, 0.5, 4, 4096).unwrap();
+    let hit = d.detect_tokens(&ids(&marked), &[5, 6, 7, 8]).combined;
+    let miss = d.detect_tokens(&ids(&plain), &[5, 6, 7, 8]).combined;
+    assert!(hit.z_score > 3.0 && hit.p_value < 1e-3, "{hit:?}");
+    assert!(miss.z_score < 3.0, "{miss:?}");
+
+    // A request key replaces the server key.
+    let (_, own) = post(
+        &app,
+        "/v1/completions",
+        json!({
+            "prompt": [5, 6, 7, 8], "max_tokens": 160, "temperature": 1.0,
+            "watermark": {"key": "0xbeef"}, "ignore_eos": true,
+        }),
+    )
+    .await;
+    let text = own["choices"][0]["text"].as_str().unwrap().to_string();
+    assert!(!text.is_empty());
+
+    // Errors.
+    let bad = [
+        (
+            json!({"enabled": true, "context_window": 5}),
+            "cannot exceed",
+        ),
+        (json!({"enabled": false, "key": "1"}), "enabled=false"),
+        (json!({"key": "zz"}), "hex digits"),
+        (json!({"oops": 1}), "unknown fields"),
+        (json!({}), "must set enabled or key"),
+    ];
+    for (wm, msg) in bad {
+        let (s, v) = post(&app, "/generate", body(wm)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(v.to_string().contains(msg), "{v}");
+    }
+    let mut both = body(json!({"enabled": true}));
+    both["sampling_params"]["watermark"] = json!({"enabled": true});
+    let (s, _) = post(&app, "/generate", both).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+               "watermark": {"enabled": "yes"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v.to_string().contains("boolean"), "{v}");
 }

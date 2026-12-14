@@ -7,7 +7,10 @@ use std::collections::HashMap;
 
 use sglang_grammar::{Grammar, TokenBitmask};
 use sglang_model::{KvPool, Llama, Logits, RowInput};
-use sglang_sampling::{apply_logit_bias, sample, PenaltyState, SamplingParams, SplitMix64};
+use sglang_sampling::{
+    apply_logit_bias, sample_watermarked, CustomLogitProcessor, PenaltyState, SamplingParams,
+    SplitMix64, Watermark, WatermarkSettings,
+};
 
 use crate::ngram::{self, NgramConfig};
 
@@ -21,6 +24,8 @@ pub(crate) struct SamplerInit {
     /// Token ids whose logprobs are returned with every sampled token.
     pub token_ids_logprob: Vec<u32>,
     pub prompt: Vec<u32>,
+    pub custom_logit_processor: Option<CustomLogitProcessor>,
+    pub watermark: Option<WatermarkSettings>,
 }
 
 struct SamplerState {
@@ -35,6 +40,9 @@ struct SamplerState {
     token_ids_logprob: Vec<u32>,
     /// Prompt and accepted outputs, for n-gram drafts.
     history: Vec<u32>,
+    prompt_len: usize,
+    custom_logit_processor: Option<CustomLogitProcessor>,
+    watermark: Option<Watermark>,
     /// The grammar rejected a sampled token; the engine aborts the request.
     failed: bool,
 }
@@ -159,7 +167,10 @@ impl Runner {
                         rng: init.rng,
                         top_logprobs: init.top_logprobs,
                         token_ids_logprob: init.token_ids_logprob,
+                        prompt_len: init.prompt.len(),
                         history: init.prompt,
+                        custom_logit_processor: init.custom_logit_processor,
+                        watermark: init.watermark.map(Watermark::new),
                         failed: false,
                     },
                 );
@@ -170,6 +181,9 @@ impl Runner {
                 if let Some(s) = self.samplers.get_mut(&rid) {
                     if let Some(g) = s.grammar.as_mut() {
                         g.rollback(tokens.len());
+                    }
+                    if let Some(w) = s.watermark.as_mut() {
+                        w.rollback(tokens.len());
                     }
                     for &t in tokens.iter().rev() {
                         s.penalties.remove(t);
@@ -332,6 +346,12 @@ impl SamplerState {
             g.fill_vocab_mask(mask);
             mask.apply(logits);
         }
+        if let Some(p) = self.custom_logit_processor {
+            let (prompt, output) = self
+                .history
+                .split_at(self.prompt_len.min(self.history.len()));
+            p.apply_for(logits, &self.params, prompt, output);
+        }
         let token_ids_logprobs = if self.token_ids_logprob.is_empty() {
             Vec::new()
         } else {
@@ -353,7 +373,15 @@ impl SamplerState {
                 })
                 .collect()
         };
-        let o = sample(logits, &self.params, &mut self.rng, self.top_logprobs);
+        let o = sample_watermarked(
+            logits,
+            &self.params,
+            &mut self.rng,
+            self.top_logprobs,
+            self.watermark
+                .as_mut()
+                .map(|w| (w, self.history.as_slice())),
+        );
         if let Some(g) = self.grammar.as_mut() {
             if g.accept_token(o.token).is_err() {
                 self.failed = true;

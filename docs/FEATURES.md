@@ -59,7 +59,7 @@ tests use small randomly initialised models.
 | Stop strings / stop token ids / stop regex, ignore_eos | `sampling_params.py`, `stop_regex.py` | stop strings: `crates/tokenizer/src/stop.rs`; stop token ids, EOS, `ignore_eos`, length: `check_finish`; `stop_regex`: `crates/engine/src/stop_regex.rs` (Rust `regex` syntax, trimmed like a stop string, held back while streaming) | done |
 | `n > 1` parallel sampling | `sampling_params.py` | at the API layer: `n` requests with seeds `seed + i`, sharing the prompt through the prefix cache | done |
 | Logprobs (top-k logprobs) | `layers/logits_processor.py` | `SampleOutput::{logprob, top_logprobs}` from the temperature-scaled distribution; prompt logprobs via `logprob_start_len` (scored per prefill chunk, prefix match capped so they are recomputed); `token_ids_logprob` on `/generate` (`output_token_ids_logprobs`) | done |
-| Custom logit processors | `sampling/custom_logit_processor.py` | | not started |
+| Custom logit processors | `sampling/custom_logit_processor.py` | `sglang-sampling::CustomLogitProcessor`: the built-ins by name (disallowed tokens, thinking budget for GLM-4 MoE / Qwen3 / DeepSeek-R1 / Inkling, no-repeat n-gram, UOCR page guard without document windows), arguments from `custom_params`; `--enable-custom-logit-processor` as in SGLang. Pickled Python callables cannot run and are rejected | done (built-ins only) |
 | Structured output: regex | `constrained/` (xgrammar / outlines / llguidance) | `sglang-grammar`: own outlines-style DFA backend (`RegexIndex`, per-state token masks over a vocabulary trie) and llguidance backend | done |
 | Structured output: JSON schema, `json_object`, choices | `constrained/outlines_backend.py`, `llguidance_backend.py` | `json_schema::build_regex_from_schema` port (types, enum/const, required/optional, arrays, formats, anyOf/allOf, `$ref`), or llguidance's schema compiler | done |
 | Structured output: EBNF, structural tags | `constrained/xgrammar_backend.py`, `llguidance_backend.py` | llguidance backend; GBNF converted to Lark; legacy structural tags (`structures` + `triggers`) built as a Lark grammar | done |
@@ -67,8 +67,8 @@ tests use small randomly initialised models.
 | xgrammar backend | `constrained/xgrammar_backend.py` | C++ library, not ported; the other two backends cover the same inputs | not started |
 | Speculative decoding: n-gram | `speculative/ngram_*` | `crates/engine/src/ngram.rs` (prompt-lookup drafts), verify rows with `Logits::All`, lossless accept rule, `on_verify` frees rejected slots | done |
 | Speculative decoding: EAGLE, standalone draft model | `speculative/eagle_*`, `standalone_*` | | not started |
-| Text watermarking | `sampling/watermarking/` | | not started |
-| Deterministic inference | `--enable-deterministic-inference` | | not started |
+| Text watermarking | `sampling/watermarking/` | `sglang-sampling::watermark`: Aaronson-Gumbel with SGLang's hash contract (cross-checked values), repeated-context masking, 4096-context budget, greedy bypass, `max_probability` gate, dual key, rollback for n-gram verify; `--enable-watermark`, `--watermark-config`, per-request `watermark` on `/generate` (top level, in `sampling_params`, or a list) and the OpenAI endpoints; `WatermarkDetector` with SGLang's statistics. SynthID not ported | done (Gumbel) |
+| Deterministic inference | `--enable-deterministic-inference` | `Llama::set_deterministic`: per-row matmuls and causal-prefix attention, so results are bitwise the same alone, batched or chunked (tested); CPU only, slower | done (CPU) |
 
 ## Models and execution
 

@@ -60,6 +60,11 @@ pub struct Llama {
     lm_head: Linear,
     cos: Tensor,
     sin: Tensor,
+    /// Batch-invariant mode: every matmul runs one row at a time and each
+    /// query attends to exactly its causal prefix, so a token's logits do
+    /// not depend on what else is in the batch or how the prompt was
+    /// chunked (SGLang: `--enable-deterministic-inference`).
+    deterministic: bool,
 }
 
 fn linear(vb: &VarBuilder, name: &str, inp: usize, out: usize, bias: bool) -> Result<Linear> {
@@ -115,7 +120,29 @@ impl Llama {
             lm_head,
             cos,
             sin,
+            deterministic: false,
         })
+    }
+
+    /// Turns batch-invariant execution on or off.
+    pub fn set_deterministic(&mut self, on: bool) {
+        self.deterministic = on;
+    }
+
+    pub fn deterministic(&self) -> bool {
+        self.deterministic
+    }
+
+    /// `l.forward(x)`, one row at a time in deterministic mode.
+    fn lin(&self, l: &Linear, x: &Tensor) -> Result<Tensor> {
+        let m = x.dim(0)?;
+        if !self.deterministic || m <= 1 {
+            return l.forward(x);
+        }
+        let rows = (0..m)
+            .map(|i| l.forward(&x.narrow(0, i, 1)?))
+            .collect::<Result<Vec<_>>>()?;
+        Tensor::cat(&rows, 0)
     }
 
     /// Loads `config.json` and `*.safetensors` from a model directory.
@@ -288,9 +315,9 @@ impl Llama {
                 let t = candle_nn::rotary_emb::rope(&t, &cos, &sin)?;
                 t.squeeze(0)?.transpose(0, 1)?.reshape((total, heads * d))
             };
-            let q = rope(layer.q.forward(&x)?, nh)?;
-            let k = rope(layer.k.forward(&x)?, nkv)?;
-            let v = layer.v.forward(&x)?;
+            let q = rope(self.lin(&layer.q, &x)?, nh)?;
+            let k = rope(self.lin(&layer.k, &x)?, nkv)?;
+            let v = self.lin(&layer.v, &x)?;
             let k_host = k.to_vec2::<f32>()?;
             let v_host = v.to_vec2::<f32>()?;
 
@@ -323,6 +350,21 @@ impl Llama {
                     .reshape((n, nh, d))?
                     .transpose(0, 1)?
                     .contiguous()?; // [nh, n, d]
+                if self.deterministic {
+                    // One query at a time over exactly its causal prefix.
+                    let mut rows_out = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let upto = r.start + i + 1;
+                        let qi = qr.narrow(1, i, 1)?.contiguous()?; // [nh, 1, d]
+                        let ki = kr.narrow(1, 0, upto)?.transpose(1, 2)?.contiguous()?;
+                        let vi = vr.narrow(1, 0, upto)?.contiguous()?;
+                        let p = candle_nn::ops::softmax_last_dim(&(qi.matmul(&ki)? * scale)?)?;
+                        rows_out.push(p.matmul(&vi)?.transpose(0, 1)?.reshape((1, nh * d))?);
+                    }
+                    outs.push(Tensor::cat(&rows_out, 0)?);
+                    off += n;
+                    continue;
+                }
                 let scores = (qr.matmul(&kr.transpose(1, 2)?.contiguous()?)? * scale)?; // [nh, n, len]
                 let mask: Vec<f32> = (0..n)
                     .flat_map(|i| {
@@ -342,10 +384,11 @@ impl Llama {
                 off += n;
             }
             let attn = Tensor::cat(&outs, 0)?;
-            h = (h + layer.o.forward(&attn)?)?;
+            h = (h + self.lin(&layer.o, &attn)?)?;
             let x = candle_nn::ops::rms_norm(&h, &layer.post_norm, eps)?;
-            let mlp = layer.down.forward(
-                &(candle_nn::ops::silu(&layer.gate.forward(&x)?)? * layer.up.forward(&x)?)?,
+            let mlp = self.lin(
+                &layer.down,
+                &(candle_nn::ops::silu(&self.lin(&layer.gate, &x)?)? * self.lin(&layer.up, &x)?)?,
             )?;
             h = (h + mlp)?;
         }
@@ -366,8 +409,7 @@ impl Llama {
                 None => Vec::new(),
                 Some((s, k)) if hidden => h.narrow(0, s, k)?.flatten_all()?.to_vec1::<f32>()?,
                 Some((s, k)) => self
-                    .lm_head
-                    .forward(&h.narrow(0, s, k)?)?
+                    .lin(&self.lm_head, &h.narrow(0, s, k)?)?
                     .flatten_all()?
                     .to_vec1::<f32>()?,
             });

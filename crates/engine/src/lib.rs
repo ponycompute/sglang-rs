@@ -19,7 +19,10 @@ use std::thread::JoinHandle;
 
 use sglang_grammar::{GrammarBackend, GrammarConfig, GrammarSpec};
 use sglang_model::Llama;
-use sglang_sampling::{check_finish, stop_tokens, FinishReason, SamplingParams, SplitMix64};
+use sglang_sampling::{
+    check_finish, stop_tokens, CustomLogitProcessor, FinishReason, SamplingParams, SplitMix64,
+    WatermarkSettings,
+};
 use sglang_scheduler::{ForwardBatch, Request, Scheduler, SchedulerConfig, SchedulerError};
 use sglang_tokenizer::{IncrementalDetokenizer, StopMatch, StopStrings, Tokenizer};
 
@@ -48,6 +51,11 @@ pub struct EngineConfig {
     pub context_length: Option<usize>,
     /// Seed for requests without `sampling_seed`.
     pub random_seed: u64,
+    /// Batch-invariant execution: a request's tokens and logprobs do not
+    /// depend on the rest of its batch or on chunking
+    /// (`--enable-deterministic-inference`). Slower: every matmul runs one
+    /// row at a time.
+    pub deterministic_inference: bool,
 }
 
 impl EngineConfig {
@@ -59,6 +67,7 @@ impl EngineConfig {
             grammar: Some(GrammarConfig::default()),
             context_length: None,
             random_seed: 0,
+            deterministic_inference: false,
         }
     }
 }
@@ -90,6 +99,11 @@ pub struct GenerateRequest {
     pub cache_salt: Option<String>,
     /// Key for the routing-key schedule policy (SGLang's `routing_key`).
     pub routing_key: Option<String>,
+    /// A built-in custom logit processor; its arguments are
+    /// `sampling_params.custom_params`.
+    pub custom_logit_processor: Option<CustomLogitProcessor>,
+    /// Resolved text-watermark settings, or `None` for ordinary sampling.
+    pub watermark: Option<WatermarkSettings>,
 }
 
 /// The radix-cache namespace of `extra_key` and `cache_salt`.
@@ -390,10 +404,13 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(
-        model: Llama,
+        mut model: Llama,
         tokenizer: Arc<Tokenizer>,
         mut cfg: EngineConfig,
     ) -> Result<Self, EngineError> {
+        if cfg.deterministic_inference {
+            model.set_deterministic(true);
+        }
         if cfg.overlap && cfg.speculative.is_some() {
             return Err(EngineError::InvalidRequest(
                 "speculative decoding runs without the overlap scheduler".into(),
@@ -611,6 +628,8 @@ impl Engine {
                 Vec::new()
             },
             prompt: req.input_ids.clone(),
+            custom_logit_processor: req.custom_logit_processor,
+            watermark: req.watermark.clone(),
             params: params.clone(),
         };
         self.send(RunnerMsg::Add(rid, Box::new(init)));

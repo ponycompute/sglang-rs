@@ -45,6 +45,9 @@ struct Args {
     chunked_prefill_size: i64,
     #[arg(long)]
     enable_mixed_chunk: bool,
+    /// Let requests name a built-in custom logit processor.
+    #[arg(long)]
+    enable_custom_logit_processor: bool,
     #[arg(long)]
     max_running_requests: Option<usize>,
     #[arg(long, default_value = "fcfs",
@@ -97,6 +100,20 @@ struct Args {
     enable_metrics: bool,
     #[arg(long, default_value_t = 0)]
     random_seed: u64,
+    /// Batch-invariant execution: results do not depend on batching or
+    /// chunking. Slower (every matmul runs one row at a time).
+    #[arg(long)]
+    enable_deterministic_inference: bool,
+    /// Accept text-watermarking requests (Aaronson-Gumbel).
+    #[arg(long)]
+    enable_watermark: bool,
+    /// gumbel (synthid is not ported).
+    #[arg(long, default_value = "gumbel",
+          value_parser = clap::builder::PossibleValuesParser::new(["gumbel", "synthid"]))]
+    watermark_algorithm: String,
+    /// Watermark settings: a JSON file path, or inline JSON starting with `{`.
+    #[arg(long)]
+    watermark_config: Option<String>,
     /// cpu, or cuda (needs a build with `--features cuda`; untested).
     #[arg(long, default_value = "cpu")]
     device: String,
@@ -240,6 +257,21 @@ fn main() -> Result<(), String> {
     ec.grammar = grammar;
     ec.context_length = a.context_length;
     ec.random_seed = a.random_seed;
+    ec.deterministic_inference = a.enable_deterministic_inference;
+    if a.watermark_config.is_some() && !a.enable_watermark {
+        return Err("--watermark-config requires --enable-watermark".into());
+    }
+    let watermark = if a.enable_watermark {
+        if a.watermark_algorithm != "gumbel" {
+            return Err("--watermark-algorithm synthid is not supported by sglang-rs".into());
+        }
+        Some(match &a.watermark_config {
+            Some(src) => sglang_sampling::WatermarkServerConfig::load(src)?,
+            None => sglang_sampling::WatermarkServerConfig::default(),
+        })
+    } else {
+        None
+    };
 
     let args_json = json!({
         "model_path": a.model_path.as_ref().map(|p| p.display().to_string()).unwrap_or("dummy".into()),
@@ -253,6 +285,12 @@ fn main() -> Result<(), String> {
         "grammar_backend": a.grammar_backend,
         "tool_call_parser": a.tool_call_parser,
         "reasoning_parser": a.reasoning_parser,
+        "enable_custom_logit_processor": a.enable_custom_logit_processor,
+        "enable_deterministic_inference": a.enable_deterministic_inference,
+        "enable_watermark": a.enable_watermark,
+        "watermark_algorithm": a.watermark_algorithm,
+        // Redacted, as SGLang does: the config holds keys.
+        "watermark_config": a.watermark_config.as_ref().map(|_| "<redacted>"),
         "embedding_pooling": a.embedding_pooling,
         "enable_metrics": a.enable_metrics,
         "page_size": a.page_size,
@@ -315,6 +353,8 @@ fn main() -> Result<(), String> {
     )
     .with_tool_call_parser(a.tool_call_parser.clone())
     .with_reasoning_parser(a.reasoning_parser.clone())
+    .with_custom_logit_processor(a.enable_custom_logit_processor)
+    .with_watermark(watermark)
     .with_metrics(metrics)
     .with_embedding_pooling(match a.embedding_pooling.as_str() {
         "mean" => sglang_engine::Pooling::Mean,

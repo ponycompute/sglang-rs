@@ -24,7 +24,10 @@ use sglang_engine::{GenerateRequest, Pooling, PromptLogprob, RequestOutput, Samp
 use sglang_function_call::{format_by_name, parse_complete, CallDelta, Tool, ToolCallParser};
 use sglang_grammar::GrammarSpec;
 use sglang_reasoning::ReasoningParser;
-use sglang_sampling::{FinishReason, SamplingParams};
+use sglang_sampling::{
+    CustomLogitProcessor, FinishReason, SamplingParams, WatermarkRequest, WatermarkServerConfig,
+    WatermarkSettings, UOCR_PAGE_GUARD_PROCESSOR,
+};
 use sglang_tokenizer::{ChatTemplate, Tokenizer};
 
 use protocol::*;
@@ -50,6 +53,10 @@ pub struct ServerState {
     pub embedding_pooling: Pooling,
     /// Served at `/metrics` when set (`--enable-metrics`).
     pub metrics: Option<Arc<metrics::Metrics>>,
+    /// `--enable-custom-logit-processor`.
+    pub enable_custom_logit_processor: bool,
+    /// `--enable-watermark` with its `--watermark-config`.
+    pub watermark: Option<WatermarkServerConfig>,
     created: u64,
     next_id: AtomicU64,
 }
@@ -76,6 +83,8 @@ impl ServerState {
             reasoning_parser: None,
             embedding_pooling: Pooling::Last,
             metrics: None,
+            enable_custom_logit_processor: false,
+            watermark: None,
             created: now(),
             next_id: AtomicU64::new(1),
         }
@@ -93,6 +102,45 @@ impl ServerState {
     pub fn with_reasoning_parser(mut self, name: Option<String>) -> Self {
         self.reasoning_parser = name;
         self
+    }
+
+    /// Lets requests name a custom logit processor.
+    pub fn with_custom_logit_processor(mut self, enable: bool) -> Self {
+        self.enable_custom_logit_processor = enable;
+        self
+    }
+
+    /// Turns on text watermarking (`--enable-watermark`).
+    pub fn with_watermark(mut self, config: Option<WatermarkServerConfig>) -> Self {
+        self.watermark = config;
+        self
+    }
+
+    /// Resolves a request's `watermark` object against the server config
+    /// (SGLang's `resolve_watermark_request`); errors are HTTP 400.
+    fn watermark(&self, value: Option<&Value>) -> Result<Option<WatermarkSettings>> {
+        let req = match value {
+            Some(v) => WatermarkRequest::parse(v).map_err(AppError::bad)?,
+            None => None,
+        };
+        WatermarkServerConfig::resolve(self.watermark.as_ref(), req.as_ref()).map_err(AppError::bad)
+    }
+
+    /// Parses a request's `custom_logit_processor`, as SGLang's tokenizer
+    /// manager checks it.
+    fn logit_processor(&self, spec: Option<String>) -> Result<Option<CustomLogitProcessor>> {
+        let Some(spec) = spec.filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if !self.enable_custom_logit_processor && spec != UOCR_PAGE_GUARD_PROCESSOR {
+            return Err(AppError::bad(
+                "The server is not configured to enable custom logit processor. \
+                 Please set `--enable-custom-logit-processor` to enable this feature.",
+            ));
+        }
+        CustomLogitProcessor::from_spec(&spec)
+            .map(Some)
+            .map_err(AppError::bad)
     }
 
     /// Serves `metrics` (the one the engine thread records into) at
@@ -501,10 +549,39 @@ async fn generate(
             )))
         }
     };
+    // `watermark` goes at the top level or inside `sampling_params`, and
+    // at the top level may be a list with one object per prompt.
+    let in_params = params.watermark.as_ref().map(|w| w.0.clone());
+    let top = body.watermark.as_ref().map(|w| w.0.clone());
+    let watermarks: Vec<Option<Value>> = match (top, in_params) {
+        (Some(_), Some(_)) => {
+            return Err(AppError::bad(
+                "pass watermark either at the top level or inside sampling_params, not both",
+            ))
+        }
+        (Some(Value::Array(list)), None) => {
+            if list.len() != inputs.len() {
+                return Err(AppError::bad(format!(
+                    "watermark has {} entries for {} prompts",
+                    list.len(),
+                    inputs.len()
+                )));
+            }
+            list.iter().map(|v| Some(v.clone())).collect()
+        }
+        (one, other) => vec![one.or(other); inputs.len()],
+    };
     let mut reqs = Vec::new();
     for (i, ids) in inputs.iter().enumerate() {
+        let watermark = s.watermark(watermarks[i].as_ref())?;
         let extra_key = per_prompt(&body.extra_key, i, inputs.len(), "extra_key")?;
         let cache_salt = per_prompt(&body.cache_salt, i, inputs.len(), "cache_salt")?;
+        let custom_logit_processor = s.logit_processor(per_prompt(
+            &body.custom_logit_processor,
+            i,
+            inputs.len(),
+            "custom_logit_processor",
+        )?)?;
         for j in 0..n {
             reqs.push(GenerateRequest {
                 input_ids: ids.clone(),
@@ -519,6 +596,8 @@ async fn generate(
                 extra_key: extra_key.clone(),
                 cache_salt: cache_salt.clone(),
                 routing_key: routing_key.clone(),
+                custom_logit_processor,
+                watermark: watermark.clone(),
             });
         }
     }
@@ -848,10 +927,13 @@ async fn completions(
         &req.extras,
     );
     let return_logprob = req.logprobs.is_some();
+    let watermark = s.watermark(req.extras.watermark.as_ref().map(|w| &w.0))?;
     let mut reqs = Vec::new();
     for (i, (ids, _)) in prompts.iter().enumerate() {
         let extra_key = per_prompt(&req.extras.extra_key, i, prompts.len(), "extra_key")?;
         let cache_salt = per_prompt(&req.extras.cache_salt, i, prompts.len(), "cache_salt")?;
+        let custom_logit_processor =
+            s.logit_processor(req.extras.custom_logit_processor.clone())?;
         for j in 0..n {
             reqs.push(GenerateRequest {
                 input_ids: ids.clone(),
@@ -867,6 +949,8 @@ async fn completions(
                 extra_key: extra_key.clone(),
                 cache_salt: cache_salt.clone(),
                 routing_key: routing_key.clone(),
+                custom_logit_processor,
+                watermark: watermark.clone(),
             });
         }
     }
@@ -1303,6 +1387,8 @@ async fn chat_completions(
         req.seed,
         &req.extras,
     );
+    let custom_logit_processor = s.logit_processor(req.extras.custom_logit_processor.clone())?;
+    let watermark = s.watermark(req.extras.watermark.as_ref().map(|w| &w.0))?;
     let mut params = params;
     if tools.format.is_some() {
         // Tool-call markers are often special tokens.
@@ -1333,6 +1419,8 @@ async fn chat_completions(
                 .ok()
                 .flatten(),
             routing_key: routing_key.clone(),
+            custom_logit_processor,
+            watermark: watermark.clone(),
         })
         .collect();
     let id = s.id("chatcmpl");

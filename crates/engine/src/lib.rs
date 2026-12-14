@@ -8,6 +8,7 @@
 //! thread, or with overlap scheduling on its own thread, one pass ahead of
 //! the results being processed.
 
+mod lora_registry;
 mod ngram;
 mod runner;
 mod stop_regex;
@@ -17,8 +18,9 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use lora_registry::{read_adapter, LoraRegistry};
 use sglang_grammar::{GrammarBackend, GrammarConfig, GrammarSpec};
-use sglang_model::Llama;
+use sglang_model::{Device, Llama, LoraAdapter, ModelConfig};
 use sglang_sampling::{
     check_finish, stop_tokens, CustomLogitProcessor, FinishReason, SamplingParams, SplitMix64,
     WatermarkSettings,
@@ -26,6 +28,7 @@ use sglang_sampling::{
 use sglang_scheduler::{ForwardBatch, Request, Scheduler, SchedulerConfig, SchedulerError};
 use sglang_tokenizer::{IncrementalDetokenizer, StopMatch, StopStrings, Tokenizer};
 
+pub use lora_registry::{LoraConfig, LoraInfo};
 pub use ngram::{propose as ngram_propose, NgramConfig};
 pub use runner::SampledToken;
 use runner::{RowKind, RowPlan, RowResult, Runner, RunnerMsg, SamplerInit, ScorePlan};
@@ -56,6 +59,9 @@ pub struct EngineConfig {
     /// (`--enable-deterministic-inference`). Slower: every matmul runs one
     /// row at a time.
     pub deterministic_inference: bool,
+    /// LoRA serving. The per-batch adapter limit is
+    /// `scheduler.max_loras_per_batch`.
+    pub lora: LoraConfig,
 }
 
 impl EngineConfig {
@@ -68,6 +74,7 @@ impl EngineConfig {
             context_length: None,
             random_seed: 0,
             deterministic_inference: false,
+            lora: LoraConfig::default(),
         }
     }
 }
@@ -104,6 +111,9 @@ pub struct GenerateRequest {
     pub custom_logit_processor: Option<CustomLogitProcessor>,
     /// Resolved text-watermark settings, or `None` for ordinary sampling.
     pub watermark: Option<WatermarkSettings>,
+    /// The LoRA adapter to run with, by its loaded name (SGLang's
+    /// `lora_path`).
+    pub lora_path: Option<String>,
 }
 
 /// The radix-cache namespace of `extra_key` and `cache_salt`.
@@ -297,6 +307,8 @@ struct ReqState {
     cached_tokens: Option<usize>,
     input_lp: Option<InputLp>,
     embed: Option<EmbedState>,
+    /// The LoRA slot the request holds.
+    lora: Option<usize>,
 }
 
 /// Prompt logprobs being collected for a request.
@@ -400,6 +412,9 @@ pub struct Engine {
     speculative: bool,
     overlap: bool,
     stats: EngineStats,
+    model_cfg: ModelConfig,
+    device: Device,
+    loras: LoraRegistry,
 }
 
 impl Engine {
@@ -416,7 +431,9 @@ impl Engine {
                 "speculative decoding runs without the overlap scheduler".into(),
             ));
         }
+        cfg.lora.validate().map_err(EngineError::InvalidRequest)?;
         let mcfg = model.config().clone();
+        let device = model.device().clone();
         let mut eos = mcfg.eos_token_ids();
         if eos.is_empty() {
             eos = tokenizer.eos_token_ids();
@@ -484,6 +501,9 @@ impl Engine {
             speculative: cfg.speculative.is_some(),
             overlap: cfg.overlap,
             stats: EngineStats::default(),
+            model_cfg: mcfg,
+            device,
+            loras: LoraRegistry::new(cfg.lora),
         })
     }
 
@@ -596,12 +616,31 @@ impl Engine {
             }
         }
 
+        let lora = match req.lora_path.as_deref().filter(|p| !p.is_empty()) {
+            Some(name) => Some(
+                self.loras
+                    .acquire(name)
+                    .map_err(EngineError::InvalidRequest)?,
+            ),
+            None => None,
+        };
+        let mut namespace = cache_namespace(&req.extra_key, &req.cache_salt);
+        if let Some(l) = lora {
+            // SGLang appends the adapter id to `extra_key`.
+            namespace = Some(format!(
+                "{}\u{1}lora{}",
+                namespace.unwrap_or_default(),
+                l.id
+            ));
+        }
+
         let rid = self.next_rid;
         self.next_rid += 1;
         self.clock += 1;
         let sreq = Request::new(rid, req.input_ids.clone(), max_new.max(1), self.clock)
             .with_priority(req.priority)
-            .with_extra_key(cache_namespace(&req.extra_key, &req.cache_salt))
+            .with_extra_key(namespace)
+            .with_lora_id(lora.map(|l| l.id))
             .with_routing_key(req.routing_key.clone())
             .with_max_prefix_len(match req.embed {
                 // Every position's hidden state is needed, so nothing comes
@@ -609,9 +648,12 @@ impl Engine {
                 Some(Pooling::Mean | Pooling::Cls) => Some(0),
                 _ => logprob_start,
             });
-        self.sched
-            .try_add_request(sreq)
-            .map_err(EngineError::Scheduler)?;
+        if let Err(e) = self.sched.try_add_request(sreq) {
+            if let Some(l) = lora {
+                self.release_lora(Some(l.slot));
+            }
+            return Err(EngineError::Scheduler(e));
+        }
 
         let init = SamplerInit {
             stop_tokens: stop_tokens(&params, &self.eos),
@@ -630,6 +672,7 @@ impl Engine {
             prompt: req.input_ids.clone(),
             custom_logit_processor: req.custom_logit_processor,
             watermark: req.watermark.clone(),
+            lora: lora.map(|l| l.slot),
             params: params.clone(),
         };
         self.send(RunnerMsg::Add(rid, Box::new(init)));
@@ -660,6 +703,7 @@ impl Engine {
                     acc: Vec::new(),
                     covered: 0,
                 }),
+                lora: lora.map(|l| l.slot),
             },
         );
         Ok(rid)
@@ -670,6 +714,7 @@ impl Engine {
         let st = self.states.remove(&rid)?;
         self.sched.abort(rid);
         self.send(RunnerMsg::Free(rid));
+        self.release_lora(st.lora);
         Some(RequestOutput {
             rid,
             token_ids: Vec::new(),
@@ -756,6 +801,69 @@ impl Engine {
             .collect())
     }
 
+    /// Loads a PEFT adapter directory under `name` (SGLang's
+    /// `/load_lora_adapter` and `--lora-paths`). `pinned` is recorded;
+    /// every loaded adapter stays in memory here.
+    pub fn load_lora(&mut self, name: &str, path: &str, pinned: bool) -> Result<(), EngineError> {
+        if !self.loras.config.enabled {
+            return Err(EngineError::InvalidRequest(
+                "LoRA is not enabled; launch the server with --enable-lora or --lora-paths".into(),
+            ));
+        }
+        let adapter = read_adapter(path, &self.model_cfg, &self.device)
+            .map_err(EngineError::InvalidRequest)?;
+        self.add_lora(name, path, pinned, adapter)
+    }
+
+    /// Adds an adapter that is already in memory.
+    pub fn add_lora(
+        &mut self,
+        name: &str,
+        path: &str,
+        pinned: bool,
+        adapter: LoraAdapter,
+    ) -> Result<(), EngineError> {
+        let info = LoraInfo {
+            name: name.to_string(),
+            path: path.to_string(),
+            pinned,
+        };
+        let slot = self
+            .loras
+            .admit(&info, &adapter)
+            .map_err(EngineError::InvalidRequest)?;
+        self.send(RunnerMsg::SetLora(slot, Some(Arc::new(adapter))));
+        Ok(())
+    }
+
+    /// Unloads an adapter by name. Requests already running on it finish
+    /// with it; new requests naming it are refused.
+    pub fn unload_lora(&mut self, name: &str) -> Result<(), EngineError> {
+        let slot = self
+            .loras
+            .unload(name)
+            .map_err(EngineError::InvalidRequest)?;
+        if let Some(slot) = slot {
+            self.send(RunnerMsg::SetLora(slot, None));
+        }
+        Ok(())
+    }
+
+    /// The loaded adapters, by name.
+    pub fn loaded_loras(&self) -> Vec<LoraInfo> {
+        self.loras.loaded()
+    }
+
+    pub fn lora_enabled(&self) -> bool {
+        self.loras.config.enabled
+    }
+
+    fn release_lora(&mut self, slot: Option<usize>) {
+        if let Some(slot) = slot.and_then(|s| self.loras.release(s)) {
+            self.send(RunnerMsg::SetLora(slot, None));
+        }
+    }
+
     fn send(&mut self, msg: RunnerMsg) {
         match &mut self.runner {
             RunnerHandle::Local(r) => {
@@ -792,6 +900,7 @@ impl Engine {
             let rid = r.req.rid;
             if let Some(st) = self.states.remove(&rid) {
                 self.send(RunnerMsg::Free(rid));
+                self.release_lora(st.lora);
                 outputs.push(RequestOutput {
                     rid,
                     token_ids: Vec::new(),
@@ -1085,6 +1194,7 @@ impl Engine {
             self.sched.abort(rid);
         }
         self.send(RunnerMsg::Free(rid));
+        self.release_lora(st.lora);
         outputs.push(RequestOutput {
             rid,
             finish_reason: Some(FinishReason::Length(0)),
@@ -1108,6 +1218,7 @@ impl Engine {
         };
         let _ = self.sched.finish(rid);
         self.send(RunnerMsg::Free(rid));
+        self.release_lora(st.lora);
         outputs.push(RequestOutput {
             rid,
             token_ids,

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use crate::metrics::Metrics;
 
-use sglang_engine::{Engine, EngineStats, GenerateRequest, RequestOutput};
+use sglang_engine::{Engine, EngineStats, GenerateRequest, LoraInfo, RequestOutput};
 use tokio::sync::{mpsc, oneshot};
 
 /// Outputs of one HTTP request's sub-requests (`n` choices), tagged with
@@ -16,9 +16,26 @@ use tokio::sync::{mpsc, oneshot};
 pub type OutputTx = mpsc::UnboundedSender<(usize, Result<RequestOutput, String>)>;
 pub type OutputRx = mpsc::UnboundedReceiver<(usize, Result<RequestOutput, String>)>;
 
+/// The loaded adapters after a LoRA command, or why it failed.
+pub type LoraResult = Result<Vec<LoraInfo>, String>;
+
+/// A LoRA adapter change.
+pub enum LoraCmd {
+    Load {
+        name: String,
+        path: String,
+        pinned: bool,
+    },
+    Unload {
+        name: String,
+    },
+    List,
+}
+
 enum Cmd {
     Submit(Vec<GenerateRequest>, OutputTx),
     Stats(oneshot::Sender<EngineStats>),
+    Lora(LoraCmd, oneshot::Sender<LoraResult>),
 }
 
 /// A cloneable handle to the engine thread.
@@ -56,6 +73,15 @@ impl EngineHandle {
             let _ = otx.send((0, Err("the engine stopped".into())));
         }
         orx
+    }
+
+    /// Loads, unloads or lists LoRA adapters on the engine thread.
+    pub async fn lora(&self, cmd: LoraCmd) -> LoraResult {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Cmd::Lora(cmd, tx))
+            .map_err(|_| "the engine stopped".to_string())?;
+        rx.await.map_err(|_| "the engine stopped".to_string())?
     }
 
     pub async fn stats(&self) -> Option<EngineStats> {
@@ -124,6 +150,16 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>, metrics: Option<Arc<Metrics>>) {
                 }
                 Cmd::Stats(tx) => {
                     let _ = tx.send(engine.stats().clone());
+                }
+                Cmd::Lora(cmd, tx) => {
+                    let r = match cmd {
+                        LoraCmd::Load { name, path, pinned } => {
+                            engine.load_lora(&name, &path, pinned)
+                        }
+                        LoraCmd::Unload { name } => engine.unload_lora(&name),
+                        LoraCmd::List => Ok(()),
+                    };
+                    let _ = tx.send(r.map(|()| engine.loaded_loras()).map_err(|e| e.to_string()));
                 }
             }
         }

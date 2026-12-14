@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 
 use sglang_grammar::{Grammar, TokenBitmask};
-use sglang_model::{KvPool, Llama, Logits, RowInput};
+use std::sync::Arc;
+
+use sglang_model::{KvPool, Llama, Logits, LoraAdapter, RowInput};
 use sglang_sampling::{
     apply_logit_bias, sample_watermarked, CustomLogitProcessor, PenaltyState, SamplingParams,
     SplitMix64, Watermark, WatermarkSettings,
@@ -26,6 +28,8 @@ pub(crate) struct SamplerInit {
     pub prompt: Vec<u32>,
     pub custom_logit_processor: Option<CustomLogitProcessor>,
     pub watermark: Option<WatermarkSettings>,
+    /// The LoRA adapter slot the request runs with.
+    pub lora: Option<usize>,
 }
 
 struct SamplerState {
@@ -43,6 +47,7 @@ struct SamplerState {
     prompt_len: usize,
     custom_logit_processor: Option<CustomLogitProcessor>,
     watermark: Option<Watermark>,
+    lora: Option<usize>,
     /// The grammar rejected a sampled token; the engine aborts the request.
     failed: bool,
 }
@@ -120,6 +125,8 @@ pub(crate) enum RunnerMsg {
     /// retracted while the pass was in flight).
     Rollback(u64, Vec<u32>),
     Free(u64),
+    /// Loads (`Some`) or unloads a LoRA adapter slot.
+    SetLora(usize, Option<Arc<LoraAdapter>>),
 }
 
 pub(crate) struct Runner {
@@ -171,6 +178,7 @@ impl Runner {
                         history: init.prompt,
                         custom_logit_processor: init.custom_logit_processor,
                         watermark: init.watermark.map(Watermark::new),
+                        lora: init.lora,
                         failed: false,
                     },
                 );
@@ -197,6 +205,10 @@ impl Runner {
             RunnerMsg::Free(rid) => {
                 self.samplers.remove(&rid);
                 self.last_token.remove(&rid);
+                None
+            }
+            RunnerMsg::SetLora(slot, adapter) => {
+                self.model.set_adapter(slot, adapter);
                 None
             }
         }
@@ -238,9 +250,13 @@ impl Runner {
                 },
             })
             .collect();
+        let adapters: Vec<Option<usize>> = rows
+            .iter()
+            .map(|r| self.samplers.get(&r.rid).and_then(|s| s.lora))
+            .collect();
         let logits = self
             .model
-            .forward(&inputs, &mut self.kv)
+            .forward_lora(&inputs, &adapters, &mut self.kv)
             .map_err(|e| e.to_string())?;
         let vocab = self.model.config().vocab_size;
 

@@ -3,20 +3,27 @@
 //! mixtures of experts) on Candle, reading and writing KV through the scheduler's slot
 //! indices (SGLang's `ModelRunner` + `MHATokenToKVPool`).
 //!
+//! LoRA adapters in PEFT's format can be loaded into slots and picked per
+//! row (`Llama::forward_lora`).
+//!
 //! CPU is the tested path. The `cuda` feature switches Candle to its CUDA
 //! backend; it is untested here.
 
 mod config;
 mod kv;
 mod llama;
+mod lora;
 
 pub use config::{Family, ModelConfig, SUPPORTED_ARCHITECTURES};
 pub use kv::KvPool;
 pub use llama::{Llama, Logits, RowInput};
+pub use lora::{write_random_adapter, LoraAdapter, LoraModule, LORA_TARGET_MODULES};
 
 pub use candle_core::Device;
 
 #[cfg(test)]
 mod families;
+#[cfg(test)]
+mod lora_tests;
 #[cfg(test)]
 mod tests;

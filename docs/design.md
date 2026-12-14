@@ -433,6 +433,18 @@ the same logprobs alone and in a batch of four with chunk size 3; without
 the flag the results differ in the last digits. It is several times
 slower.
 
+LoRA (`lora.rs`) reads PEFT adapters into `LoraAdapter`: for each layer
+and projection a pair `A^T [in, r]`, `B^T [r, out]` and a scale
+(`alpha / r`, or `alpha / sqrt(r)` with rsLoRA). Phi-3's fused
+`qkv_proj` and `gate_up_proj` adapters are split by rows of B. The model
+keeps adapters in slots; `forward_lora` takes one optional slot per row,
+groups consecutive rows with the same adapter into spans and adds
+`scale * (x A^T) B^T` to that span's projection output, so base rows and
+rows of several adapters share one batch (SGLang does the same with
+segmented GEMM kernels). A test checks every family against weights with
+`W + scale * B A` merged in, alone and in mixed batches. MoE expert layers
+take no MLP LoRA; such an adapter is refused.
+
 The attention here is plain matmul on f32 and gathers KV on the host; it
 is the reference path, not a fast one. FlashInfer-style paged kernels and
 CUDA graphs need a GPU. The `cuda` feature only switches Candle's backend.
@@ -532,6 +544,19 @@ already planned for it is dropped. The server cuts the vector to
 `dimensions` if given, L2-normalizes it as SGLang's `Pooler` does, and
 encodes it as floats or base64 (little-endian f32). SGLang picks the
 pooling from the model class; here `--embedding-pooling` sets it.
+
+### LoRA
+
+`LoraRegistry` mirrors SGLang's `LoRARegistry`: names map to model slots
+and ids, `--max-loaded-loras` and `--max-lora-rank` are checked on load,
+and a request holds a reference to its adapter. Unloading an adapter that
+running requests use only removes the name; its slot is cleared when the
+last of them finishes, aborts or is retracted away. The adapter id is
+added to the request's radix-cache namespace, so a prefix computed with one
+adapter is never reused with another or with the base model. The
+scheduler's `max_loras_per_batch` skips a waiting request whose adapter
+would make one adapter too many in the running batch (the base model
+counts as one), as SGLang's prefill admission does.
 
 ## 7b. Tool calls (`crates/function-call`)
 
@@ -671,6 +696,13 @@ on disconnect.
 * Streaming is server-sent events ending in `data: [DONE]`. Text never shows
   a partial stop string, because the engine holds it back.
 * Errors use OpenAI's body (`{"object": "error", "message", "type", "code"}`).
+
+* LoRA: `/load_lora_adapter` and `/unload_lora_adapter` reply with SGLang's
+  `{success, error_message, loaded_adapters}`; `/v1/models` lists loaded
+  adapters with `parent` set to the base model. `lora_path` on `/generate`,
+  `/encode` and the OpenAI routes is a name or one per prompt, and on the
+  OpenAI routes `model: "base:adapter"` picks the adapter first, as
+  SGLang's `_resolve_lora_path` does.
 
 Not ported: images, cross-encoder rerank, the Responses API, API keys and
 multiple tokenizer workers.

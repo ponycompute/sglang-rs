@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::{Embedding, Linear, VarBuilder};
 
+use crate::lora::{LoraAdapter, LoraModule};
 use crate::{Family, KvPool, ModelConfig};
 
 /// One sequence's slice of a forward pass (SGLang's ragged batch: every
@@ -102,7 +104,13 @@ pub struct Llama {
     /// not depend on what else is in the batch or how the prompt was
     /// chunked (SGLang: `--enable-deterministic-inference`).
     deterministic: bool,
+    /// Loaded LoRA adapters by slot; rows pick one in `forward_lora`.
+    adapters: Vec<Option<Arc<LoraAdapter>>>,
 }
+
+/// Consecutive tokens of the packed batch that share an adapter:
+/// `(adapter, offset, length)`.
+type Spans<'a> = [(Option<&'a LoraAdapter>, usize, usize)];
 
 fn linear(vb: &VarBuilder, name: &str, inp: usize, out: usize, bias: bool) -> Result<Linear> {
     let vb = vb.pp(name);
@@ -284,6 +292,7 @@ impl Llama {
             sin,
             local_rope,
             deterministic: false,
+            adapters: Vec::new(),
         })
     }
 
@@ -310,18 +319,109 @@ impl Llama {
 
     /// A feed-forward block on `[T, hidden]`.
     fn ffn(&self, f: &Ffn, x: &Tensor, gelu: bool) -> Result<Tensor> {
-        let g = self.lin(&f.gate, x)?;
+        self.ffn_lora(f, x, gelu, None)
+    }
+
+    /// A feed-forward block with the rows' LoRA deltas (`lora` is the layer
+    /// and the batch's spans).
+    fn ffn_lora(
+        &self,
+        f: &Ffn,
+        x: &Tensor,
+        gelu: bool,
+        lora: Option<(usize, &Spans)>,
+    ) -> Result<Tensor> {
+        let p = |l: &Linear, m: LoraModule, x: &Tensor| match lora {
+            Some((li, spans)) => self.proj(l, x, li, m, spans),
+            None => self.lin(l, x),
+        };
+        let g = p(&f.gate, LoraModule::Gate, x)?;
         let g = if gelu {
             g.gelu()?
         } else {
             candle_nn::ops::silu(&g)?
         };
-        self.lin(&f.down, &(g * self.lin(&f.up, x)?)?)
+        p(
+            &f.down,
+            LoraModule::Down,
+            &(g * p(&f.up, LoraModule::Up, x)?)?,
+        )
     }
 
-    fn mlp(&self, m: &Mlp, x: &Tensor, gelu: bool) -> Result<Tensor> {
+    /// `l.forward(x)` plus `scaling * (x A^T) B^T` for each span whose
+    /// adapter targets this projection.
+    fn proj(
+        &self,
+        l: &Linear,
+        x: &Tensor,
+        li: usize,
+        m: LoraModule,
+        spans: &Spans,
+    ) -> Result<Tensor> {
+        let y = self.lin(l, x)?;
+        if !spans
+            .iter()
+            .any(|(a, _, _)| a.is_some_and(|a| a.get(li, m).is_some()))
+        {
+            return Ok(y);
+        }
+        let out = y.dim(1)?;
+        let mut parts = Vec::with_capacity(spans.len());
+        for &(a, off, n) in spans {
+            let delta = match a.and_then(|a| a.get(li, m).map(|p| (p, a.scaling()))) {
+                Some((pair, s)) => {
+                    let xs = x.narrow(0, off, n)?;
+                    let one = |xs: &Tensor| xs.matmul(&pair.a_t)?.matmul(&pair.b_t);
+                    let d = if self.deterministic && n > 1 {
+                        let rows = (0..n)
+                            .map(|i| one(&xs.narrow(0, i, 1)?))
+                            .collect::<Result<Vec<_>>>()?;
+                        Tensor::cat(&rows, 0)?
+                    } else {
+                        one(&xs)?
+                    };
+                    (d * s)?
+                }
+                None => Tensor::zeros((n, out), y.dtype(), &self.device)?,
+            };
+            parts.push(delta);
+        }
+        y + Tensor::cat(&parts, 0)?
+    }
+
+    /// Loads an adapter into a free slot and returns the slot.
+    pub fn add_adapter(&mut self, adapter: LoraAdapter) -> usize {
+        let a = Some(Arc::new(adapter));
+        match self.adapters.iter().position(Option::is_none) {
+            Some(i) => {
+                self.adapters[i] = a;
+                i
+            }
+            None => {
+                self.adapters.push(a);
+                self.adapters.len() - 1
+            }
+        }
+    }
+
+    /// Puts an adapter in `slot` (replacing what was there).
+    pub fn set_adapter(&mut self, slot: usize, adapter: Option<Arc<LoraAdapter>>) {
+        if self.adapters.len() <= slot {
+            self.adapters.resize(slot + 1, None);
+        }
+        self.adapters[slot] = adapter;
+    }
+
+    /// Unloads the adapter in `slot`.
+    pub fn remove_adapter(&mut self, slot: usize) {
+        if let Some(a) = self.adapters.get_mut(slot) {
+            *a = None;
+        }
+    }
+
+    fn mlp(&self, m: &Mlp, x: &Tensor, gelu: bool, lora: (usize, &Spans)) -> Result<Tensor> {
         match m {
-            Mlp::Dense(f) => self.ffn(f, x, gelu),
+            Mlp::Dense(f) => self.ffn_lora(f, x, gelu, Some(lora)),
             Mlp::Moe(moe) => self.moe(moe, x, gelu),
         }
     }
@@ -565,7 +665,43 @@ impl Llama {
     /// or the number of new tokens), or `[n, hidden]` hidden states for the
     /// `Hidden*` kinds.
     pub fn forward(&self, rows: &[RowInput], kv: &mut KvPool) -> Result<Vec<Vec<f32>>> {
+        self.forward_lora(rows, &[], kv)
+    }
+
+    /// [`forward`](Self::forward) with a LoRA adapter slot per row
+    /// (`adapters[i]` for `rows[i]`; missing entries and `None` run the base
+    /// model). Rows with different adapters share the pass, as in SGLang's
+    /// multi-LoRA batching.
+    pub fn forward_lora(
+        &self,
+        rows: &[RowInput],
+        adapters: &[Option<usize>],
+        kv: &mut KvPool,
+    ) -> Result<Vec<Vec<f32>>> {
         let cfg = &self.cfg;
+        let mut spans: Vec<(Option<&LoraAdapter>, usize, usize)> = Vec::new();
+        {
+            let mut off = 0;
+            for (i, r) in rows.iter().enumerate() {
+                let a = match adapters.get(i).copied().flatten() {
+                    Some(slot) => Some(
+                        self.adapters
+                            .get(slot)
+                            .and_then(|a| a.as_deref())
+                            .ok_or_else(|| {
+                                candle_core::Error::Msg(format!("no LoRA adapter in slot {slot}"))
+                            })?,
+                    ),
+                    None => None,
+                };
+                let n = r.tokens.len();
+                match spans.last_mut() {
+                    Some((last, _, len)) if same(*last, a) => *len += n,
+                    _ => spans.push((a, off, n)),
+                }
+                off += n;
+            }
+        }
         let (nh, nkv, d) = (cfg.num_attention_heads, cfg.num_kv_heads(), cfg.head_dim());
         let mut ids = Vec::new();
         let mut positions = Vec::new();
@@ -615,9 +751,17 @@ impl Llama {
                 let t = candle_nn::rotary_emb::rope(&t, cos, sin)?;
                 t.squeeze(0)?.transpose(0, 1)?.reshape((total, heads * d))
             };
-            let q = rope(self.lin(&layer.q, &x)?, nh, layer.q_norm.as_ref())?;
-            let k = rope(self.lin(&layer.k, &x)?, nkv, layer.k_norm.as_ref())?;
-            let v = self.lin(&layer.v, &x)?;
+            let q = rope(
+                self.proj(&layer.q, &x, li, LoraModule::Q, &spans)?,
+                nh,
+                layer.q_norm.as_ref(),
+            )?;
+            let k = rope(
+                self.proj(&layer.k, &x, li, LoraModule::K, &spans)?,
+                nkv,
+                layer.k_norm.as_ref(),
+            )?;
+            let v = self.proj(&layer.v, &x, li, LoraModule::V, &spans)?;
             let k_host = k.to_vec2::<f32>()?;
             let v_host = v.to_vec2::<f32>()?;
             let soft = |t: Tensor| -> Result<Tensor> {
@@ -695,20 +839,20 @@ impl Llama {
                 off += n;
             }
             let attn = Tensor::cat(&outs, 0)?;
-            let attn = self.lin(&layer.o, &attn)?;
+            let attn = self.proj(&layer.o, &attn, li, LoraModule::O, &spans)?;
             let x = if let (Some(pre), Some(post)) = (&layer.pre_ff_norm, &layer.post_ff_norm) {
                 // Gemma 2/3: norm the attention output, then norm before
                 // and after the MLP.
                 h = (h + candle_nn::ops::rms_norm(&attn, &layer.post_norm, eps)?)?;
                 let x = candle_nn::ops::rms_norm(&h, pre, eps)?;
-                let y = self.mlp(&layer.mlp, &x, gelu)?;
+                let y = self.mlp(&layer.mlp, &x, gelu, (li, &spans))?;
                 h = (h + candle_nn::ops::rms_norm(&y, post, eps)?)?;
                 continue;
             } else {
                 h = (h + attn)?;
                 candle_nn::ops::rms_norm(&h, &layer.post_norm, eps)?
             };
-            h = (h + self.mlp(&layer.mlp, &x, gelu)?)?;
+            h = (h + self.mlp(&layer.mlp, &x, gelu, (li, &spans))?)?;
         }
         let h = candle_nn::ops::rms_norm(&h, &self.norm, eps)?;
 
@@ -795,4 +939,13 @@ fn rope_tables(
         .reshape((n, 1))?;
     let freqs = t.broadcast_mul(&inv)?;
     Ok((freqs.cos()?, freqs.sin()?))
+}
+
+/// Whether two rows use the same adapter (by identity).
+fn same(a: Option<&LoraAdapter>, b: Option<&LoraAdapter>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => std::ptr::eq(x, y),
+        _ => false,
+    }
 }

@@ -42,6 +42,8 @@ pub struct Extras {
     pub custom_params: Option<serde_json::Map<String, serde_json::Value>>,
     /// Text watermark control (`enabled`, `key`, `context_window`).
     pub watermark: Option<sglang_sampling::RawWatermark>,
+    /// LoRA adapter name (the `model` field's `base:adapter` form wins).
+    pub lora_path: Option<LoraPath>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,6 +189,33 @@ pub struct GenerateBody {
     /// Text watermark control: one object, or one per prompt.
     #[serde(default)]
     pub watermark: Option<sglang_sampling::RawWatermark>,
+    /// LoRA adapter name: one, or one per prompt (`null` for the base
+    /// model).
+    #[serde(default)]
+    pub lora_path: Option<LoraPath>,
+}
+
+/// SGLang's `lora_path`: one adapter name, or one per prompt.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum LoraPath {
+    One(String),
+    Many(Vec<Option<String>>),
+}
+
+/// `/load_lora_adapter` (SGLang's `LoadLoRAAdapterReqInput`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct LoadLoraBody {
+    pub lora_name: String,
+    pub lora_path: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// `/unload_lora_adapter`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UnloadLoraBody {
+    pub lora_name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -284,6 +313,8 @@ pub struct EmbeddingRequest {
     pub dimensions: Option<usize>,
     #[serde(default)]
     pub user: Option<String>,
+    #[serde(default)]
+    pub lora_path: Option<LoraPath>,
 }
 
 /// SGLang's native `/encode` body (`EmbeddingReqInput`).
@@ -293,6 +324,8 @@ pub struct EncodeBody {
     pub input_ids: Option<IdsOrBatch>,
     #[serde(default)]
     pub dimensions: Option<usize>,
+    #[serde(default)]
+    pub lora_path: Option<LoraPath>,
 }
 
 /// A text or pre-tokenized `/v1/score` query.

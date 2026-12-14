@@ -114,6 +114,25 @@ struct Args {
     /// Watermark settings: a JSON file path, or inline JSON starting with `{`.
     #[arg(long)]
     watermark_config: Option<String>,
+    /// Serve LoRA adapters (on when `--lora-paths` is given).
+    #[arg(long)]
+    enable_lora: bool,
+    /// Adapters to load: `PATH`, `NAME=PATH`, or JSON
+    /// `{"lora_name": ..., "lora_path": ..., "pinned": ...}`.
+    #[arg(long, num_args = 1..)]
+    lora_paths: Vec<String>,
+    /// Distinct adapters (the base model counts as one) in a running batch.
+    #[arg(long, default_value_t = 8)]
+    max_loras_per_batch: usize,
+    /// Most adapters loaded at once.
+    #[arg(long)]
+    max_loaded_loras: Option<usize>,
+    /// Largest adapter rank accepted.
+    #[arg(long)]
+    max_lora_rank: Option<usize>,
+    /// Projections adapters may target (`all`, `q_proj`, ... `gate_up_proj`).
+    #[arg(long, num_args = 1..)]
+    lora_target_modules: Vec<String>,
     /// cpu, or cuda (needs a build with `--features cuda`; untested).
     #[arg(long, default_value = "cpu")]
     device: String,
@@ -156,6 +175,30 @@ fn load_chat_template(
             }
         }
     }
+}
+
+/// One `--lora-paths` entry: (name, path, pinned).
+fn parse_lora_path(v: &str) -> Result<(String, String, bool), String> {
+    let v = v.trim();
+    if v.starts_with('{') {
+        let j: serde_json::Value =
+            serde_json::from_str(v).map_err(|e| format!("--lora-paths {v}: {e}"))?;
+        let name = j["lora_name"]
+            .as_str()
+            .ok_or("--lora-paths JSON needs lora_name")?;
+        let path = j["lora_path"]
+            .as_str()
+            .ok_or("--lora-paths JSON needs lora_path")?;
+        return Ok((
+            name.into(),
+            path.into(),
+            j["pinned"].as_bool().unwrap_or(false),
+        ));
+    }
+    Ok(match v.split_once('=') {
+        Some((n, p)) => (n.into(), p.into(), false),
+        None => (v.into(), v.into(), false),
+    })
 }
 
 fn main() -> Result<(), String> {
@@ -258,6 +301,30 @@ fn main() -> Result<(), String> {
     ec.context_length = a.context_length;
     ec.random_seed = a.random_seed;
     ec.deterministic_inference = a.enable_deterministic_inference;
+    let lora_paths = a
+        .lora_paths
+        .iter()
+        .map(|p| parse_lora_path(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let enable_lora = a.enable_lora || !lora_paths.is_empty();
+    ec.lora = sglang_engine::LoraConfig {
+        enabled: enable_lora,
+        max_loaded_loras: a.max_loaded_loras,
+        max_lora_rank: a.max_lora_rank,
+        target_modules: (!a.lora_target_modules.is_empty()).then(|| a.lora_target_modules.clone()),
+    };
+    ec.lora.validate()?;
+    if let Some(m) = a.max_loaded_loras {
+        if m < a.max_loras_per_batch {
+            return Err(format!(
+                "--max-loaded-loras ({m}) must be at least --max-loras-per-batch ({})",
+                a.max_loras_per_batch
+            ));
+        }
+    }
+    if enable_lora {
+        ec.scheduler.max_loras_per_batch = Some(a.max_loras_per_batch);
+    }
     if a.watermark_config.is_some() && !a.enable_watermark {
         return Err("--watermark-config requires --enable-watermark".into());
     }
@@ -297,6 +364,12 @@ fn main() -> Result<(), String> {
         "radix_eviction_policy": a.radix_eviction_policy,
         "shortest_prefill_aging_factor": a.shortest_prefill_aging_factor,
         "uniboost_gamma": a.uniboost_gamma,
+        "enable_lora": enable_lora,
+        "lora_paths": a.lora_paths,
+        "max_loras_per_batch": a.max_loras_per_batch,
+        "max_loaded_loras": a.max_loaded_loras,
+        "max_lora_rank": a.max_lora_rank,
+        "lora_target_modules": a.lora_target_modules,
         "device": a.device,
     });
 
@@ -323,7 +396,13 @@ fn main() -> Result<(), String> {
                 }
             };
             match Engine::new(model, tok2, ec) {
-                Ok(e) => {
+                Ok(mut e) => {
+                    for (name, path, pinned) in &lora_paths {
+                        if let Err(err) = e.load_lora(name, path, *pinned) {
+                            let _ = tx.send(Err(err.to_string()));
+                            panic!("LoRA load failed: {err}");
+                        }
+                    }
                     let _ = tx.send(Ok(e.context_length()));
                     e
                 }

@@ -24,6 +24,7 @@ fn sched_chunked(
         speculative_num_draft_tokens: 0,
         eviction_policy: EvictionPolicy::Lru,
         policy_options: Default::default(),
+        max_loras_per_batch: None,
     })
 }
 
@@ -604,6 +605,7 @@ fn sched_ratio(kv: usize, max_prefill: usize) -> Scheduler {
         speculative_num_draft_tokens: 0,
         eviction_policy: EvictionPolicy::Lru,
         policy_options: Default::default(),
+        max_loras_per_batch: None,
     })
 }
 
@@ -1131,4 +1133,31 @@ fn abort_frees_waiting_chunked_and_running() {
     assert!(!s.abort(2));
     assert_eq!(s.num_running(), 0);
     assert_no_leaks(&s);
+}
+
+#[test]
+fn max_loras_per_batch_skips_requests_over_the_limit() {
+    let mut s = Scheduler::new(SchedulerConfig {
+        new_token_ratio: None,
+        max_loras_per_batch: Some(2),
+        ..SchedulerConfig::new(1000, 1000)
+    });
+    for (rid, lora) in [(1, Some(10)), (2, Some(20)), (3, None), (4, Some(10))] {
+        s.add_request(Request::new(rid, prompt(rid as u32, 0, 4), 2, rid).with_lora_id(lora));
+    }
+    let rids = |f: &ForwardBatch| f.extend_rows.iter().map(|r| r.rid).collect::<Vec<_>>();
+    // The base model would be a third adapter; request 4 shares one.
+    let f = s.schedule().unwrap();
+    assert_eq!(rids(&f), vec![1, 2, 4]);
+    for rid in [1, 2, 4] {
+        s.on_decode_token(rid, 5).unwrap();
+    }
+    // While they run, request 3 still waits.
+    let f = s.schedule().unwrap();
+    assert_eq!(f.mode, ForwardMode::Decode);
+    for rid in [1, 2, 4] {
+        s.finish(rid).unwrap();
+    }
+    let f = s.schedule().unwrap();
+    assert_eq!(rids(&f), vec![3]);
 }

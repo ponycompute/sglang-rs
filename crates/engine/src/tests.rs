@@ -752,3 +752,186 @@ fn watermarking_survives_overlap_and_ngram_speculation() {
         gen(&|c| c.speculative = Some(NgramConfig::default()), true)
     );
 }
+
+fn lora_engine(cfg: impl FnOnce(&mut EngineConfig)) -> (Engine, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "sglang-rs-engine-lora-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let mcfg = ModelConfig::tiny(test_tokenizer().vocab_size());
+    sglang_model::write_random_adapter(&dir.join("a"), &mcfg, 4, 8.0, 1).unwrap();
+    sglang_model::write_random_adapter(&dir.join("b"), &mcfg, 2, 4.0, 2).unwrap();
+    let e = engine_with(|c| {
+        c.lora.enabled = true;
+        c.scheduler.max_loras_per_batch = Some(8);
+        cfg(c)
+    });
+    (e, dir)
+}
+
+fn with_lora(mut r: GenerateRequest, name: Option<&str>) -> GenerateRequest {
+    r.lora_path = name.map(str::to_string);
+    r
+}
+
+#[test]
+fn lora_requests_batch_with_base_requests() {
+    let solo = |name: Option<&str>, cfg: fn(&mut EngineConfig)| {
+        let (mut e, dir) = lora_engine(cfg);
+        e.load_lora("a", dir.join("a").to_str().unwrap(), false)
+            .unwrap();
+        e.load_lora("b", dir.join("b").to_str().unwrap(), true)
+            .unwrap();
+        let r = with_lora(req(&e, PROMPTS[0], greedy(10)), name);
+        e.generate(vec![r]).unwrap().remove(0).token_ids
+    };
+    let base = solo(None, |_| {});
+    let a = solo(Some("a"), |_| {});
+    let b = solo(Some("b"), |_| {});
+    assert_ne!(base, a);
+    assert_ne!(a, b);
+
+    for cfg in [
+        (|_: &mut EngineConfig| {}) as fn(&mut EngineConfig),
+        |c| c.overlap = true,
+        |c| c.scheduler.chunked_prefill_size = Some(4),
+        // One adapter per batch: the requests run one group at a time.
+        |c| c.scheduler.max_loras_per_batch = Some(1),
+    ] {
+        let (mut e, dir) = lora_engine(cfg);
+        e.load_lora("a", dir.join("a").to_str().unwrap(), false)
+            .unwrap();
+        e.load_lora("b", dir.join("b").to_str().unwrap(), false)
+            .unwrap();
+        let reqs = vec![
+            with_lora(req(&e, PROMPTS[0], greedy(10)), Some("a")),
+            with_lora(req(&e, PROMPTS[0], greedy(10)), None),
+            with_lora(req(&e, PROMPTS[0], greedy(10)), Some("b")),
+            with_lora(req(&e, PROMPTS[0], greedy(10)), Some("a")),
+        ];
+        let out = ids(&e.generate(reqs).unwrap());
+        assert_eq!(out, vec![a.clone(), base.clone(), b.clone(), a.clone()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn lora_prefixes_are_cached_per_adapter() {
+    let (mut e, dir) = lora_engine(|_| {});
+    e.load_lora("a", dir.join("a").to_str().unwrap(), false)
+        .unwrap();
+    let p = "the cat sat on the mat and then";
+    let first = e.generate(vec![req(&e, p, greedy(2))]).unwrap().remove(0);
+    assert_eq!(first.cached_tokens, 0);
+    let other = e
+        .generate(vec![with_lora(req(&e, p, greedy(2)), Some("a"))])
+        .unwrap()
+        .remove(0);
+    assert_eq!(other.cached_tokens, 0, "the base model's KV is not reused");
+    let again = e
+        .generate(vec![with_lora(req(&e, p, greedy(2)), Some("a"))])
+        .unwrap()
+        .remove(0);
+    assert!(again.cached_tokens > 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lora_adapters_load_and_unload() {
+    let (mut e, dir) = lora_engine(|_| {});
+    let a = dir.join("a").to_str().unwrap().to_string();
+    let b = dir.join("b").to_str().unwrap().to_string();
+    let err = |r: Result<(), EngineError>| r.unwrap_err().to_string();
+    let missing = e.add_request(with_lora(req(&e, "hi", greedy(1)), Some("a")));
+    assert!(missing
+        .unwrap_err()
+        .to_string()
+        .contains("never been loaded"));
+    e.load_lora("a", &a, false).unwrap();
+    assert!(err(e.load_lora("a", &b, false)).contains("already loaded"));
+    assert!(err(e.load_lora("a2", &a, false)).contains("already loaded with name: a"));
+    assert!(err(e.load_lora("c", "/nonexistent", false)).contains("Failed to load LoRA adapter"));
+
+    let want = e
+        .generate(vec![with_lora(req(&e, PROMPTS[1], greedy(8)), Some("a"))])
+        .unwrap()
+        .remove(0)
+        .token_ids;
+    // Unloading while a request runs on it: the request finishes with it.
+    let rid = e
+        .add_request(with_lora(req(&e, PROMPTS[1], greedy(8)), Some("a")))
+        .unwrap();
+    let mut got: Vec<u32> = e
+        .step()
+        .unwrap()
+        .into_iter()
+        .flat_map(|o| o.token_ids)
+        .collect();
+    e.unload_lora("a").unwrap();
+    assert!(e.loaded_loras().is_empty());
+    assert!(e
+        .add_request(with_lora(req(&e, "hi", greedy(1)), Some("a")))
+        .is_err());
+    while e.has_work() {
+        for o in e.step().unwrap() {
+            assert_eq!(o.rid, rid);
+            got.extend(o.token_ids);
+        }
+    }
+    assert_eq!(got, want);
+    assert!(err(e.unload_lora("a")).contains("does not exist"));
+    // The name can be loaded again, with other weights.
+    e.load_lora("a", &b, false).unwrap();
+    let names: Vec<String> = e.loaded_loras().into_iter().map(|l| l.name).collect();
+    assert_eq!(names, vec!["a"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lora_limits_and_disabled_lora() {
+    let mut e = engine_with(|_| {});
+    let r = with_lora(req(&e, "hi", greedy(1)), Some("x"));
+    assert!(e
+        .add_request(r)
+        .unwrap_err()
+        .to_string()
+        .contains("LoRA is not enabled"));
+
+    let (mut e, dir) = lora_engine(|c| {
+        c.lora.max_loaded_loras = Some(1);
+        c.lora.max_lora_rank = Some(2);
+    });
+    let a = dir.join("a").to_str().unwrap().to_string();
+    let b = dir.join("b").to_str().unwrap().to_string();
+    assert!(e
+        .load_lora("a", &a, false)
+        .unwrap_err()
+        .to_string()
+        .contains("--max-lora-rank"));
+    e.load_lora("b", &b, false).unwrap();
+    assert!(e
+        .load_lora("b2", &a, false)
+        .unwrap_err()
+        .to_string()
+        .contains("--max-loaded-loras"));
+
+    let (mut e, _) = lora_engine(|c| c.lora.target_modules = Some(vec!["qkv_proj".into()]));
+    assert!(e
+        .load_lora("b", &b, false)
+        .unwrap_err()
+        .to_string()
+        .contains("o_proj, which is not in --lora-target-modules"));
+    let bad = EngineConfig {
+        lora: LoraConfig {
+            enabled: true,
+            target_modules: Some(vec!["lm_head".into()]),
+            ..Default::default()
+        },
+        ..EngineConfig::new(64)
+    };
+    let tok = Arc::new(test_tokenizer());
+    let m = Llama::random(&ModelConfig::tiny(tok.vocab_size()), 1, &Device::Cpu).unwrap();
+    assert!(Engine::new(m, tok, bad).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}

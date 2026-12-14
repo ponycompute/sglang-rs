@@ -32,7 +32,7 @@ use sglang_tokenizer::{ChatTemplate, Tokenizer};
 
 use protocol::*;
 pub use worker::EngineHandle;
-use worker::OutputRx;
+use worker::{LoraCmd, OutputRx};
 
 /// What the handlers share.
 pub struct ServerState {
@@ -194,6 +194,8 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/encode", post(encode_native))
         .route("/v1/score", post(score))
         .route("/v1/rerank", post(rerank))
+        .route("/load_lora_adapter", post(load_lora_adapter))
+        .route("/unload_lora_adapter", post(unload_lora_adapter))
         .with_state(state)
 }
 
@@ -284,17 +286,66 @@ async fn server_info(State(s): State<Arc<ServerState>>) -> Json<Value> {
 }
 
 async fn models(State(s): State<Arc<ServerState>>) -> Json<Value> {
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": s.model_name,
+    let mut data = vec![json!({
+        "id": s.model_name,
+        "object": "model",
+        "created": s.created,
+        "owned_by": "sglang-rs",
+        "root": s.model_name,
+        "max_model_len": s.context_length,
+    })];
+    // Loaded LoRA adapters, as SGLang lists them.
+    for l in s.engine.lora(LoraCmd::List).await.unwrap_or_default() {
+        data.push(json!({
+            "id": l.name,
             "object": "model",
             "created": s.created,
             "owned_by": "sglang-rs",
-            "root": s.model_name,
-            "max_model_len": s.context_length,
-        }],
-    }))
+            "root": l.path,
+            "parent": s.model_name,
+            "max_model_len": null,
+        }));
+    }
+    Json(json!({"object": "list", "data": data}))
+}
+
+/// The reply of the LoRA endpoints (SGLang's `LoRAUpdateOutput`).
+fn lora_update(r: std::result::Result<Vec<sglang_engine::LoraInfo>, String>) -> Response {
+    match r {
+        Ok(list) => {
+            let loaded: serde_json::Map<String, Value> =
+                list.into_iter().map(|l| (l.name, json!(l.path))).collect();
+            Json(json!({"success": true, "error_message": null, "loaded_adapters": loaded}))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"success": false, "error_message": e, "loaded_adapters": null})),
+        )
+            .into_response(),
+    }
+}
+
+async fn load_lora_adapter(
+    State(s): State<Arc<ServerState>>,
+    Json(b): Json<LoadLoraBody>,
+) -> Response {
+    lora_update(
+        s.engine
+            .lora(LoraCmd::Load {
+                name: b.lora_name,
+                path: b.lora_path,
+                pinned: b.pinned,
+            })
+            .await,
+    )
+}
+
+async fn unload_lora_adapter(
+    State(s): State<Arc<ServerState>>,
+    Json(b): Json<UnloadLoraBody>,
+) -> Response {
+    lora_update(s.engine.lora(LoraCmd::Unload { name: b.lora_name }).await)
 }
 
 /// Everything one choice produced.
@@ -576,6 +627,7 @@ async fn generate(
         let watermark = s.watermark(watermarks[i].as_ref())?;
         let extra_key = per_prompt(&body.extra_key, i, inputs.len(), "extra_key")?;
         let cache_salt = per_prompt(&body.cache_salt, i, inputs.len(), "cache_salt")?;
+        let lora_path = lora_for(&s, None, &body.lora_path, i, inputs.len())?;
         let custom_logit_processor = s.logit_processor(per_prompt(
             &body.custom_logit_processor,
             i,
@@ -598,6 +650,7 @@ async fn generate(
                 routing_key: routing_key.clone(),
                 custom_logit_processor,
                 watermark: watermark.clone(),
+                lora_path: lora_path.clone(),
             });
         }
     }
@@ -645,6 +698,43 @@ fn with_seed_offset(p: &SamplingParams, j: usize) -> SamplingParams {
 }
 
 /// The `extra_key` / `cache_salt` of prompt `i` of `n`.
+/// Splits `served:adapter` in an OpenAI `model` field (SGLang's
+/// `_parse_model_parameter`): the adapter, if one is named.
+fn adapter_from_model(served: &str, model: Option<&str>) -> Option<String> {
+    let model = model?;
+    if !model.contains(':') || model == served {
+        return None;
+    }
+    let adapter = match model.strip_prefix(served).and_then(|r| r.strip_prefix(':')) {
+        Some(a) => a,
+        None => model.split_once(':').map(|(_, a)| a)?,
+    };
+    let a = adapter.trim();
+    (!a.is_empty()).then(|| a.to_string())
+}
+
+/// Prompt `i`'s LoRA adapter: the `model` field's adapter wins over
+/// `lora_path` (SGLang's `_resolve_lora_path`).
+fn lora_for(
+    s: &ServerState,
+    model: Option<&str>,
+    explicit: &Option<LoraPath>,
+    i: usize,
+    n: usize,
+) -> Result<Option<String>> {
+    if let Some(a) = adapter_from_model(&s.model_name, model) {
+        return Ok(Some(a));
+    }
+    match explicit {
+        None => Ok(None),
+        Some(LoraPath::One(p)) => Ok(Some(p.clone()).filter(|p| !p.is_empty())),
+        Some(LoraPath::Many(ps)) if ps.len() == n => Ok(ps[i].clone()),
+        Some(LoraPath::Many(_)) => Err(AppError::bad(
+            "The length of lora_path should be equal to the batch size.",
+        )),
+    }
+}
+
 fn per_prompt(v: &Option<OneOrManyText>, i: usize, n: usize, name: &str) -> Result<Option<String>> {
     match v {
         None => Ok(None),
@@ -672,6 +762,7 @@ async fn embed(
     s: &ServerState,
     inputs: Vec<Vec<u32>>,
     dimensions: Option<usize>,
+    loras: Vec<Option<String>>,
 ) -> Result<Vec<(Vec<f32>, usize, usize)>> {
     if inputs.is_empty() {
         return Err(AppError::bad("the input is empty"));
@@ -681,9 +772,11 @@ async fn embed(
     }
     let reqs = inputs
         .into_iter()
-        .map(|ids| GenerateRequest {
+        .enumerate()
+        .map(|(i, ids)| GenerateRequest {
             input_ids: ids,
             embed: Some(s.embedding_pooling),
+            lora_path: loras.get(i).cloned().flatten(),
             ..Default::default()
         })
         .collect::<Vec<_>>();
@@ -760,7 +853,10 @@ async fn embeddings(
         Prompt::Ids(ids) => vec![ids.clone()],
         Prompt::IdLists(l) => l.clone(),
     };
-    let out = embed(&s, inputs, req.dimensions).await?;
+    let loras = (0..inputs.len())
+        .map(|i| lora_for(&s, req.model.as_deref(), &req.lora_path, i, inputs.len()))
+        .collect::<Result<Vec<_>>>()?;
+    let out = embed(&s, inputs, req.dimensions, loras).await?;
     let prompt_tokens: usize = out.iter().map(|o| o.1).sum();
     let data: Vec<Value> = out
         .into_iter()
@@ -799,7 +895,10 @@ async fn encode_native(
         (None, Some(IdsOrBatch::Many(ids))) => (ids.clone(), true),
         (None, None) => return Err(AppError::bad("either text or input_ids should be provided")),
     };
-    let out = embed(&s, inputs, body.dimensions).await?;
+    let loras = (0..inputs.len())
+        .map(|i| lora_for(&s, None, &body.lora_path, i, inputs.len()))
+        .collect::<Result<Vec<_>>>()?;
+    let out = embed(&s, inputs, body.dimensions, loras).await?;
     let bodies: Vec<Value> = out
         .into_iter()
         .map(|(e, prompt, cached)| {
@@ -932,6 +1031,13 @@ async fn completions(
     for (i, (ids, _)) in prompts.iter().enumerate() {
         let extra_key = per_prompt(&req.extras.extra_key, i, prompts.len(), "extra_key")?;
         let cache_salt = per_prompt(&req.extras.cache_salt, i, prompts.len(), "cache_salt")?;
+        let lora_path = lora_for(
+            &s,
+            req.model.as_deref(),
+            &req.extras.lora_path,
+            i,
+            prompts.len(),
+        )?;
         let custom_logit_processor =
             s.logit_processor(req.extras.custom_logit_processor.clone())?;
         for j in 0..n {
@@ -951,6 +1057,7 @@ async fn completions(
                 routing_key: routing_key.clone(),
                 custom_logit_processor,
                 watermark: watermark.clone(),
+                lora_path: lora_path.clone(),
             });
         }
     }
@@ -1401,6 +1508,7 @@ async fn chat_completions(
     {
         params.skip_special_tokens = false;
     }
+    let lora_path = lora_for(&s, req.model.as_deref(), &req.extras.lora_path, 0, 1)?;
     let reqs: Vec<GenerateRequest> = (0..n)
         .map(|j| GenerateRequest {
             input_ids: ids.clone(),
@@ -1421,6 +1529,7 @@ async fn chat_completions(
             routing_key: routing_key.clone(),
             custom_logit_processor,
             watermark: watermark.clone(),
+            lora_path: lora_path.clone(),
         })
         .collect();
     let id = s.id("chatcmpl");

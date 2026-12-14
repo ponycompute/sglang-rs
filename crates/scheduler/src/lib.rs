@@ -21,7 +21,7 @@ pub use request::{now_secs, Request};
 
 pub use sglang_radix_cache::EvictionPolicy;
 use sglang_radix_cache::{KvIndex, RadixCache, Token};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A request that has been (partly) prefilled.
 #[derive(Debug)]
@@ -190,6 +190,11 @@ pub struct SchedulerConfig {
     pub eviction_policy: EvictionPolicy,
     /// Knobs of the work-ranking schedule policies.
     pub policy_options: PolicyOptions,
+    /// Distinct LoRA adapters (counting the base model as one) allowed in
+    /// the running batch (SGLang: `--max-loras-per-batch`). A waiting
+    /// request whose adapter would go over is skipped, not blocking the
+    /// queue. `None` means no limit.
+    pub max_loras_per_batch: Option<usize>,
 }
 
 impl SchedulerConfig {
@@ -217,6 +222,7 @@ impl SchedulerConfig {
             speculative_num_draft_tokens: 0,
             eviction_policy: EvictionPolicy::Lru,
             policy_options: PolicyOptions::default(),
+            max_loras_per_batch: None,
         }
     }
 }
@@ -294,6 +300,7 @@ pub struct Scheduler {
     /// clock of HRRN and shortest-prefill aging.
     processed_tokens: u64,
     max_running_requests: Option<usize>,
+    max_loras_per_batch: Option<usize>,
     priority: Option<PriorityConfig>,
     enable_mixed_chunk: bool,
     speculative_num_draft_tokens: usize,
@@ -309,6 +316,7 @@ impl Scheduler {
             planner: config.planner().expect("invalid schedule policy options"),
             processed_tokens: 0,
             max_running_requests: config.max_running_requests,
+            max_loras_per_batch: config.max_loras_per_batch,
             priority: config.priority,
             enable_mixed_chunk: config.enable_mixed_chunk,
             speculative_num_draft_tokens: config.speculative_num_draft_tokens,
@@ -831,8 +839,24 @@ impl Scheduler {
                 );
             }
         }
+        let mut loras: Option<HashSet<Option<u64>>> = self.max_loras_per_batch.map(|_| {
+            self.running
+                .values()
+                .map(|r| r.req.lora_id)
+                .chain(self.chunked.iter().map(|r| r.req.lora_id))
+                .chain(adder.can_run.iter().map(|a| a.req.lora_id))
+                .collect()
+        });
         let mut queue = waiting.into_iter();
         for req in queue.by_ref() {
+            if let (Some(set), Some(max)) = (&loras, self.max_loras_per_batch) {
+                if !set.contains(&req.lora_id) && set.len() >= max {
+                    // SGLang skips it and keeps scanning the queue.
+                    self.waiting.push(req);
+                    continue;
+                }
+            }
+            let lora_id = req.lora_id;
             let running = self.running.len()
                 + adder.can_run.len()
                 + usize::from(self.chunked.is_some())
@@ -856,6 +880,9 @@ impl Scheduler {
                     self.waiting.push(req);
                     break;
                 }
+            }
+            if let Some(set) = &mut loras {
+                set.insert(lora_id);
             }
         }
         self.waiting.extend(queue);

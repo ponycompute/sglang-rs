@@ -1283,3 +1283,187 @@ async fn watermark_requests_resolve_and_mark_the_text() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v.to_string().contains("boolean"), "{v}");
 }
+
+/// A server with LoRA on and two random adapters written under a temp dir.
+fn lora_app(enabled: bool) -> (Router, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "sglang-rs-server-lora-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let tok = Arc::new(test_tokenizer());
+    let mcfg = ModelConfig::tiny(tok.vocab_size());
+    sglang_model::write_random_adapter(&dir.join("a"), &mcfg, 4, 16.0, 1).unwrap();
+    sglang_model::write_random_adapter(&dir.join("b"), &mcfg, 2, 8.0, 2).unwrap();
+    let t2 = tok.clone();
+    let engine = EngineHandle::spawn(move || {
+        let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+        let mut ec = EngineConfig::new(512);
+        ec.lora.enabled = enabled;
+        ec.lora.max_loaded_loras = Some(2);
+        ec.scheduler.max_loras_per_batch = Some(8);
+        Engine::new(model, t2, ec).unwrap()
+    })
+    .unwrap();
+    let tmpl = ChatTemplate::new(PLAIN_CHAT_TEMPLATE, None, None).unwrap();
+    let state = ServerState::new(
+        engine,
+        tok,
+        Some(tmpl),
+        "tiny".into(),
+        "dummy".into(),
+        2048,
+        json!({}),
+    );
+    (router(Arc::new(state)), dir)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lora_adapters_load_serve_and_unload() {
+    let (app, dir) = lora_app(true);
+    let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+
+    let (s, v) = post(
+        &app,
+        "/load_lora_adapter",
+        json!({"lora_name": "a", "lora_path": path("a")}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["success"], true);
+    assert_eq!(v["loaded_adapters"]["a"], path("a"));
+    let (s, v) = post(
+        &app,
+        "/load_lora_adapter",
+        json!({"lora_name": "b", "lora_path": path("b")}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["loaded_adapters"].as_object().unwrap().len(), 2);
+
+    // Errors keep SGLang's reply shape.
+    let (s, v) = post(
+        &app,
+        "/load_lora_adapter",
+        json!({"lora_name": "a", "lora_path": path("a")}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["success"], false);
+    assert!(
+        v["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("already loaded"),
+        "{v}"
+    );
+    let (s, v) = post(
+        &app,
+        "/load_lora_adapter",
+        json!({"lora_name": "c", "lora_path": path("a")}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        v["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("is already loaded with name"),
+        "{v}"
+    );
+
+    // /v1/models lists the adapters under the base model.
+    let (_, text) = call(&app, "GET", "/v1/models", None).await;
+    let models: Value = serde_json::from_str(&text).unwrap();
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["tiny", "a", "b"]);
+    assert_eq!(models["data"][1]["parent"], "tiny");
+    assert_eq!(models["data"][1]["root"], path("a"));
+
+    // Adapters change the output; a per-prompt list mixes them in one batch.
+    let gen = |lora: Value| {
+        json!({"input_ids": [[5, 6, 7, 8], [5, 6, 7, 8], [5, 6, 7, 8]],
+               "sampling_params": greedy(6), "lora_path": lora})
+    };
+    let ids = |v: &Value, i: usize| v[i]["output_ids"].clone();
+    let (s, base) = post(&app, "/generate", gen(Value::Null)).await;
+    assert_eq!(s, StatusCode::OK, "{base}");
+    let (s, mixed) = post(&app, "/generate", gen(json!([null, "a", "b"]))).await;
+    assert_eq!(s, StatusCode::OK, "{mixed}");
+    let (_, only_a) = post(&app, "/generate", gen(json!("a"))).await;
+    assert_eq!(ids(&mixed, 0), ids(&base, 0));
+    assert_eq!(ids(&mixed, 1), ids(&only_a, 0));
+    assert_ne!(ids(&mixed, 1), ids(&base, 0));
+    assert_ne!(ids(&mixed, 2), ids(&base, 0));
+    assert_ne!(ids(&mixed, 1), ids(&mixed, 2));
+
+    let (s, v) = post(&app, "/generate", gen(json!(["a"]))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v.to_string().contains("equal to the batch size"), "{v}");
+
+    // OpenAI routes take the adapter from `model` as `base:adapter`.
+    let comp = |model: &str| {
+        json!({"model": model, "prompt": [5, 6, 7, 8], "max_tokens": 6,
+               "temperature": 0, "ignore_eos": true})
+    };
+    let (s, c_base) = post(&app, "/v1/completions", comp("tiny")).await;
+    assert_eq!(s, StatusCode::OK, "{c_base}");
+    let (s, c_a) = post(&app, "/v1/completions", comp("tiny:a")).await;
+    assert_eq!(s, StatusCode::OK, "{c_a}");
+    assert_eq!(c_a["choices"][0]["text"], {
+        let (_, t) = post(
+            &app,
+            "/generate",
+            json!({"input_ids": [5, 6, 7, 8], "sampling_params": greedy(6), "lora_path": "a"}),
+        )
+        .await;
+        t["text"].clone()
+    });
+    let (s, v) = post(&app, "/v1/completions", comp("tiny:nope")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v.to_string().contains("never been loaded"), "{v}");
+
+    // Unloading frees the name.
+    let (s, v) = post(&app, "/unload_lora_adapter", json!({"lora_name": "a"})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["loaded_adapters"].as_object().unwrap().len(), 1);
+    let (s, v) = post(&app, "/unload_lora_adapter", json!({"lora_name": "a"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        v["error_message"]
+            .as_str()
+            .unwrap()
+            .contains("does not exist"),
+        "{v}"
+    );
+    let (s, _) = post(&app, "/generate", gen(json!("a"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lora_requests_need_lora_enabled() {
+    let (app, dir) = lora_app(false);
+    let (s, v) = post(
+        &app,
+        "/generate",
+        json!({"text": "hi", "sampling_params": greedy(2), "lora_path": "a"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v.to_string().contains("LoRA is not enabled"), "{v}");
+    let (s, v) = post(
+        &app,
+        "/load_lora_adapter",
+        json!({"lora_name": "a", "lora_path": dir.join("a").to_string_lossy()}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["success"], false, "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -37,6 +37,9 @@ pub struct Request {
     /// Seconds since process start when this request last entered the
     /// waiting queue (UniBoost's wall clock).
     pub wait_entry_secs: f64,
+    /// The LoRA adapter this request runs with (SGLang's `lora_id`), for
+    /// `max_loras_per_batch`.
+    pub lora_id: Option<u64>,
 }
 
 /// Seconds since the first call, a process-wide monotonic clock.
@@ -60,6 +63,7 @@ impl Request {
             routing_key: None,
             arrival_processed_tokens: 0,
             wait_entry_secs: now_secs(),
+            lora_id: None,
             input_ids,
             max_new_tokens,
             arrival,
@@ -70,6 +74,11 @@ impl Request {
 
     pub fn with_priority(mut self, priority: i64) -> Self {
         self.priority = priority;
+        self
+    }
+
+    pub fn with_lora_id(mut self, id: Option<u64>) -> Self {
+        self.lora_id = id;
         self
     }
 

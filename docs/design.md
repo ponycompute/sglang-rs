@@ -238,7 +238,29 @@ model runner.
 DFS-weight and the other rankers,
 disaggregated prefill/decode, overlap scheduling, speculative decoding.
 
-## 3. Suggested next steps
+## 3. Tokenizer (`crates/tokenizer`)
+
+- `Tokenizer` wraps the Hugging Face `tokenizers` crate, which is the Rust
+  code behind `transformers` fast tokenizers, so a model's `tokenizer.json`
+  loads unchanged.
+- `IncrementalDetokenizer` ports SGLang's `DetokenizeState`: it starts with
+  the last 5 prompt ids as context, decodes from a surrogate offset, and only
+  emits the text past the read offset. A delta that ends in U+FFFD (half of a
+  multi-byte character) is held back, and so is an unfinished word
+  (`find_printable_text`). `finish` trims a matched stop string or stop
+  token, or keeps it with `no_stop_trim`, as `trim_matched_stop` does.
+- `StopStrings` finds the earliest stop string, searching only the tail that
+  new text can affect, and reports how many trailing bytes could start a
+  stop string so a streaming server can hold them back.
+- `ChatTemplate` renders Hugging Face Jinja chat templates with `minijinja`
+  plus Python string methods, `raise_exception` and `strftime_now`, and reads
+  `chat_template`, `bos_token` and `eos_token` from `tokenizer_config.json`.
+- `testing::test_tokenizer` builds a small byte-level BPE in code, because
+  this environment cannot download real tokenizers. Tests stream Korean,
+  Chinese and accented text one byte token at a time and check that no delta
+  splits a character.
+
+## 4. Suggested next steps
 
 1. A decode loop: a `ScheduleBatch`-like struct that mixes prefill and decode
    and a `ModelRunner` trait the scheduler calls.

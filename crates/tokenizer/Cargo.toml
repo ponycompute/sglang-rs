@@ -1,0 +1,14 @@
+[package]
+name = "sglang-tokenizer"
+description = "Tokenizer, incremental detokenizer, stop strings and chat templates for sglang-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+minijinja = { version = "2", features = ["json", "loop_controls"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

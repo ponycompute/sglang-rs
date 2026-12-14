@@ -56,7 +56,7 @@ tests use small randomly initialised models.
 | temperature / top-k / top-p / min-p | `sampling/sampling_params.py`, `layers/sampler.py` | | not started |
 | frequency / presence / repetition penalties, min_new_tokens | `sampling/penalties.py` | | not started |
 | logit bias | `sampling/logit_bias.py` | | not started |
-| Stop strings / stop token ids / stop regex, ignore_eos | `sampling_params.py`, `stop_regex.py` | | not started |
+| Stop strings / stop token ids / stop regex, ignore_eos | `sampling_params.py`, `stop_regex.py` | stop strings: `crates/tokenizer/src/stop.rs`; token ids, regex, ignore_eos pending | in progress |
 | `n > 1` parallel sampling | `sampling_params.py` | | not started |
 | Logprobs (top-k logprobs) | `layers/logits_processor.py` | | not started |
 | Custom logit processors | `sampling/custom_logit_processor.py` | | not started |
@@ -86,9 +86,9 @@ tests use small randomly initialised models.
 
 | Feature | SGLang module | sglang-rs | Status |
 |---|---|---|---|
-| Tokenizer manager (HF tokenizers) | `managers/tokenizer_manager.py` | | not started |
-| Incremental detokenizer | `managers/detokenizer_manager.py` | | not started |
-| Chat templates | `entrypoints/openai/chat_encoding.py` | | not started |
+| Tokenizer manager (HF tokenizers) | `managers/tokenizer_manager.py` | `crates/tokenizer` (`Tokenizer`) | done |
+| Incremental detokenizer | `managers/detokenizer_manager.py`, `incremental_detokenize.py` | `crates/tokenizer/src/detokenize.rs` | done |
+| Chat templates | `entrypoints/openai/chat_encoding.py` | `crates/tokenizer/src/chat.rs` (minijinja) | done |
 | OpenAI `/v1/completions` | `entrypoints/openai/serving_completions.py` | | not started |
 | OpenAI `/v1/chat/completions` (incl. streaming) | `entrypoints/openai/serving_chat.py` | | not started |
 | OpenAI `/v1/models` | `entrypoints/http_server.py` | | not started |

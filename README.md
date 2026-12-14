@@ -9,7 +9,8 @@ policy logic, where Rust's ownership model fits well and no GPU is needed:
 | Crate | Ports | Status |
 |---|---|---|
 | `sglang-radix-cache` | `srt/mem_cache/radix_cache.py` (RadixAttention prefix cache) | insert, longest-prefix match with node split, LRU eviction, ref-count locking, page size > 1 |
-| `sglang-scheduler` | `srt/managers/schedule_policies/`, `scheduler_components/prefill_admission.py` | LPM / FCFS / LOF ranking, in-queue prefix deprioritization, prefill admission with KV budgets, chunked prefill, finish-time cache write-back |
+| `sglang-scheduler` | `srt/managers/schedule_policies/`, `scheduler_components/prefill_admission.py`, `schedule_batch.py` | LPM / FCFS / LOF ranking, prefill admission with KV budgets, chunked prefill, retraction under memory pressure, new-token ratio, extend / decode / mixed forward batches, priority scheduling and preemption, overlap and speculative-decoding hooks |
+| `sglang-tokenizer` | `managers/tokenizer_manager.py`, `incremental_detokenize.py`, chat templates | Hugging Face tokenizers, incremental detokenizer, stop strings, Jinja chat templates |
 
 Model execution is out of scope for now. The plan is to reuse existing CUDA
 kernels (FlashInfer and friends) and Rust model runners (Candle, mistral.rs)
@@ -21,7 +22,11 @@ rather than rewrite them.
 cargo test
 ```
 
-No dependencies outside the standard library.
+The radix cache and scheduler use only the standard library. The tokenizer
+crate uses `tokenizers` and `minijinja`.
+
+[docs/FEATURES.md](docs/FEATURES.md) lists SGLang's features and where each
+one stands here.
 
 ## Design
 

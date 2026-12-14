@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/radix-cache", "crates/scheduler"]
+members = ["crates/radix-cache", "crates/scheduler", "crates/tokenizer"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/ponycompute/sglang-rs"
-rust-version = "1.75"
+rust-version = "1.82"

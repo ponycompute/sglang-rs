@@ -166,17 +166,36 @@ async fn completions_basic_n_echo_logprobs() {
     let c = &v["choices"][0];
     assert!(c["text"].as_str().unwrap().starts_with("hello world"));
     assert_eq!(c["finish_reason"], "length");
-    assert_eq!(c["logprobs"]["tokens"].as_array().unwrap().len(), 5);
-    assert_eq!(
-        c["logprobs"]["top_logprobs"][0]
-            .as_object()
-            .unwrap()
-            .len()
-            .min(2),
-        2
-    );
-    assert_eq!(c["logprobs"]["text_offset"][0], 11);
+    // echo + logprobs: the prompt's tokens come first, the first with no
+    // logprob, then the 5 generated ones.
+    let p = v["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+    let lp = &c["logprobs"];
+    assert_eq!(lp["tokens"].as_array().unwrap().len(), p + 5);
+    assert!(lp["token_logprobs"][0].is_null());
+    assert!(lp["top_logprobs"][0].is_null());
+    assert!(lp["token_logprobs"][1].as_f64().unwrap() <= 0.0);
+    assert_eq!(lp["top_logprobs"][p].as_object().unwrap().len().min(2), 2);
+    assert_eq!(lp["text_offset"][0], 0);
+    let offs: Vec<u64> = lp["text_offset"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_u64().unwrap())
+        .collect();
+    assert!(offs.windows(2).all(|w| w[0] <= w[1]));
     assert_eq!(v["usage"]["completion_tokens"], 5);
+
+    // logprobs without echo: only the generated tokens, offsets from 0.
+    let (_, v) = post(
+        &app,
+        "/v1/completions",
+        json!({"prompt": "hello world", "max_tokens": 3, "temperature": 0.0,
+               "ignore_eos": true, "logprobs": 1}),
+    )
+    .await;
+    let lp = &v["choices"][0]["logprobs"];
+    assert_eq!(lp["tokens"].as_array().unwrap().len(), 3);
+    assert_eq!(lp["text_offset"][0], 0);
 
     // n = 3 with a seed: three choices, prompt counted once.
     let (_, v) = post(
@@ -369,4 +388,59 @@ async fn bad_requests_get_openai_errors() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn generate_prompt_logprobs() {
+    let app = app();
+    let (s, v) = post(
+        &app,
+        "/generate",
+        json!({"text": "the cat sat on the mat", "sampling_params": greedy(2),
+               "return_logprob": true, "logprob_start_len": 0, "top_logprobs_num": 2}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let m = &v["meta_info"];
+    let p = m["prompt_tokens"].as_u64().unwrap() as usize;
+    let toks = m["input_token_logprobs"].as_array().unwrap();
+    assert_eq!(toks.len(), p);
+    assert!(toks[0][0].is_null());
+    assert!(toks[1][0].as_f64().unwrap() <= 0.0);
+    assert!(m["input_top_logprobs"][0].is_null());
+    assert_eq!(m["input_top_logprobs"][1].as_array().unwrap().len(), 2);
+
+    // A later start returns fewer entries; -1 returns none.
+    let (_, v) = post(
+        &app,
+        "/generate",
+        json!({"text": "the cat sat on the mat", "sampling_params": greedy(2),
+               "return_logprob": true, "logprob_start_len": 3}),
+    )
+    .await;
+    assert_eq!(
+        v["meta_info"]["input_token_logprobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        p - 3
+    );
+    let (_, v) = post(
+        &app,
+        "/generate",
+        json!({"text": "the cat sat on the mat", "sampling_params": greedy(2),
+               "return_logprob": true, "logprob_start_len": -1}),
+    )
+    .await;
+    assert!(v["meta_info"].get("input_token_logprobs").is_none());
+
+    // A start past the prompt is a bad request.
+    let (s, _) = post(
+        &app,
+        "/generate",
+        json!({"text": "the cat", "sampling_params": greedy(2),
+               "return_logprob": true, "logprob_start_len": 50}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 }

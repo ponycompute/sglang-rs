@@ -142,6 +142,10 @@ pub struct GenerateBody {
     pub return_logprob: bool,
     #[serde(default)]
     pub top_logprobs_num: usize,
+    /// Prompt position to start prompt logprobs at; -1 (the default) for
+    /// none.
+    #[serde(default)]
+    pub logprob_start_len: Option<i64>,
     #[serde(default)]
     pub priority: Option<i64>,
 }

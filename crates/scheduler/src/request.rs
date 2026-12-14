@@ -22,6 +22,10 @@ pub struct Request {
     /// Scheduling priority; only read when priority scheduling is on.
     /// Larger is more urgent unless `low_values_first` is set.
     pub priority: i64,
+    /// Longest prefix the cache may serve. Prompt logprobs from position `s`
+    /// need the logits from `s` on, so those positions must be computed
+    /// (SGLang caps `max_prefix_len` at `logprob_start_len`).
+    pub max_prefix_len: Option<usize>,
 }
 
 impl Request {
@@ -31,6 +35,7 @@ impl Request {
             origin_input_len: input_ids.len(),
             retraction_count: 0,
             priority: 0,
+            max_prefix_len: None,
             input_ids,
             max_new_tokens,
             arrival,
@@ -41,6 +46,11 @@ impl Request {
 
     pub fn with_priority(mut self, priority: i64) -> Self {
         self.priority = priority;
+        self
+    }
+
+    pub fn with_max_prefix_len(mut self, max: Option<usize>) -> Self {
+        self.max_prefix_len = max;
         self
     }
 
@@ -58,7 +68,11 @@ impl Request {
     /// computed to get the logits for the first output (SGLang:
     /// `adjust_max_prefix_ids`).
     pub fn prefix_match_key(&self) -> &[Token] {
-        &self.input_ids[..self.input_ids.len().saturating_sub(1)]
+        let mut n = self.input_ids.len().saturating_sub(1);
+        if let Some(max) = self.max_prefix_len {
+            n = n.min(max);
+        }
+        &self.input_ids[..n]
     }
 
     /// Tokens generated before the last retraction, now part of `input_ids`.

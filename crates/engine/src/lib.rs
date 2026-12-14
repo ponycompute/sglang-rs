@@ -25,7 +25,7 @@ use sglang_tokenizer::{IncrementalDetokenizer, StopMatch, StopStrings, Tokenizer
 
 pub use ngram::{propose as ngram_propose, NgramConfig};
 pub use runner::SampledToken;
-use runner::{RowKind, RowPlan, RowResult, Runner, RunnerMsg, SamplerInit};
+use runner::{RowKind, RowPlan, RowResult, Runner, RunnerMsg, SamplerInit, ScorePlan};
 
 pub use sglang_grammar::Backend as GrammarBackendKind;
 pub use sglang_sampling;
@@ -74,7 +74,19 @@ pub struct GenerateRequest {
     pub constraint: Option<GrammarSpec>,
     pub return_logprob: bool,
     pub top_logprobs_num: usize,
+    /// With `return_logprob`, also return logprobs of the prompt tokens
+    /// from this position on (SGLang's `logprob_start_len`; `None` is -1).
+    pub logprob_start_len: Option<usize>,
     pub priority: i64,
+}
+
+/// A prompt token's logprob (SGLang's `input_token_logprobs` entry). The
+/// first scored position has none, since nothing before it is scored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PromptLogprob {
+    pub token: u32,
+    pub logprob: Option<f32>,
+    pub top_logprobs: Vec<(u32, f32)>,
 }
 
 /// Why a request was refused before running.
@@ -97,7 +109,7 @@ impl std::fmt::Display for EngineError {
 impl std::error::Error for EngineError {}
 
 /// Streamed output of one request after one step.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RequestOutput {
     pub rid: u64,
     /// Tokens generated in this step.
@@ -107,6 +119,9 @@ pub struct RequestOutput {
     pub text: String,
     /// Logprobs of `token_ids` when requested.
     pub logprobs: Vec<SampledToken>,
+    /// Prompt logprobs, on the first output that carries tokens, when
+    /// `logprob_start_len` was set.
+    pub input_logprobs: Vec<PromptLogprob>,
     /// Set on the request's last output.
     pub finish_reason: Option<FinishReason>,
     pub prompt_tokens: usize,
@@ -122,6 +137,7 @@ pub struct Completion {
     pub text: String,
     pub token_ids: Vec<u32>,
     pub logprobs: Vec<SampledToken>,
+    pub input_logprobs: Vec<PromptLogprob>,
     pub finish_reason: FinishReason,
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
@@ -151,6 +167,62 @@ struct ReqState {
     emitted: usize,
     return_logprob: bool,
     cached_tokens: Option<usize>,
+    input_lp: Option<InputLp>,
+}
+
+/// Prompt logprobs being collected for a request.
+struct InputLp {
+    /// `logprob_start_len`.
+    start: usize,
+    /// The original prompt.
+    prompt: Vec<u32>,
+    top_k: usize,
+    /// One entry per prompt position from `start`; entry 0 stays `None`.
+    vals: Vec<Option<SampledToken>>,
+    sent: bool,
+}
+
+impl InputLp {
+    /// The positions of an extend row `[start, start + len)` to score:
+    /// position `q` predicts prompt token `q + 1`.
+    fn plan(&self, row_start: usize, len: usize) -> Option<ScorePlan> {
+        let lo = row_start.max(self.start);
+        let hi = (row_start + len).min(self.prompt.len() - 1);
+        (lo < hi).then(|| ScorePlan {
+            from: lo - row_start,
+            targets: self.prompt[lo + 1..hi + 1].to_vec(),
+            top_k: self.top_k,
+        })
+    }
+
+    /// Records scores from a row whose first target is at `first_target`.
+    fn record(&mut self, first_target: usize, scores: Vec<SampledToken>) {
+        for (i, s) in scores.into_iter().enumerate() {
+            let k = first_target + i - self.start;
+            if self.vals[k].is_none() {
+                self.vals[k] = Some(s);
+            }
+        }
+    }
+
+    fn take(&mut self) -> Vec<PromptLogprob> {
+        if self.sent {
+            return Vec::new();
+        }
+        self.sent = true;
+        self.prompt[self.start..]
+            .iter()
+            .zip(&self.vals)
+            .map(|(&token, v)| PromptLogprob {
+                token,
+                logprob: v.as_ref().map(|s| s.logprob),
+                top_logprobs: v
+                    .as_ref()
+                    .map(|s| s.top_logprobs.clone())
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
 }
 
 enum RunnerHandle {
@@ -164,7 +236,8 @@ enum RunnerHandle {
 
 /// Rows of a pass the engine is waiting on.
 struct InFlight {
-    rows: Vec<(u64, RowKind)>,
+    /// Request, row kind, and the first prompt position scored (if any).
+    rows: Vec<(u64, RowKind, Option<usize>)>,
 }
 
 pub struct Engine {
@@ -347,11 +420,25 @@ impl Engine {
             .collect::<Result<Vec<_>, _>>()
             .map_err(EngineError::InvalidRequest)?;
 
+        let logprob_start = if req.return_logprob {
+            req.logprob_start_len
+        } else {
+            None
+        };
+        if let Some(s) = logprob_start {
+            if s >= prompt_len {
+                return Err(EngineError::InvalidRequest(format!(
+                    "logprob_start_len ({s}) must be less than the input length ({prompt_len})"
+                )));
+            }
+        }
+
         let rid = self.next_rid;
         self.next_rid += 1;
         self.clock += 1;
         let sreq = Request::new(rid, req.input_ids.clone(), max_new.max(1), self.clock)
-            .with_priority(req.priority);
+            .with_priority(req.priority)
+            .with_max_prefix_len(logprob_start);
         self.sched
             .try_add_request(sreq)
             .map_err(EngineError::Scheduler)?;
@@ -383,6 +470,13 @@ impl Engine {
                 emitted: 0,
                 return_logprob: req.return_logprob,
                 cached_tokens: None,
+                input_lp: logprob_start.map(|start| InputLp {
+                    start,
+                    prompt: req.input_ids.clone(),
+                    top_k: req.top_logprobs_num,
+                    vals: vec![None; prompt_len - start],
+                    sent: false,
+                }),
             },
         );
         Ok(rid)
@@ -402,6 +496,7 @@ impl Engine {
             prompt_tokens: st.prompt_len,
             completion_tokens: st.output_ids.len(),
             cached_tokens: st.cached_tokens.unwrap_or(0),
+            ..Default::default()
         })
     }
 
@@ -452,6 +547,7 @@ impl Engine {
                     text: String::new(),
                     token_ids: Vec::new(),
                     logprobs: Vec::new(),
+                    input_logprobs: Vec::new(),
                     finish_reason: FinishReason::Abort(String::new()),
                     prompt_tokens: o.prompt_tokens,
                     cached_tokens: 0,
@@ -459,6 +555,7 @@ impl Engine {
                 c.text.push_str(&o.text);
                 c.token_ids.extend(&o.token_ids);
                 c.logprobs.extend(o.logprobs);
+                c.input_logprobs.extend(o.input_logprobs);
                 c.cached_tokens = o.cached_tokens;
                 if let Some(f) = o.finish_reason {
                     c.finish_reason = f;
@@ -499,7 +596,7 @@ impl Engine {
                 .iter()
                 .chain(b.prefill.iter().flat_map(|p| &p.preempted));
             for &rid in retracted {
-                if prev.rows.iter().any(|(r, _)| *r == rid) {
+                if prev.rows.iter().any(|(r, _, _)| *r == rid) {
                     self.stale.insert(rid);
                 }
             }
@@ -517,6 +614,7 @@ impl Engine {
                     prompt_tokens: st.prompt_len,
                     completion_tokens: st.output_ids.len(),
                     cached_tokens: st.cached_tokens.unwrap_or(0),
+                    ..Default::default()
                 });
             }
         }
@@ -530,13 +628,19 @@ impl Engine {
                 }
             }
             let kind = RowKind::Extend { sample: e.sample };
-            meta.push((e.rid, kind));
+            let score = self
+                .states
+                .get(&e.rid)
+                .and_then(|st| st.input_lp.as_ref())
+                .and_then(|lp| lp.plan(e.start, e.tokens.len()));
+            meta.push((e.rid, kind, score.as_ref().map(|s| e.start + s.from + 1)));
             rows.push(RowPlan {
                 rid: e.rid,
                 start: e.start,
                 tokens: e.tokens,
                 kv_indices: e.kv_indices,
                 kind,
+                score,
             });
         }
         for d in b.decode_rows {
@@ -547,13 +651,14 @@ impl Engine {
             } else {
                 RowKind::Decode
             };
-            meta.push((d.rid, kind));
+            meta.push((d.rid, kind, None));
             rows.push(RowPlan {
                 rid: d.rid,
                 start: d.position,
                 tokens: d.input.into_iter().collect(),
                 kv_indices: d.kv_indices,
                 kind,
+                score: None,
             });
         }
         self.in_flight.push_back(InFlight { rows: meta });
@@ -590,8 +695,14 @@ impl Engine {
         outputs: &mut Vec<RequestOutput>,
     ) -> Result<(), EngineError> {
         debug_assert_eq!(pass.rows.len(), results.len());
-        for ((rid, kind), res) in pass.rows.into_iter().zip(results) {
+        for ((rid, kind, first_target), mut res) in pass.rows.into_iter().zip(results) {
             debug_assert_eq!(rid, res.rid);
+            if let (Some(first), Some(lp)) = (
+                first_target,
+                self.states.get_mut(&rid).and_then(|s| s.input_lp.as_mut()),
+            ) {
+                lp.record(first, std::mem::take(&mut res.prompt_logprobs));
+            }
             if res.tokens.is_empty() {
                 continue;
             }
@@ -727,6 +838,7 @@ impl Engine {
                     token_ids: new_ids,
                     text,
                     logprobs,
+                    input_logprobs: st.input_lp.as_mut().map(InputLp::take).unwrap_or_default(),
                     finish_reason: None,
                     prompt_tokens: st.prompt_len,
                     completion_tokens: st.output_ids.len(),
@@ -745,7 +857,7 @@ impl Engine {
         reason: FinishReason,
         outputs: &mut Vec<RequestOutput>,
     ) {
-        let Some(st) = self.states.remove(&rid) else {
+        let Some(mut st) = self.states.remove(&rid) else {
             return;
         };
         let _ = self.sched.finish(rid);
@@ -755,6 +867,7 @@ impl Engine {
             token_ids,
             text: st.text[st.emitted.min(st.text.len())..].to_string(),
             logprobs,
+            input_logprobs: st.input_lp.as_mut().map(InputLp::take).unwrap_or_default(),
             finish_reason: Some(reason),
             prompt_tokens: st.prompt_len,
             completion_tokens: st.output_ids.len(),

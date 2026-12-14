@@ -19,7 +19,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use sglang_engine::{GenerateRequest, RequestOutput, SampledToken};
+use sglang_engine::{GenerateRequest, PromptLogprob, RequestOutput, SampledToken};
 use sglang_grammar::GrammarSpec;
 use sglang_sampling::{FinishReason, SamplingParams};
 use sglang_tokenizer::{ChatTemplate, Tokenizer};
@@ -191,6 +191,7 @@ struct Choice {
     text: String,
     token_ids: Vec<u32>,
     logprobs: Vec<SampledToken>,
+    input_logprobs: Vec<PromptLogprob>,
     finish: Option<FinishReason>,
     prompt_tokens: usize,
     completion_tokens: usize,
@@ -202,6 +203,7 @@ impl Choice {
         self.text.push_str(&o.text);
         self.token_ids.extend(&o.token_ids);
         self.logprobs.extend(o.logprobs);
+        self.input_logprobs.extend(o.input_logprobs);
         self.prompt_tokens = o.prompt_tokens;
         self.completion_tokens = o.completion_tokens;
         self.cached_tokens = o.cached_tokens;
@@ -349,6 +351,26 @@ fn native_logprobs(lps: &[SampledToken]) -> (Value, Value) {
     (Value::Array(tokens), Value::Array(tops))
 }
 
+fn native_input_logprobs(lps: &[PromptLogprob]) -> (Value, Value) {
+    let tokens: Vec<Value> = lps
+        .iter()
+        .map(|l| json!([l.logprob, l.token, null]))
+        .collect();
+    let tops: Vec<Value> = lps
+        .iter()
+        .map(|l| match l.logprob {
+            None => Value::Null,
+            Some(_) => Value::Array(
+                l.top_logprobs
+                    .iter()
+                    .map(|(t, p)| json!([p, t, null]))
+                    .collect(),
+            ),
+        })
+        .collect();
+    (Value::Array(tokens), Value::Array(tops))
+}
+
 fn native_body(id: &str, c: &Choice, return_logprob: bool) -> Value {
     let mut meta = json!({
         "id": id,
@@ -361,6 +383,11 @@ fn native_body(id: &str, c: &Choice, return_logprob: bool) -> Value {
         let (tok, top) = native_logprobs(&c.logprobs);
         meta["output_token_logprobs"] = tok;
         meta["output_top_logprobs"] = top;
+        if !c.input_logprobs.is_empty() {
+            let (tok, top) = native_input_logprobs(&c.input_logprobs);
+            meta["input_token_logprobs"] = tok;
+            meta["input_top_logprobs"] = top;
+        }
     }
     json!({ "text": c.text, "output_ids": c.token_ids, "meta_info": meta })
 }
@@ -384,6 +411,15 @@ async fn generate(
     };
     let params = body.sampling_params.clone().unwrap_or_default();
     let n = params.n.max(1);
+    let logprob_start_len = match body.logprob_start_len {
+        None | Some(-1) => None,
+        Some(s) if s >= 0 => Some(s as usize),
+        Some(s) => {
+            return Err(AppError::bad(format!(
+                "logprob_start_len must be an integer >= -1, got {s}."
+            )))
+        }
+    };
     let mut reqs = Vec::new();
     for ids in &inputs {
         for j in 0..n {
@@ -393,6 +429,7 @@ async fn generate(
                 constraint: None,
                 return_logprob: body.return_logprob,
                 top_logprobs_num: body.top_logprobs_num,
+                logprob_start_len,
                 priority: body.priority.unwrap_or(0),
             });
         }
@@ -449,24 +486,52 @@ fn encode(s: &ServerState, text: &str, special: bool) -> Result<Vec<u32>> {
 // ---------------------------------------------------------------------------
 // /v1/completions
 
-fn completion_logprobs(s: &ServerState, lps: &[SampledToken], offset0: usize) -> Value {
+/// A scored token for the completions `logprobs` object: prompt tokens
+/// (when echoed) and generated ones.
+struct LpItem<'a> {
+    token: u32,
+    logprob: Option<f32>,
+    top: &'a [(u32, f32)],
+}
+
+fn lp_items<'a>(prompt: &'a [PromptLogprob], out: &'a [SampledToken]) -> Vec<LpItem<'a>> {
+    prompt
+        .iter()
+        .map(|p| LpItem {
+            token: p.token,
+            logprob: p.logprob,
+            top: &p.top_logprobs,
+        })
+        .chain(out.iter().map(|o| LpItem {
+            token: o.token,
+            logprob: Some(o.logprob),
+            top: &o.top_logprobs,
+        }))
+        .collect()
+}
+
+/// OpenAI's legacy `logprobs` object; `offset` is the text offset of the
+/// first item, and is advanced past the items.
+fn completion_logprobs(s: &ServerState, items: &[LpItem], offset: &mut usize) -> Value {
     let mut tokens = Vec::new();
     let mut token_logprobs = Vec::new();
     let mut top = Vec::new();
     let mut offsets = Vec::new();
-    let mut off = offset0;
-    for l in lps {
+    for l in items {
         let t = s.token_str(l.token);
-        offsets.push(off);
-        off += t.len();
+        offsets.push(*offset);
+        *offset += t.len();
         tokens.push(t);
-        token_logprobs.push(l.logprob);
-        let m: serde_json::Map<String, Value> = l
-            .top_logprobs
-            .iter()
-            .map(|(id, p)| (s.token_str(*id), json!(p)))
-            .collect();
-        top.push(Value::Object(m));
+        token_logprobs.push(json!(l.logprob));
+        top.push(match l.logprob {
+            None => Value::Null,
+            Some(_) => Value::Object(
+                l.top
+                    .iter()
+                    .map(|(id, p)| (s.token_str(*id), json!(p)))
+                    .collect(),
+            ),
+        });
     }
     json!({ "tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": top, "text_offset": offsets })
 }
@@ -520,6 +585,8 @@ async fn completions(
                 constraint: None,
                 return_logprob,
                 top_logprobs_num: req.logprobs.unwrap_or(0),
+                // echo + logprobs returns the prompt's logprobs too.
+                logprob_start_len: (req.echo && return_logprob).then_some(0),
                 priority: req.extras.priority.unwrap_or(0),
             });
         }
@@ -543,7 +610,7 @@ async fn completions(
         let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
         let mut started = vec![false; total];
         let mut usage = vec![(0usize, 0usize, 0usize); total];
-        let mut text_len = echo.iter().map(String::len).collect::<Vec<_>>();
+        let mut offsets = vec![0usize; total];
         let st = s.clone();
         return Ok(sse(rx, total, move |ev| match ev {
             StreamEvent::Out(i, o) => {
@@ -554,9 +621,8 @@ async fn completions(
                 }
                 text.push_str(&o.text);
                 let logprobs = if return_logprob {
-                    let v = completion_logprobs(&st, &o.logprobs, text_len[i]);
-                    text_len[i] += o.text.len();
-                    v
+                    let items = lp_items(&o.input_logprobs, &o.logprobs);
+                    completion_logprobs(&st, &items, &mut offsets[i])
                 } else {
                     Value::Null
                 };
@@ -599,7 +665,11 @@ async fn completions(
             json!({
                 "index": i,
                 "text": format!("{}{}", echo[i], c.text),
-                "logprobs": if return_logprob { completion_logprobs(&s, &c.logprobs, echo[i].len()) } else { Value::Null },
+                "logprobs": if return_logprob {
+                    completion_logprobs(&s, &lp_items(&c.input_logprobs, &c.logprobs), &mut 0)
+                } else {
+                    Value::Null
+                },
                 "finish_reason": finish_reason_str(&c.finish),
                 "matched_stop": c.finish.as_ref().map(matched_stop).unwrap_or(Value::Null),
             })
@@ -732,6 +802,7 @@ async fn chat_completions(
             constraint: constraint.clone(),
             return_logprob: req.logprobs,
             top_logprobs_num: req.top_logprobs.unwrap_or(0),
+            logprob_start_len: None,
             priority: req.extras.priority.unwrap_or(0),
         })
         .collect();

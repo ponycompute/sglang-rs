@@ -46,6 +46,17 @@ pub(crate) struct RowPlan {
     pub tokens: Vec<u32>,
     pub kv_indices: Vec<usize>,
     pub kind: RowKind,
+    /// Prompt logprobs to compute from this row's logits.
+    pub score: Option<ScorePlan>,
+}
+
+/// Prompt positions to score in an extend row: the logits at row index
+/// `from + i` are scored against `targets[i]`, the next prompt token.
+#[derive(Debug, Clone)]
+pub(crate) struct ScorePlan {
+    pub from: usize,
+    pub targets: Vec<u32>,
+    pub top_k: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +88,9 @@ pub(crate) struct RowResult {
     pub drafts: usize,
     /// The grammar rejected the sampled token.
     pub grammar_failed: bool,
+    /// Logprobs of `ScorePlan::targets`, from the raw logits (no
+    /// temperature or penalties, as SGLang's input logprobs).
+    pub prompt_logprobs: Vec<SampledToken>,
 }
 
 pub(crate) enum RunnerMsg {
@@ -188,6 +202,7 @@ impl Runner {
                 start: r.start,
                 kv_indices: &r.kv_indices[..r.start + r.tokens.len()],
                 logits: match r.kind {
+                    _ if r.score.is_some() => Logits::All,
                     RowKind::Extend { sample: false } => Logits::None,
                     RowKind::Extend { sample: true } | RowKind::Decode => Logits::Last,
                     RowKind::Verify { .. } => Logits::All,
@@ -207,7 +222,23 @@ impl Runner {
                 tokens: Vec::new(),
                 drafts: nd,
                 grammar_failed: false,
+                prompt_logprobs: Vec::new(),
             };
+            if let Some(sp) = &r.score {
+                for (i, &target) in sp.targets.iter().enumerate() {
+                    let j = sp.from + i;
+                    res.prompt_logprobs.push(score_token(
+                        &l[j * vocab..(j + 1) * vocab],
+                        target,
+                        sp.top_k,
+                    ));
+                }
+                if r.kind != RowKind::Decode && !matches!(r.kind, RowKind::Verify { .. }) {
+                    // Keep only the last row's logits for sampling.
+                    let n = l.len() / vocab;
+                    l.drain(..(n - 1) * vocab);
+                }
+            }
             let Some(s) = self.samplers.get_mut(&r.rid) else {
                 out.push(res);
                 continue;
@@ -246,6 +277,25 @@ impl Runner {
             out.push(res);
         }
         Ok(out)
+    }
+}
+
+/// The logprob of `target` and the `top_k` best tokens under `logits`.
+fn score_token(logits: &[f32], target: u32, top_k: usize) -> SampledToken {
+    let lp = sglang_sampling::log_softmax(logits, 1.0);
+    let mut top = Vec::new();
+    if top_k > 0 {
+        let mut idx: Vec<u32> = (0..lp.len() as u32).collect();
+        let k = top_k.min(idx.len());
+        idx.select_nth_unstable_by(k - 1, |a, b| lp[*b as usize].total_cmp(&lp[*a as usize]));
+        idx.truncate(k);
+        idx.sort_by(|a, b| lp[*b as usize].total_cmp(&lp[*a as usize]));
+        top = idx.into_iter().map(|t| (t, lp[t as usize])).collect();
+    }
+    SampledToken {
+        token: target,
+        logprob: lp[target as usize],
+        top_logprobs: top,
     }
 }
 

@@ -105,6 +105,7 @@ impl PrefillAdder {
     /// Tries to admit `req`, whose prefix match must be current. On success
     /// the request's prefix is locked in `cache` so it cannot be evicted, and
     /// a prompt longer than the chunk budget is cut to fit.
+    #[allow(clippy::result_large_err)]
     pub fn add_one_req(
         &mut self,
         req: Request,

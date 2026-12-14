@@ -402,6 +402,23 @@ patterns), and streaming holds back up to 64 bytes that a lazy DFA says could
 still grow into a match, so streamed text never shows a match that is later
 cut.
 
+### Prompt logprobs
+
+`logprob_start_len` (SGLang's name; -1 means none) asks for the logprob of
+each prompt token from that position on. As in SGLang, the request's radix
+prefix match is capped at that position (`Request::with_max_prefix_len`),
+so the tokens to score are always recomputed and never served from the
+cache. Each extend row the scheduler builds for the request (one per chunk
+of a chunked prefill) carries a `ScorePlan` for the positions it covers;
+the runner asks the model for `Logits::All` on that row and scores the
+next prompt token at each position with a temperature-1 log-softmax plus
+top-k. The engine stitches the chunks together and sends the whole list
+with the request's first output. The first entry has no logprob, as in
+SGLang. A retracted request is re-prefilled, but entries already scored
+are kept. `/generate` returns `input_token_logprobs` and
+`input_top_logprobs`; `/v1/completions` with `echo` and `logprobs` puts the
+prompt tokens in front of the generated ones, with text offsets from 0.
+
 ## 8. HTTP server (`crates/server`)
 
 SGLang's `http_server.py` hands requests to the `TokenizerManager`, which
@@ -434,4 +451,3 @@ Responses API, metrics, API keys and multiple tokenizer workers.
 1. Benchmarks comparing the Rust radix cache with the Python one on
    shared-prefix workloads, and end-to-end throughput on a small model.
 2. Tool-call parsing for chat completions.
-3. Prompt logprobs.

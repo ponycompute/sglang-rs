@@ -58,7 +58,7 @@ tests use small randomly initialised models.
 | logit bias | `sampling/logit_bias.py` | `apply_logit_bias`, keys checked in `verify` | done |
 | Stop strings / stop token ids / stop regex, ignore_eos | `sampling_params.py`, `stop_regex.py` | stop strings: `crates/tokenizer/src/stop.rs`; stop token ids, EOS, `ignore_eos`, length: `check_finish`; `stop_regex`: `crates/engine/src/stop_regex.rs` (Rust `regex` syntax, trimmed like a stop string, held back while streaming) | done |
 | `n > 1` parallel sampling | `sampling_params.py` | at the API layer: `n` requests with seeds `seed + i`, sharing the prompt through the prefix cache | done |
-| Logprobs (top-k logprobs) | `layers/logits_processor.py` | `SampleOutput::{logprob, top_logprobs}` from the temperature-scaled distribution; prompt logprobs pending | partial |
+| Logprobs (top-k logprobs) | `layers/logits_processor.py` | `SampleOutput::{logprob, top_logprobs}` from the temperature-scaled distribution; prompt logprobs via `logprob_start_len` (scored per prefill chunk, prefix match capped so they are recomputed) | done |
 | Custom logit processors | `sampling/custom_logit_processor.py` | | not started |
 | Structured output: regex | `constrained/` (xgrammar / outlines / llguidance) | `sglang-grammar`: own outlines-style DFA backend (`RegexIndex`, per-state token masks over a vocabulary trie) and llguidance backend | done |
 | Structured output: JSON schema, `json_object`, choices | `constrained/outlines_backend.py`, `llguidance_backend.py` | `json_schema::build_regex_from_schema` port (types, enum/const, required/optional, arrays, formats, anyOf/allOf, `$ref`), or llguidance's schema compiler | done |

@@ -462,3 +462,81 @@ fn speculation_refuses_overlap() {
     c.speculative = Some(NgramConfig::default());
     assert!(Engine::new(model, tok, c).is_err());
 }
+
+/// Prompt logprobs straight from the model: position q scores token q + 1.
+fn reference_prompt_logprobs(prompt: &[u32]) -> Vec<f32> {
+    let tok = test_tokenizer();
+    let mcfg = ModelConfig::tiny(tok.vocab_size());
+    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let mut kv = model.new_kv_pool(64);
+    let slots: Vec<usize> = (0..prompt.len()).collect();
+    let rows = [sglang_model::RowInput {
+        tokens: prompt,
+        start: 0,
+        kv_indices: &slots,
+        logits: sglang_model::Logits::All,
+    }];
+    let l = model.forward(&rows, &mut kv).unwrap().remove(0);
+    let v = mcfg.vocab_size;
+    (0..prompt.len() - 1)
+        .map(|q| sglang_sampling::log_softmax(&l[q * v..(q + 1) * v], 1.0)[prompt[q + 1] as usize])
+        .collect()
+}
+
+#[test]
+fn prompt_logprobs_match_the_model_with_chunks_overlap_and_cache() {
+    let prompt = "hello world, the cat sat on the mat";
+    let ids = test_tokenizer().encode(prompt, false).unwrap();
+    let expect = reference_prompt_logprobs(&ids);
+    let lp_req = |e: &Engine, start: usize| GenerateRequest {
+        return_logprob: true,
+        top_logprobs_num: 3,
+        logprob_start_len: Some(start),
+        ..req(e, prompt, greedy(3))
+    };
+    let configs: [fn(&mut EngineConfig); 3] = [
+        |_| {},
+        |c| c.scheduler.chunked_prefill_size = Some(5),
+        |c| {
+            c.scheduler.chunked_prefill_size = Some(4);
+            c.overlap = true;
+        },
+    ];
+    for cfg in configs {
+        let mut e = engine_with(cfg);
+        // Fill the prefix cache first; prompt logprobs must still cover
+        // every position.
+        e.generate(vec![req(&e, prompt, greedy(3))]).unwrap();
+        let c = e.generate(vec![lp_req(&e, 0)]).unwrap().remove(0);
+        assert_eq!(c.input_logprobs.len(), ids.len());
+        assert_eq!(c.input_logprobs[0].logprob, None);
+        for (i, p) in c.input_logprobs.iter().enumerate() {
+            assert_eq!(p.token, ids[i]);
+            if i > 0 {
+                let got = p.logprob.unwrap();
+                assert!(
+                    (got - expect[i - 1]).abs() < 1e-4,
+                    "{i}: {got} vs {}",
+                    expect[i - 1]
+                );
+                assert_eq!(p.top_logprobs.len(), 3);
+                assert!(p.top_logprobs[0].1 >= got - 1e-6);
+            }
+        }
+        assert_eq!(c.logprobs.len(), 3);
+
+        // From position 4: four fewer entries, and the cache serves at most 4.
+        let c = e.generate(vec![lp_req(&e, 4)]).unwrap().remove(0);
+        assert_eq!(c.input_logprobs.len(), ids.len() - 4);
+        assert_eq!(c.input_logprobs[0].logprob, None);
+        assert!((c.input_logprobs[1].logprob.unwrap() - expect[4]).abs() < 1e-4);
+        assert!(c.cached_tokens <= 4, "{}", c.cached_tokens);
+    }
+
+    let mut e = engine_with(|_| {});
+    let bad = lp_req(&e, ids.len());
+    assert!(matches!(
+        e.add_request(bad),
+        Err(EngineError::InvalidRequest(_))
+    ));
+}

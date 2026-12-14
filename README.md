@@ -12,7 +12,7 @@ policy logic, where Rust's ownership model fits well and no GPU is needed:
 | `sglang-scheduler` | `srt/managers/schedule_policies/`, `scheduler_components/prefill_admission.py`, `schedule_batch.py` | all nine SGLang schedule policies (LPM, DFS-weight, HRRN, shortest-prefill-first, UniBoost, FCFS, LOF, random, routing-key), prefill admission with KV budgets, chunked prefill, retraction under memory pressure, new-token ratio, extend / decode / mixed forward batches, priority scheduling and preemption, overlap and speculative-decoding hooks |
 | `sglang-tokenizer` | `managers/tokenizer_manager.py`, `incremental_detokenize.py`, chat templates | Hugging Face tokenizers, incremental detokenizer, stop strings, Jinja chat templates |
 | `sglang-sampling` | `srt/sampling/`, `layers/sampler.py` | sampling params (same JSON), temperature / top-k / top-p / min-p, penalties, logit bias, seeds, logprobs, finish checks, built-in custom logit processors, Gumbel text watermarking and its detector |
-| `sglang-model` | `model_executor/model_runner.py`, `models/llama.py`, `models/qwen2.py` | Llama / Mistral / Qwen2 on Candle (CPU; CUDA behind the `cuda` feature, untested), KV read and written through scheduler slots, ragged extend / decode / mixed batches, safetensors loading, batch-invariant mode (`--enable-deterministic-inference`) |
+| `sglang-model` | `model_executor/model_runner.py`, `models/` | Llama, Mistral, Qwen2/3, Gemma 1/2/3, Phi-3, Mixtral and Qwen2/3-MoE on Candle (CPU; CUDA behind the `cuda` feature, untested), KV read and written through scheduler slots, ragged extend / decode / mixed batches, safetensors loading, batch-invariant mode (`--enable-deterministic-inference`) |
 | `sglang-engine` | `managers/scheduler.py` event loops, `tp_worker.py`, `speculative/ngram_*`, `entrypoints/engine.py` | the loop that ties it together: scheduling, forward, sampling with penalties and grammar masks, detokenizing with stop strings, overlap scheduling on a runner thread, n-gram speculative decoding, abort |
 | `sglang-grammar` | `srt/constrained/` | structured output: regex, JSON schema, `json_object`, choices (own DFA backend), EBNF and structural tags (llguidance), rollback, jump-forward |
 | `sglang-function-call` | `srt/function_call/` | tool-call parsers for 45 of SGLang's 52 `--tool-call-parser` formats (Qwen / Hermes, Llama 3, Mistral, DeepSeek V3 to V4.1, Kimi K2 and K3, GLM-4.5 and 4.7, Qwen3-Coder, MiniMax, Gemma 4 and more), streamed as name and argument deltas |
@@ -25,7 +25,7 @@ policy logic, where Rust's ownership model fits well and no GPU is needed:
 # A tiny random model and a test tokenizer, to try the API with no download:
 cargo run --release -p sglang-server -- --load-format dummy --port 30000
 
-# A Llama / Mistral / Qwen2 checkpoint in Hugging Face format (CPU):
+# A Llama / Mistral / Qwen / Gemma / Phi-3 / Mixtral checkpoint in Hugging Face format (CPU):
 cargo run --release -p sglang-server -- --model-path /path/to/Qwen2.5-0.5B-Instruct
 
 curl localhost:30000/v1/chat/completions -H 'content-type: application/json' \

@@ -400,6 +400,29 @@ on scattered slots, prefix reuse across requests and mixed batches all
 give the same logits as one full prefill (within 1e-4), and that a
 safetensors save and load round trip gives the same model.
 
+Other decoder families share the same loop. `ModelConfig::family()`
+reads `architectures` and switches the parts that differ in Hugging
+Face's code: Qwen3 and Gemma 3 normalize q and k per head before rope;
+Gemma scales embeddings by sqrt(hidden), stores norm weights as w with
+the layer computing (1 + w), uses GeLU-tanh and ties the LM head; Gemma 2
+and 3 add norms after attention and after the MLP, scale attention by
+`query_pre_attn_scalar`, and Gemma 2 soft-caps attention and final
+logits. Sliding windows are per layer (`ModelConfig::layer_window`):
+Mistral every layer, Qwen from `max_window_layers` up when
+`use_sliding_window`, Gemma 2 every other layer, Gemma 3 all but every
+sixth with a separate local rope table, or `layer_types` when the config
+has it. A windowed layer still writes all KV; the mask limits what it
+reads. Phi-3's fused `qkv_proj` and `gate_up_proj` are split at load.
+MoE layers (Mixtral, Qwen2-MoE, Qwen3-MoE) route each token to the top-k
+experts by softmax, optionally renormalize, and run each expert once on
+its tokens with `index_select` / `index_add`; Qwen2-MoE adds a shared
+expert scaled by sigmoid of its gate. `tools/reference/hf_forward.py` is
+a separate NumPy implementation written from the Hugging Face modeling
+files; `tests/data/` holds its logits for one seeded model per family,
+and `families_match_the_reference_forward` checks full and chunked
+prefill against them within 2e-3 (a broken window mask, softcap or MoE
+renormalization moves them by 0.04 to 1.4).
+
 `--enable-deterministic-inference` makes the output independent of
 batching and chunking (SGLang does this with batch-invariant kernels).
 Here `Llama::set_deterministic` runs every projection and the LM head one

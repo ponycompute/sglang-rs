@@ -76,7 +76,8 @@ tests use small randomly initialised models.
 |---|---|---|---|
 | Model runner (ragged extend / decode / mixed batches over scheduler slots) | `model_executor/model_runner.py` | `crates/model` | done (CPU) |
 | Llama-family models (Llama, Mistral, Qwen2, grouped-query attention, tied embeddings) | `models/llama.py`, `models/qwen2.py` | `crates/model/src/llama.rs` | done (CPU) |
-| Other architectures (DeepSeek, Gemma, MoE...) | `models/` | | not started |
+| Qwen3, Gemma 1/2/3, Phi-3, Mixtral, Qwen2-MoE, Qwen3-MoE | `models/qwen3.py`, `gemma*.py`, `phi3.py`, `mixtral.py`, `qwen2_moe.py`, `qwen3_moe.py` | `crates/model/src/llama.rs` with `ModelConfig::family()`: q/k norm, Gemma's scaled embeddings, (1+w) norms, GeLU-tanh, sandwich norms, `query_pre_attn_scalar`, attention and final logit soft-capping, sliding-window layers (Mistral, Qwen `max_window_layers`, Gemma 2 alternating, Gemma 3 pattern with its local rope base, `layer_types`), fused Phi-3 projections, top-k MoE with optional renormalization and Qwen2-MoE's gated shared expert, `mlp_only_layers` / `decoder_sparse_step`; rope scaling `linear` and `llama3`. Each family checked against an independent NumPy forward pass (`tools/reference/hf_forward.py`). Not ported: `yarn`, `dynamic`, `longrope` rope scaling (refused at load), expert parallelism and fused MoE kernels, Gemma 3 vision tower | done (CPU) |
+| Other architectures (DeepSeek MLA, Llama 4, GLM, multimodal models...) | `models/` | | not started |
 | Candle CUDA backend | | `crates/model`, feature `cuda` | needs GPU (builds behind the flag, untested) |
 | Attention backends (FlashInfer, FA3, Triton, ...) | `layers/attention/` | | needs GPU |
 | CUDA graphs | `model_executor/cuda_graph_runner.py` | | needs GPU |

@@ -4,7 +4,7 @@ use std::path::Path;
 use candle_core::{DType, Device, Module, Result, Tensor};
 use candle_nn::{Embedding, Linear, VarBuilder};
 
-use crate::{KvPool, ModelConfig};
+use crate::{Family, KvPool, ModelConfig};
 
 /// One sequence's slice of a forward pass (SGLang's ragged batch: every
 /// row's new tokens go through the projections together, attention runs
@@ -37,20 +37,55 @@ pub enum Logits {
     HiddenAll,
 }
 
+/// A SwiGLU / GeGLU feed-forward block.
+struct Ffn {
+    gate: Linear,
+    up: Linear,
+    down: Linear,
+}
+
+/// A mixture-of-experts block (Mixtral's `block_sparse_moe`, Qwen MoE's
+/// `mlp`): a router picks `top_k` experts per token.
+struct Moe {
+    router: Linear,
+    experts: Vec<Ffn>,
+    top_k: usize,
+    /// Renormalize the top-k routing weights to sum to one.
+    norm_topk: bool,
+    /// Qwen2-MoE's shared expert and its sigmoid gate.
+    shared: Option<(Ffn, Linear)>,
+}
+
+enum Mlp {
+    Dense(Ffn),
+    Moe(Moe),
+}
+
 struct Layer {
     q: Linear,
     k: Linear,
     v: Linear,
     o: Linear,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+    /// Per-head RMSNorm on q and k (Qwen3, Gemma 3).
+    q_norm: Option<Tensor>,
+    k_norm: Option<Tensor>,
+    mlp: Mlp,
     input_norm: Tensor,
+    /// `post_attention_layernorm`: before the MLP, or (Gemma 2/3) on the
+    /// attention output.
     post_norm: Tensor,
+    /// Gemma 2/3: `pre_feedforward_layernorm`, `post_feedforward_layernorm`.
+    pre_ff_norm: Option<Tensor>,
+    post_ff_norm: Option<Tensor>,
+    /// Sliding-window width, if this layer has one.
+    window: Option<usize>,
+    /// Use the local rotary table (Gemma 3 sliding layers).
+    local_rope: bool,
 }
 
-/// A Llama-family decoder (Llama, Mistral, Qwen2) that reads and writes KV
-/// through the scheduler's slot indices.
+/// A decoder-only transformer (Llama, Mistral, Qwen2/3, Gemma 1/2/3,
+/// Phi-3, Mixtral, Qwen2/3-MoE) that reads and writes KV through the
+/// scheduler's slot indices.
 pub struct Llama {
     cfg: ModelConfig,
     device: Device,
@@ -60,6 +95,8 @@ pub struct Llama {
     lm_head: Linear,
     cos: Tensor,
     sin: Tensor,
+    /// Gemma 3's local rotary table.
+    local_rope: Option<(Tensor, Tensor)>,
     /// Batch-invariant mode: every matmul runs one row at a time and each
     /// query attends to exactly its causal prefix, so a token's logits do
     /// not depend on what else is in the batch or how the prompt was
@@ -78,11 +115,36 @@ fn linear(vb: &VarBuilder, name: &str, inp: usize, out: usize, bias: bool) -> Re
     Ok(Linear::new(w, b))
 }
 
+fn ffn(vb: &VarBuilder, names: [&str; 3], h: usize, inter: usize) -> Result<Ffn> {
+    Ok(Ffn {
+        gate: linear(vb, names[0], h, inter, false)?,
+        up: linear(vb, names[1], h, inter, false)?,
+        down: linear(vb, names[2], inter, h, false)?,
+    })
+}
+
+/// An RMSNorm weight; Gemma stores `w` for a scale of `1 + w`.
+fn norm(vb: &VarBuilder, name: &str, n: usize, gemma: bool) -> Result<Tensor> {
+    let w = vb.get(n, name)?;
+    if gemma {
+        w.affine(1.0, 1.0)
+    } else {
+        Ok(w)
+    }
+}
+
+/// Slices rows `[from, from + n)` of a fused `[out, in]` weight.
+fn rows_of(w: &Tensor, from: usize, n: usize) -> Result<Linear> {
+    Ok(Linear::new(w.narrow(0, from, n)?.contiguous()?, None))
+}
+
 impl Llama {
     /// Loads Hugging Face weight names (`model.layers.N.self_attn.q_proj`...).
     pub fn load(vb: VarBuilder, cfg: &ModelConfig) -> Result<Self> {
         let (h, d) = (cfg.hidden_size, cfg.head_dim());
         let (nh, nkv) = (cfg.num_attention_heads, cfg.num_kv_heads());
+        let fam = cfg.family();
+        let gemma = cfg.is_gemma();
         let bias = cfg.qkv_bias();
         let m = vb.pp("model");
         let embed_w = m.get((cfg.vocab_size, h), "embed_tokens.weight")?;
@@ -90,36 +152,137 @@ impl Llama {
         for i in 0..cfg.num_hidden_layers {
             let l = m.pp(format!("layers.{i}"));
             let a = l.pp("self_attn");
-            let mlp = l.pp("mlp");
+            let (q, k, v) = if fam == Family::Phi3 {
+                let w = a.get(((nh + 2 * nkv) * d, h), "qkv_proj.weight")?;
+                (
+                    rows_of(&w, 0, nh * d)?,
+                    rows_of(&w, nh * d, nkv * d)?,
+                    rows_of(&w, (nh + nkv) * d, nkv * d)?,
+                )
+            } else {
+                (
+                    linear(&a, "q_proj", h, nh * d, bias)?,
+                    linear(&a, "k_proj", h, nkv * d, bias)?,
+                    linear(&a, "v_proj", h, nkv * d, bias)?,
+                )
+            };
+            let (q_norm, k_norm) = if cfg.qk_norm() {
+                (
+                    Some(norm(&a, "q_norm.weight", d, gemma)?),
+                    Some(norm(&a, "k_norm.weight", d, gemma)?),
+                )
+            } else {
+                (None, None)
+            };
+            let mlp = if cfg.is_moe_layer(i) {
+                let n = cfg.num_experts.unwrap_or(0);
+                let top_k = cfg.num_experts_per_tok.unwrap_or(2);
+                if fam == Family::Mixtral {
+                    let b = l.pp("block_sparse_moe");
+                    Mlp::Moe(Moe {
+                        router: linear(&b, "gate", h, n, false)?,
+                        experts: (0..n)
+                            .map(|j| {
+                                ffn(
+                                    &b.pp(format!("experts.{j}")),
+                                    ["w1", "w3", "w2"],
+                                    h,
+                                    cfg.intermediate_size,
+                                )
+                            })
+                            .collect::<Result<_>>()?,
+                        top_k,
+                        norm_topk: true,
+                        shared: None,
+                    })
+                } else {
+                    let b = l.pp("mlp");
+                    let inter = cfg.moe_intermediate_size.unwrap_or(cfg.intermediate_size);
+                    let names = ["gate_proj", "up_proj", "down_proj"];
+                    let shared = match cfg.shared_expert_intermediate_size {
+                        Some(si) if si > 0 && fam == Family::Qwen2Moe => Some((
+                            ffn(&b.pp("shared_expert"), names, h, si)?,
+                            linear(&b, "shared_expert_gate", h, 1, false)?,
+                        )),
+                        _ => None,
+                    };
+                    Mlp::Moe(Moe {
+                        router: linear(&b, "gate", h, n, false)?,
+                        experts: (0..n)
+                            .map(|j| ffn(&b.pp(format!("experts.{j}")), names, h, inter))
+                            .collect::<Result<_>>()?,
+                        top_k,
+                        norm_topk: cfg.norm_topk_prob.unwrap_or(fam == Family::Qwen3Moe),
+                        shared,
+                    })
+                }
+            } else if fam == Family::Phi3 {
+                let mlp = l.pp("mlp");
+                let inter = cfg.intermediate_size;
+                let w = mlp.get((2 * inter, h), "gate_up_proj.weight")?;
+                Mlp::Dense(Ffn {
+                    gate: rows_of(&w, 0, inter)?,
+                    up: rows_of(&w, inter, inter)?,
+                    down: linear(&mlp, "down_proj", inter, h, false)?,
+                })
+            } else {
+                Mlp::Dense(ffn(
+                    &l.pp("mlp"),
+                    ["gate_proj", "up_proj", "down_proj"],
+                    h,
+                    cfg.intermediate_size,
+                )?)
+            };
+            let sandwich = cfg.sandwich_norms();
             layers.push(Layer {
-                q: linear(&a, "q_proj", h, nh * d, bias)?,
-                k: linear(&a, "k_proj", h, nkv * d, bias)?,
-                v: linear(&a, "v_proj", h, nkv * d, bias)?,
+                q,
+                k,
+                v,
                 o: linear(&a, "o_proj", nh * d, h, false)?,
-                gate: linear(&mlp, "gate_proj", h, cfg.intermediate_size, false)?,
-                up: linear(&mlp, "up_proj", h, cfg.intermediate_size, false)?,
-                down: linear(&mlp, "down_proj", cfg.intermediate_size, h, false)?,
-                input_norm: l.get(h, "input_layernorm.weight")?,
-                post_norm: l.get(h, "post_attention_layernorm.weight")?,
+                q_norm,
+                k_norm,
+                mlp,
+                input_norm: norm(&l, "input_layernorm.weight", h, gemma)?,
+                post_norm: norm(&l, "post_attention_layernorm.weight", h, gemma)?,
+                pre_ff_norm: sandwich
+                    .then(|| norm(&l, "pre_feedforward_layernorm.weight", h, gemma))
+                    .transpose()?,
+                post_ff_norm: sandwich
+                    .then(|| norm(&l, "post_feedforward_layernorm.weight", h, gemma))
+                    .transpose()?,
+                window: cfg.layer_window(i),
+                local_rope: cfg.local_rope(i),
             });
         }
-        let norm = m.get(h, "norm.weight")?;
-        let lm_head = if cfg.tie_word_embeddings {
+        let norm_w = norm(&m, "norm.weight", h, gemma)?;
+        let lm_head = if cfg.tie_word_embeddings || (gemma && !vb.contains_tensor("lm_head.weight"))
+        {
             Linear::new(embed_w.clone(), None)
         } else {
             linear(&vb, "lm_head", h, cfg.vocab_size, false)?
         };
         let device = vb.device().clone();
-        let (cos, sin) = rope_tables(cfg, &device)?;
+        let (cos, sin) = rope_tables(cfg, cfg.rope_theta, cfg.rope_scaling.as_ref(), &device)?;
+        let local_rope = if fam == Family::Gemma3 {
+            Some(rope_tables(
+                cfg,
+                cfg.rope_local_base_freq.unwrap_or(10000.0),
+                None,
+                &device,
+            )?)
+        } else {
+            None
+        };
         Ok(Llama {
             cfg: cfg.clone(),
             device,
             embed: Embedding::new(embed_w, h),
             layers,
-            norm,
+            norm: norm_w,
             lm_head,
             cos,
             sin,
+            local_rope,
             deterministic: false,
         })
     }
@@ -143,6 +306,67 @@ impl Llama {
             .map(|i| l.forward(&x.narrow(0, i, 1)?))
             .collect::<Result<Vec<_>>>()?;
         Tensor::cat(&rows, 0)
+    }
+
+    /// A feed-forward block on `[T, hidden]`.
+    fn ffn(&self, f: &Ffn, x: &Tensor, gelu: bool) -> Result<Tensor> {
+        let g = self.lin(&f.gate, x)?;
+        let g = if gelu {
+            g.gelu()?
+        } else {
+            candle_nn::ops::silu(&g)?
+        };
+        self.lin(&f.down, &(g * self.lin(&f.up, x)?)?)
+    }
+
+    fn mlp(&self, m: &Mlp, x: &Tensor, gelu: bool) -> Result<Tensor> {
+        match m {
+            Mlp::Dense(f) => self.ffn(f, x, gelu),
+            Mlp::Moe(moe) => self.moe(moe, x, gelu),
+        }
+    }
+
+    /// Top-k routing: softmax over the router logits, keep the `top_k`
+    /// largest (renormalized when `norm_topk`), and sum the chosen
+    /// experts' outputs with those weights. Tokens are grouped per expert,
+    /// as SGLang's fused MoE does.
+    fn moe(&self, moe: &Moe, x: &Tensor, gelu: bool) -> Result<Tensor> {
+        let logits = self.lin(&moe.router, x)?.to_vec2::<f32>()?;
+        let ne = moe.experts.len();
+        let mut per_expert: Vec<(Vec<u32>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); ne];
+        for (ti, row) in logits.iter().enumerate() {
+            let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let e: Vec<f32> = row.iter().map(|l| (l - m).exp()).collect();
+            let z: f32 = e.iter().sum();
+            let mut idx: Vec<usize> = (0..ne).collect();
+            idx.sort_by(|&a, &b| e[b].total_cmp(&e[a]).then(a.cmp(&b)));
+            idx.truncate(moe.top_k.min(ne));
+            let sel: f32 = idx.iter().map(|&i| e[i] / z).sum();
+            for &i in &idx {
+                let mut w = e[i] / z;
+                if moe.norm_topk {
+                    w /= sel;
+                }
+                per_expert[i].0.push(ti as u32);
+                per_expert[i].1.push(w);
+            }
+        }
+        let mut out = x.zeros_like()?;
+        for (ei, (toks, ws)) in per_expert.into_iter().enumerate() {
+            if toks.is_empty() {
+                continue;
+            }
+            let n = toks.len();
+            let idx = Tensor::from_vec(toks, n, &self.device)?;
+            let y = self.ffn(&moe.experts[ei], &x.index_select(&idx, 0)?, gelu)?;
+            let w = Tensor::from_vec(ws, (n, 1), &self.device)?;
+            out = out.index_add(&idx, &y.broadcast_mul(&w)?, 0)?;
+        }
+        if let Some((shared, gate)) = &moe.shared {
+            let g = candle_nn::ops::sigmoid(&self.lin(gate, x)?)?;
+            out = (out + self.ffn(shared, x, gelu)?.broadcast_mul(&g)?)?;
+        }
+        Ok(out)
     }
 
     /// Loads `config.json` and `*.safetensors` from a model directory.
@@ -199,32 +423,86 @@ impl Llama {
             cfg.num_kv_heads(),
             cfg.intermediate_size,
         );
+        let fam = cfg.family();
         let mut w = HashMap::new();
         let mut put = |name: String, shape: Vec<usize>, data: Vec<f32>| -> Result<()> {
             w.insert(name, Tensor::from_vec(data, shape, device)?);
             Ok(())
         };
+        // Norm weights: all ones for the Llama family (as before), and
+        // random around the identity for the others, so a wrong norm
+        // formula shows up in tests.
+        let llama = fam == Family::Llama;
+        let gemma = cfg.is_gemma();
+        let norm_w = |n: usize, normal: &mut dyn FnMut(usize, f32) -> Vec<f32>| -> Vec<f32> {
+            if llama {
+                vec![1.0; n]
+            } else {
+                let base = if gemma { 0.0 } else { 1.0 };
+                normal(n, 0.1).into_iter().map(|x| x + base).collect()
+            }
+        };
         put(
             "model.embed_tokens.weight".into(),
             vec![cfg.vocab_size, h],
-            normal(cfg.vocab_size * h, 1.0),
+            normal(cfg.vocab_size * h, if gemma { 0.1 } else { 1.0 }),
         )?;
+        let s = (1.0 / h as f32).sqrt();
         for i in 0..cfg.num_hidden_layers {
             let p = format!("model.layers.{i}");
-            let s = (1.0 / h as f32).sqrt();
-            for (name, out, inp) in [
-                ("self_attn.q_proj", nh * d, h),
-                ("self_attn.k_proj", nkv * d, h),
-                ("self_attn.v_proj", nkv * d, h),
-                ("self_attn.o_proj", h, nh * d),
-                ("mlp.gate_proj", inter, h),
-                ("mlp.up_proj", inter, h),
-                ("mlp.down_proj", h, inter),
-            ] {
+            let mut mats: Vec<(String, usize, usize)> = Vec::new();
+            if fam == Family::Phi3 {
+                mats.push(("self_attn.qkv_proj".into(), (nh + 2 * nkv) * d, h));
+            } else {
+                mats.push(("self_attn.q_proj".into(), nh * d, h));
+                mats.push(("self_attn.k_proj".into(), nkv * d, h));
+                mats.push(("self_attn.v_proj".into(), nkv * d, h));
+            }
+            mats.push(("self_attn.o_proj".into(), h, nh * d));
+            if cfg.is_moe_layer(i) {
+                let n = cfg.num_experts.unwrap_or(0);
+                if fam == Family::Mixtral {
+                    mats.push(("block_sparse_moe.gate".into(), n, h));
+                    for j in 0..n {
+                        let e = format!("block_sparse_moe.experts.{j}");
+                        mats.push((format!("{e}.w1"), inter, h));
+                        mats.push((format!("{e}.w3"), inter, h));
+                        mats.push((format!("{e}.w2"), h, inter));
+                    }
+                } else {
+                    let mi = cfg.moe_intermediate_size.unwrap_or(inter);
+                    mats.push(("mlp.gate".into(), n, h));
+                    for j in 0..n {
+                        let e = format!("mlp.experts.{j}");
+                        mats.push((format!("{e}.gate_proj"), mi, h));
+                        mats.push((format!("{e}.up_proj"), mi, h));
+                        mats.push((format!("{e}.down_proj"), h, mi));
+                    }
+                    if let Some(si) = cfg
+                        .shared_expert_intermediate_size
+                        .filter(|_| fam == Family::Qwen2Moe)
+                    {
+                        mats.push(("mlp.shared_expert.gate_proj".into(), si, h));
+                        mats.push(("mlp.shared_expert.up_proj".into(), si, h));
+                        mats.push(("mlp.shared_expert.down_proj".into(), h, si));
+                        mats.push(("mlp.shared_expert_gate".into(), 1, h));
+                    }
+                }
+            } else if fam == Family::Phi3 {
+                mats.push(("mlp.gate_up_proj".into(), 2 * inter, h));
+                mats.push(("mlp.down_proj".into(), h, inter));
+            } else {
+                mats.push(("mlp.gate_proj".into(), inter, h));
+                mats.push(("mlp.up_proj".into(), inter, h));
+                mats.push(("mlp.down_proj".into(), h, inter));
+            }
+            for (name, out, inp) in mats {
+                // Routers get a larger scale so routing is not uniform.
+                let scale = if name.ends_with(".gate") { 1.0 } else { s };
                 put(
                     format!("{p}.{name}.weight"),
                     vec![out, inp],
-                    normal(out * inp, s),
+                    normal(out * inp, scale),
                 )?;
             }
             if cfg.qkv_bias() {
@@ -236,15 +514,24 @@ impl Llama {
                     )?;
                 }
             }
-            put(format!("{p}.input_layernorm.weight"), vec![h], vec![1.0; h])?;
-            put(
-                format!("{p}.post_attention_layernorm.weight"),
-                vec![h],
-                vec![1.0; h],
-            )?;
+            if cfg.qk_norm() {
+                for name in ["q_norm", "k_norm"] {
+                    let v = norm_w(d, &mut normal);
+                    put(format!("{p}.self_attn.{name}.weight"), vec![d], v)?;
+                }
+            }
+            let mut norms = vec!["input_layernorm", "post_attention_layernorm"];
+            if cfg.sandwich_norms() {
+                norms.extend(["pre_feedforward_layernorm", "post_feedforward_layernorm"]);
+            }
+            for name in norms {
+                let v = norm_w(h, &mut normal);
+                put(format!("{p}.{name}.weight"), vec![h], v)?;
+            }
         }
-        put("model.norm.weight".into(), vec![h], vec![1.0; h])?;
-        if !cfg.tie_word_embeddings {
+        let v = norm_w(h, &mut normal);
+        put("model.norm.weight".into(), vec![h], v)?;
+        if !cfg.tie_word_embeddings && !gemma {
             put(
                 "lm_head.weight".into(),
                 vec![cfg.vocab_size, h],
@@ -299,27 +586,46 @@ impl Llama {
         let pos = Tensor::from_vec(positions, total, &self.device)?;
         let cos = self.cos.index_select(&pos, 0)?;
         let sin = self.sin.index_select(&pos, 0)?;
+        let local = match &self.local_rope {
+            Some((c, s)) => Some((c.index_select(&pos, 0)?, s.index_select(&pos, 0)?)),
+            None => None,
+        };
         let eps = cfg.rms_norm_eps as f32;
-        let scale = 1.0 / (d as f64).sqrt();
+        let scale = cfg.attn_scale();
+        let softcap = cfg.attn_logit_softcapping;
+        let gelu = cfg.gelu();
 
         let mut h = self.embed.forward(&ids)?;
+        if cfg.is_gemma() {
+            h = (h * (cfg.hidden_size as f64).sqrt())?;
+        }
         for (li, layer) in self.layers.iter().enumerate() {
             let x = candle_nn::ops::rms_norm(&h, &layer.input_norm, eps)?;
-            let rope = |t: Tensor, heads: usize| -> Result<Tensor> {
+            let (cos, sin) = match (&local, layer.local_rope) {
+                (Some((c, s)), true) => (c, s),
+                _ => (&cos, &sin),
+            };
+            let rope = |t: Tensor, heads: usize, qk_norm: Option<&Tensor>| -> Result<Tensor> {
                 // [T, heads*d] -> [1, heads, T, d] for rope, then back.
-                let t = t
-                    .reshape((total, heads, d))?
-                    .transpose(0, 1)?
-                    .unsqueeze(0)?
-                    .contiguous()?;
-                let t = candle_nn::rotary_emb::rope(&t, &cos, &sin)?;
+                let mut t = t.reshape((total, heads, d))?;
+                if let Some(w) = qk_norm {
+                    t = candle_nn::ops::rms_norm(&t.contiguous()?, w, eps)?;
+                }
+                let t = t.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
+                let t = candle_nn::rotary_emb::rope(&t, cos, sin)?;
                 t.squeeze(0)?.transpose(0, 1)?.reshape((total, heads * d))
             };
-            let q = rope(self.lin(&layer.q, &x)?, nh)?;
-            let k = rope(self.lin(&layer.k, &x)?, nkv)?;
+            let q = rope(self.lin(&layer.q, &x)?, nh, layer.q_norm.as_ref())?;
+            let k = rope(self.lin(&layer.k, &x)?, nkv, layer.k_norm.as_ref())?;
             let v = self.lin(&layer.v, &x)?;
             let k_host = k.to_vec2::<f32>()?;
             let v_host = v.to_vec2::<f32>()?;
+            let soft = |t: Tensor| -> Result<Tensor> {
+                match softcap {
+                    Some(c) => (t / c)?.tanh()? * c,
+                    None => Ok(t),
+                }
+            };
 
             let mut outs = Vec::with_capacity(rows.len());
             let mut off = 0;
@@ -351,25 +657,30 @@ impl Llama {
                     .transpose(0, 1)?
                     .contiguous()?; // [nh, n, d]
                 if self.deterministic {
-                    // One query at a time over exactly its causal prefix.
+                    // One query at a time over exactly its causal prefix
+                    // (or window).
                     let mut rows_out = Vec::with_capacity(n);
                     for i in 0..n {
                         let upto = r.start + i + 1;
+                        let lo = layer.window.map_or(0, |w| upto.saturating_sub(w));
                         let qi = qr.narrow(1, i, 1)?.contiguous()?; // [nh, 1, d]
-                        let ki = kr.narrow(1, 0, upto)?.transpose(1, 2)?.contiguous()?;
-                        let vi = vr.narrow(1, 0, upto)?.contiguous()?;
-                        let p = candle_nn::ops::softmax_last_dim(&(qi.matmul(&ki)? * scale)?)?;
+                        let ki = kr.narrow(1, lo, upto - lo)?.transpose(1, 2)?.contiguous()?;
+                        let vi = vr.narrow(1, lo, upto - lo)?.contiguous()?;
+                        let p =
+                            candle_nn::ops::softmax_last_dim(&soft((qi.matmul(&ki)? * scale)?)?)?;
                         rows_out.push(p.matmul(&vi)?.transpose(0, 1)?.reshape((1, nh * d))?);
                     }
                     outs.push(Tensor::cat(&rows_out, 0)?);
                     off += n;
                     continue;
                 }
-                let scores = (qr.matmul(&kr.transpose(1, 2)?.contiguous()?)? * scale)?; // [nh, n, len]
+                let scores = soft((qr.matmul(&kr.transpose(1, 2)?.contiguous()?)? * scale)?)?; // [nh, n, len]
+                let window = layer.window;
                 let mask: Vec<f32> = (0..n)
                     .flat_map(|i| {
+                        let qp = r.start + i;
                         (0..len).map(move |j| {
-                            if j <= r.start + i {
+                            if j <= qp && window.is_none_or(|w| qp - j < w) {
                                 0.0
                             } else {
                                 f32::NEG_INFINITY
@@ -384,13 +695,20 @@ impl Llama {
                 off += n;
             }
             let attn = Tensor::cat(&outs, 0)?;
-            h = (h + self.lin(&layer.o, &attn)?)?;
-            let x = candle_nn::ops::rms_norm(&h, &layer.post_norm, eps)?;
-            let mlp = self.lin(
-                &layer.down,
-                &(candle_nn::ops::silu(&self.lin(&layer.gate, &x)?)? * self.lin(&layer.up, &x)?)?,
-            )?;
-            h = (h + mlp)?;
+            let attn = self.lin(&layer.o, &attn)?;
+            let x = if let (Some(pre), Some(post)) = (&layer.pre_ff_norm, &layer.post_ff_norm) {
+                // Gemma 2/3: norm the attention output, then norm before
+                // and after the MLP.
+                h = (h + candle_nn::ops::rms_norm(&attn, &layer.post_norm, eps)?)?;
+                let x = candle_nn::ops::rms_norm(&h, pre, eps)?;
+                let y = self.mlp(&layer.mlp, &x, gelu)?;
+                h = (h + candle_nn::ops::rms_norm(&y, post, eps)?)?;
+                continue;
+            } else {
+                h = (h + attn)?;
+                candle_nn::ops::rms_norm(&h, &layer.post_norm, eps)?
+            };
+            h = (h + self.mlp(&layer.mlp, &x, gelu)?)?;
         }
         let h = candle_nn::ops::rms_norm(&h, &self.norm, eps)?;
 
@@ -408,10 +726,14 @@ impl Llama {
             out.push(match take {
                 None => Vec::new(),
                 Some((s, k)) if hidden => h.narrow(0, s, k)?.flatten_all()?.to_vec1::<f32>()?,
-                Some((s, k)) => self
-                    .lin(&self.lm_head, &h.narrow(0, s, k)?)?
-                    .flatten_all()?
-                    .to_vec1::<f32>()?,
+                Some((s, k)) => {
+                    let l = self.lin(&self.lm_head, &h.narrow(0, s, k)?)?;
+                    let l = match cfg.final_logit_softcapping {
+                        Some(c) => ((l / c)?.tanh()? * c)?,
+                        None => l,
+                    };
+                    l.flatten_all()?.to_vec1::<f32>()?
+                }
             });
             off += n;
         }
@@ -420,12 +742,52 @@ impl Llama {
 }
 
 /// cos/sin tables `[max_positions, head_dim / 2]` for the non-interleaved
-/// (Hugging Face Llama) rotary embedding.
-fn rope_tables(cfg: &ModelConfig, device: &Device) -> Result<(Tensor, Tensor)> {
+/// (Hugging Face Llama) rotary embedding, with `linear` or `llama3`
+/// `rope_scaling`.
+fn rope_tables(
+    cfg: &ModelConfig,
+    theta: f64,
+    scaling: Option<&serde_json::Value>,
+    device: &Device,
+) -> Result<(Tensor, Tensor)> {
     let d = cfg.head_dim();
-    let inv: Vec<f32> = (0..d / 2)
-        .map(|i| 1.0 / cfg.rope_theta.powf(2.0 * i as f64 / d as f64) as f32)
+    let mut inv: Vec<f64> = (0..d / 2)
+        .map(|i| 1.0 / theta.powf(2.0 * i as f64 / d as f64))
         .collect();
+    if let Some(sc) = scaling.filter(|v| !v.is_null()) {
+        let kind = sc
+            .get("rope_type")
+            .or_else(|| sc.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+        let f = |k: &str, default: f64| sc.get(k).and_then(|v| v.as_f64()).unwrap_or(default);
+        let factor = f("factor", 1.0);
+        match kind {
+            "default" => {}
+            "linear" => inv.iter_mut().for_each(|x| *x /= factor),
+            "llama3" => {
+                let (lo, hi) = (f("low_freq_factor", 1.0), f("high_freq_factor", 4.0));
+                let old = f("original_max_position_embeddings", 8192.0);
+                let (lo_wl, hi_wl) = (old / lo, old / hi);
+                for x in inv.iter_mut() {
+                    let wl = 2.0 * std::f64::consts::PI / *x;
+                    if wl < hi_wl {
+                    } else if wl > lo_wl {
+                        *x /= factor;
+                    } else {
+                        let smooth = (old / wl - lo) / (hi - lo);
+                        *x = (1.0 - smooth) * *x / factor + smooth * *x;
+                    }
+                }
+            }
+            other => {
+                return Err(candle_core::Error::Msg(format!(
+                    "rope_scaling type {other:?} is not supported (linear and llama3 are)"
+                )))
+            }
+        }
+    }
+    let inv: Vec<f32> = inv.into_iter().map(|x| x as f32).collect();
     let n = cfg.max_position_embeddings;
     let inv = Tensor::from_vec(inv, (1, d / 2), device)?;
     let t = Tensor::arange(0u32, n as u32, device)?

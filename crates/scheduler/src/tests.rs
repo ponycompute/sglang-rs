@@ -21,6 +21,7 @@ fn sched_chunked(
         max_running_requests: None,
         priority: None,
         enable_mixed_chunk: false,
+        speculative_num_draft_tokens: 0,
     })
 }
 
@@ -399,6 +400,7 @@ fn sched_ratio(kv: usize, max_prefill: usize) -> Scheduler {
         max_running_requests: None,
         priority: None,
         enable_mixed_chunk: false,
+        speculative_num_draft_tokens: 0,
     })
 }
 
@@ -806,4 +808,102 @@ fn request_larger_than_the_pool_is_rejected() {
         .try_add_request(Request::new(2, prompt(1, 0, 80), 20, 0))
         .is_ok());
     assert_eq!(s.num_waiting(), 1);
+}
+
+#[test]
+fn rows_carry_tokens_positions_and_slots() {
+    let mut s = Scheduler::new(SchedulerConfig {
+        new_token_ratio: None,
+        chunked_prefill_size: Some(8),
+        ..SchedulerConfig::new(1000, 1000)
+    });
+    let p = prompt(1, 0, 12);
+    s.add_request(Request::new(1, p.clone(), 3, 0));
+    let f = s.schedule().unwrap();
+    assert_eq!(f.extend_rows.len(), 1);
+    let row = &f.extend_rows[0];
+    assert_eq!(
+        (row.start, row.tokens.as_slice(), row.sample),
+        (0, &p[..8], false)
+    );
+    assert_eq!(row.kv_indices.len(), 8);
+
+    let f = s.schedule().unwrap();
+    let row = &f.extend_rows[0];
+    assert_eq!(
+        (row.start, row.tokens.as_slice(), row.sample),
+        (8, &p[8..], true)
+    );
+    assert_eq!(row.kv_indices.len(), 12);
+    s.on_decode_token(1, 77).unwrap();
+
+    let f = s.schedule().unwrap();
+    assert_eq!(f.mode, ForwardMode::Decode);
+    let row = &f.decode_rows[0];
+    assert_eq!((row.position, row.input), (12, Some(77)));
+    assert_eq!(row.kv_indices.len(), 13);
+    assert_eq!(
+        &row.kv_indices[..12],
+        s.kv_indices(1).unwrap().get(..12).unwrap()
+    );
+}
+
+#[test]
+fn speculative_rows_take_draft_slots_and_verify_frees_rejects() {
+    let mut s = Scheduler::new(SchedulerConfig {
+        new_token_ratio: None,
+        speculative_num_draft_tokens: 3,
+        ..SchedulerConfig::new(1000, 1000)
+    });
+    s.add_request(Request::new(1, prompt(1, 0, 10), 20, 0));
+    s.schedule().unwrap();
+    s.on_decode_token(1, 5).unwrap();
+
+    let f = s.schedule().unwrap();
+    let row = &f.decode_rows[0];
+    assert_eq!((row.position, row.input), (10, Some(5)));
+    assert_eq!(row.kv_indices.len(), 14);
+    let free_before = s.pool.available();
+    // Two drafts accepted, then the bonus token: one draft slot rejected.
+    s.on_verify(1, &[6, 7, 8]).unwrap();
+    assert_eq!(s.pool.available(), free_before + 1);
+    let r = s.running(1).unwrap();
+    assert_eq!(r.kv_indices.len(), r.committed_kv_len());
+    assert_eq!(r.output_ids, vec![5, 6, 7, 8]);
+
+    let f = s.schedule().unwrap();
+    assert_eq!(f.decode_rows[0].position, 13);
+    s.on_verify(1, &[9]).unwrap();
+    s.finish(1).unwrap();
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn overlap_schedules_ahead_with_future_tokens() {
+    let mut s = Scheduler::new(SchedulerConfig {
+        new_token_ratio: None,
+        ..SchedulerConfig::new(1000, 1000)
+    });
+    s.add_request(Request::new(1, prompt(1, 0, 10), 3, 0));
+    // Pass 1 (prefill) is launched; pass 2 is planned before its token is in.
+    let p1 = s.schedule().unwrap();
+    assert_eq!(p1.mode, ForwardMode::Extend);
+    let p2 = s.schedule().unwrap();
+    assert_eq!(p2.decode_rows[0].position, 10);
+    assert_eq!(p2.decode_rows[0].input, None);
+    s.on_decode_token(1, 41).unwrap(); // pass 1's output
+    let p3 = s.schedule().unwrap();
+    assert_eq!(p3.decode_rows[0].position, 11);
+    assert_eq!(p3.decode_rows[0].input, None);
+    s.on_decode_token(1, 42).unwrap(); // pass 2's output
+    s.on_decode_token(1, 43).unwrap(); // pass 3's output: budget reached
+                                       // Pass 4 was planned ahead and is wasted; its slot is freed on finish.
+    s.schedule().unwrap();
+    let done = s.finish(1).unwrap();
+    assert_eq!(done.output_ids, vec![41, 42, 43]);
+    let mut seq = prompt(1, 0, 10);
+    seq.extend([41, 42, 43]);
+    // Prompt and outputs but the newest are cached.
+    assert_eq!(s.cache.match_prefix(&seq).prefix_len(), 12);
+    assert_no_leaks(&s);
 }

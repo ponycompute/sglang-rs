@@ -44,7 +44,7 @@ tests use small randomly initialised models.
 | Decode batching / mixed batches | `managers/schedule_batch.py`, `scheduler.py` (`get_next_batch_to_run`, `--enable-mixed-chunk`) | `lib.rs` (`schedule`, `ForwardBatch`) | done |
 | Max running requests | `--max-running-requests` | `lib.rs` | done |
 | Priority scheduling and preemption | `prefill_admission.py` (`preempt_to_schedule`), `schedule_policies/` | `policy.rs`, `lib.rs` (`preempt_for`) | done |
-| Overlap scheduling (CPU/GPU pipelining) | `managers/overlap_*`, `tp_worker` | | not started |
+| Overlap scheduling (CPU/GPU pipelining) | `managers/overlap_*`, `tp_worker` | scheduler side: `lib.rs` (`DecodeRow::input` = future token); engine loop pending | in progress |
 | Bounded LPM, dynamic chunk sizing | `schedule_policies/bounded_lpm.py` | | not started |
 | PD disaggregation | `disaggregation/` | | needs GPU |
 | Data / tensor / pipeline / expert parallelism | `managers/data_parallel_*`, `distributed/` | | needs GPU |
@@ -63,7 +63,7 @@ tests use small randomly initialised models.
 | Structured output: regex | `constrained/` (xgrammar / outlines / llguidance) | | not started |
 | Structured output: JSON schema | `constrained/` | | not started |
 | Structured output: EBNF, structural tags | `constrained/xgrammar_backend.py` | | not started |
-| Speculative decoding (EAGLE, n-gram, standalone draft) | `speculative/` | | not started |
+| Speculative decoding (EAGLE, n-gram, standalone draft) | `speculative/` | scheduler hooks: draft slots per decode row, `on_verify`; drafters pending | in progress |
 | Text watermarking | `sampling/watermarking/` | | not started |
 | Deterministic inference | `--enable-deterministic-inference` | | not started |
 

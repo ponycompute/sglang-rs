@@ -205,6 +205,34 @@ requests with priorities, chunking, mixed batches, a running cap and a small
 pool that preempts and retracts and still finishes every request with its
 exact budget and no leaks.
 
+### Rows for the runner, overlap and speculative hooks
+
+Decode slots are now allocated when a decode step is planned, as SGLang's
+`prepare_for_decode` allocates `out_cache_loc`: a decode row's slot holds its
+input token's KV, which the pass computes. `on_decode_token` only records the
+sampled token. A request's `committed_kv_len` is its prompt plus every output
+but the newest; `finish` caches exactly that and frees any slot past it.
+
+Every `ForwardBatch` carries `extend_rows` and `decode_rows` with the tokens,
+positions and full slot lists a runner needs, so the batch can cross to a
+runner thread without borrowing the scheduler.
+
+Overlap scheduling: `schedule` may be called again before the previous
+pass's tokens are reported. A decode row whose input token is not known yet
+gets `input: None`, SGLang's future token id; the runner takes it from the
+previous pass's output. A request that finishes while a pass is in flight
+frees that pass's slot in `finish`; because passes run in order on the
+runner, a later pass that reuses the slot writes after it. Tokens reported
+for a request that has since finished or been retracted come back as
+`UnknownRequest` and are dropped. The engine loop that keeps one pass in
+flight comes with the model runner.
+
+Speculative decoding hooks: with `speculative_num_draft_tokens = k`, each
+decode row takes `1 + k` slots, the memory check counts them, and
+`on_verify(rid, accepted)` appends the accepted drafts and bonus token and
+frees the rejected drafts' slots. Draft models (EAGLE, n-gram) come with the
+model runner.
+
 ### Not ported yet
 
 DFS-weight and the other rankers,

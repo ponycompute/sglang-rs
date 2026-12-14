@@ -39,6 +39,14 @@ impl RunningRequest {
             .saturating_sub(self.output_ids.len())
     }
 
+    /// Positions whose KV a finished forward pass has computed: the prompt,
+    /// then every output token but the newest, which is the input of the
+    /// next decode step. Never more than the slots allocated.
+    pub fn committed_kv_len(&self) -> usize {
+        let computed = self.req.input_ids.len() + self.output_ids.len().saturating_sub(1);
+        computed.min(self.kv_indices.len())
+    }
+
     /// Every token generated for this request, including those generated
     /// before a retraction.
     pub fn all_output_ids(&self) -> Vec<Token> {
@@ -67,6 +75,40 @@ pub struct ForwardBatch {
     pub prefill: Option<PrefillBatch>,
     /// Running requests that get one token; empty in extend mode.
     pub decode: DecodeStep,
+    /// What the runner computes for each prefill entry, in entry order.
+    pub extend_rows: Vec<ExtendRow>,
+    /// What the runner computes for each decode row, in `decode.rids` order.
+    pub decode_rows: Vec<DecodeRow>,
+}
+
+/// Prompt tokens of one request for the runner to compute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtendRow {
+    pub rid: u64,
+    /// Position of `tokens[0]` in the sequence.
+    pub start: usize,
+    pub tokens: Vec<Token>,
+    /// Slots for positions `0..start + tokens.len()`: the runner reads the
+    /// first `start` and writes the rest.
+    pub kv_indices: Vec<KvIndex>,
+    /// Sample a token after this row; false for a non-final chunk.
+    pub sample: bool,
+}
+
+/// One decode row for the runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodeRow {
+    pub rid: u64,
+    /// Position of the input token.
+    pub position: usize,
+    /// The input token, or `None` when it is the token this request samples
+    /// in the pass still in flight (overlap scheduling; SGLang's future
+    /// token ids). The runner fills it in from that pass's output.
+    pub input: Option<Token>,
+    /// Slots for positions `0..position + slots`: the runner reads the
+    /// first `position` and writes the input token's KV (and the drafts'
+    /// KV in a speculative verify pass) into the rest.
+    pub kv_indices: Vec<KvIndex>,
 }
 
 /// The requests to run in the next decode step, after any retraction
@@ -138,6 +180,10 @@ pub struct SchedulerConfig {
     /// Run the decode step of running requests inside a prefill batch
     /// (SGLang: `--enable-mixed-chunk`). Only used with chunked prefill.
     pub enable_mixed_chunk: bool,
+    /// Draft tokens a speculative decoder proposes per step; each decode row
+    /// then takes `1 + n` slots, and [`Scheduler::on_verify`] gives back the
+    /// rejected ones (SGLang: `--speculative-num-draft-tokens`). 0 disables.
+    pub speculative_num_draft_tokens: usize,
 }
 
 impl SchedulerConfig {
@@ -153,6 +199,7 @@ impl SchedulerConfig {
             max_running_requests: None,
             priority: None,
             enable_mixed_chunk: false,
+            speculative_num_draft_tokens: 0,
         }
     }
 }
@@ -229,6 +276,7 @@ pub struct Scheduler {
     max_running_requests: Option<usize>,
     priority: Option<PriorityConfig>,
     enable_mixed_chunk: bool,
+    speculative_num_draft_tokens: usize,
 }
 
 /// Output tokens beyond this are not reserved for any one request
@@ -245,6 +293,7 @@ impl Scheduler {
             max_running_requests: config.max_running_requests,
             priority: config.priority,
             enable_mixed_chunk: config.enable_mixed_chunk,
+            speculative_num_draft_tokens: config.speculative_num_draft_tokens,
             max_prefill_tokens: config.max_prefill_tokens,
             chunked_prefill_size: config.chunked_prefill_size,
             cache: RadixCache::new(config.page_size),
@@ -320,7 +369,13 @@ impl Scheduler {
     /// Whether every request in `rids` can get one more KV slot, counting
     /// slots that eviction would free (SGLang: `check_decode_mem`).
     fn decode_fits(&self, n: usize) -> bool {
-        n <= self.pool.available() + self.cache.evictable_size()
+        n * self.slots_per_decode_row() <= self.pool.available() + self.cache.evictable_size()
+    }
+
+    /// KV slots one decode row takes: its input token, plus the draft
+    /// tokens a speculative verify pass checks after it.
+    pub fn slots_per_decode_row(&self) -> usize {
+        1 + self.speculative_num_draft_tokens
     }
 
     /// Plans the next forward pass, the way SGLang's
@@ -347,30 +402,76 @@ impl Scheduler {
             } else {
                 ForwardMode::Decode
             };
-            return Some(ForwardBatch {
-                mode,
-                prefill,
-                decode,
-            });
+            return Some(self.forward_batch(mode, prefill, decode));
         }
         if has_prefill_work {
             if let Some(prefill) = self.get_next_batch() {
-                return Some(ForwardBatch {
-                    mode: ForwardMode::Extend,
-                    prefill: Some(prefill),
-                    decode: DecodeStep::default(),
-                });
+                let step = DecodeStep::default();
+                return Some(self.forward_batch(ForwardMode::Extend, Some(prefill), step));
             }
         }
         let decode = self.prepare_decode();
         if decode.rids.is_empty() && decode.aborted.is_empty() {
             return None;
         }
-        Some(ForwardBatch {
-            mode: ForwardMode::Decode,
-            prefill: None,
+        Some(self.forward_batch(ForwardMode::Decode, None, decode))
+    }
+
+    /// Attaches the per-row inputs a model runner needs.
+    fn forward_batch(
+        &self,
+        mode: ForwardMode,
+        prefill: Option<PrefillBatch>,
+        decode: DecodeStep,
+    ) -> ForwardBatch {
+        let lookup = |rid: u64| {
+            self.running
+                .get(&rid)
+                .or(self.chunked.as_ref().filter(|c| c.req.rid == rid))
+                .expect("scheduled request is running or chunked")
+        };
+        let extend_rows = prefill
+            .iter()
+            .flat_map(|p| &p.entries)
+            .map(|e| {
+                let r = lookup(e.rid);
+                let end = e.start + e.len;
+                ExtendRow {
+                    rid: e.rid,
+                    start: e.start,
+                    tokens: r.req.input_ids[e.start..end].to_vec(),
+                    kv_indices: r.kv_indices[..end].to_vec(),
+                    sample: e.is_last_chunk,
+                }
+            })
+            .collect();
+        let per_row = self.slots_per_decode_row();
+        let decode_rows = decode
+            .rids
+            .iter()
+            .map(|&rid| {
+                let r = lookup(rid);
+                let position = r.kv_indices.len() - per_row;
+                let input = if position < r.req.input_ids.len() {
+                    Some(r.req.input_ids[position])
+                } else {
+                    r.output_ids.get(position - r.req.input_ids.len()).copied()
+                };
+                DecodeRow {
+                    rid,
+                    position,
+                    input,
+                    kv_indices: r.kv_indices.clone(),
+                }
+            })
+            .collect();
+        ForwardBatch {
+            mode,
+            prefill,
             decode,
-        })
+            extend_rows,
+            decode_rows,
+        }
     }
 
     /// Picks the running requests for the next decode step. If their next
@@ -419,6 +520,15 @@ impl Scheduler {
             }
         }
         order.sort_unstable();
+        let per_row = self.slots_per_decode_row();
+        for &rid in &order {
+            let slots = self.alloc(per_row).expect("decode_fits checked room");
+            self.running
+                .get_mut(&rid)
+                .expect("running")
+                .kv_indices
+                .extend(slots);
+        }
         step.rids = order;
         step
     }
@@ -558,16 +668,39 @@ impl Scheduler {
         (!batch.entries.is_empty()).then_some(batch)
     }
 
-    /// Records one generated token for `rid` and gives it a KV slot.
+    /// Records one token sampled for `rid`. Its KV slot comes with the next
+    /// decode step, which takes it as input.
     pub fn on_decode_token(&mut self, rid: u64, token: Token) -> Result<(), SchedulerError> {
-        if !self.running.contains_key(&rid) {
-            return Err(SchedulerError::UnknownRequest(rid));
-        }
-        let slot = self.alloc(1).ok_or(SchedulerError::OutOfKvMemory)?;
-        let r = self.running.get_mut(&rid).expect("checked above");
+        let r = self
+            .running
+            .get_mut(&rid)
+            .ok_or(SchedulerError::UnknownRequest(rid))?;
         r.output_ids.push(token);
-        r.kv_indices.extend(slot);
         Ok(())
+    }
+
+    /// Records the tokens a speculative verify pass accepted for `rid`
+    /// (accepted drafts plus the bonus token) and frees the slots of the
+    /// rejected drafts (SGLang: the verify step's `free` of rejected slots).
+    pub fn on_verify(&mut self, rid: u64, accepted: &[Token]) -> Result<(), SchedulerError> {
+        let r = self
+            .running
+            .get_mut(&rid)
+            .ok_or(SchedulerError::UnknownRequest(rid))?;
+        r.output_ids.extend_from_slice(accepted);
+        let committed = r.committed_kv_len();
+        if r.kv_indices.len() > committed {
+            self.pool.free(r.kv_indices.drain(committed..));
+        }
+        Ok(())
+    }
+
+    /// The KV slots of `rid`'s sequence so far, for a model runner.
+    pub fn kv_indices(&self, rid: u64) -> Option<&[KvIndex]> {
+        self.running
+            .get(&rid)
+            .or(self.chunked.as_ref().filter(|c| c.req.rid == rid))
+            .map(|r| r.kv_indices.as_slice())
     }
 
     /// Finishes `rid`: caches its tokens, frees duplicate slots and unlocks
@@ -577,10 +710,15 @@ impl Scheduler {
             .running
             .remove(&rid)
             .ok_or(SchedulerError::UnknownRequest(rid))?;
+        // Only positions whose KV a finished pass computed enter the cache:
+        // the prompt and every output but the newest. Slots allocated for a
+        // pass still in flight (overlap) or for rejected drafts are freed.
+        let committed = r.committed_kv_len();
         let mut tokens = r.req.input_ids.clone();
         tokens.extend(&r.output_ids);
-        let inserted = self.cache.insert(&tokens, &r.kv_indices);
-        let aligned = tokens.len() / self.cache.page_size() * self.cache.page_size();
+        tokens.truncate(committed);
+        let inserted = self.cache.insert(&tokens, &r.kv_indices[..committed]);
+        let aligned = committed / self.cache.page_size() * self.cache.page_size();
 
         // Slots the tree already had (beyond our own locked prefix) are
         // duplicates; a trailing partial page never entered the tree.

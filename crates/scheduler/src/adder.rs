@@ -78,8 +78,10 @@ impl PrefillAdder {
         self.has_chunked = true;
         let remaining = req.input_ids.len() - computed;
         let chunk_budget = self.rem_chunk_tokens.unwrap_or(usize::MAX);
-        if remaining <= chunk_budget && remaining + req.max_new_tokens <= self.rem_total_tokens {
-            self.charge(remaining, remaining + req.max_new_tokens);
+        if remaining <= chunk_budget
+            && remaining + clip(req.max_new_tokens) <= self.rem_total_tokens
+        {
+            self.charge(remaining, remaining + clip(req.max_new_tokens));
             return Some(NextChunk {
                 len: remaining,
                 is_last: true,
@@ -134,7 +136,7 @@ impl PrefillAdder {
                 }
             }
             _ => {
-                let needed = extend + req.max_new_tokens;
+                let needed = extend + clip(req.max_new_tokens);
                 if needed > self.rem_total_tokens {
                     Err(AddReqResult::NoToken)
                 } else if extend > self.rem_input_tokens && !self.can_run.is_empty() {
@@ -186,4 +188,9 @@ impl PrefillAdder {
         let end = start.saturating_add(want) / self.page_size * self.page_size;
         end.saturating_sub(start)
     }
+}
+
+/// Output tokens reserved for one new request.
+fn clip(max_new_tokens: usize) -> usize {
+    max_new_tokens.min(crate::CLIP_MAX_NEW_TOKENS)
 }

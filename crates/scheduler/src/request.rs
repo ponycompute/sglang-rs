@@ -14,12 +14,19 @@ pub struct Request {
     pub prefix_indices: Vec<KvIndex>,
     /// Tree node where the cached prefix ends.
     pub last_node: NodeId,
+    /// Length of the original prompt. After a retraction, `input_ids` also
+    /// holds the tokens generated before it, which are re-prefilled on resume.
+    pub origin_input_len: usize,
+    /// Times this request was retracted to free KV memory.
+    pub retraction_count: u32,
 }
 
 impl Request {
     pub fn new(rid: u64, input_ids: Vec<Token>, max_new_tokens: usize, arrival: u64) -> Self {
         Self {
             rid,
+            origin_input_len: input_ids.len(),
+            retraction_count: 0,
             input_ids,
             max_new_tokens,
             arrival,
@@ -36,6 +43,11 @@ impl Request {
     /// Tokens that still need a prefill pass.
     pub fn extend_len(&self) -> usize {
         self.input_ids.len() - self.prefix_len()
+    }
+
+    /// Tokens generated before the last retraction, now part of `input_ids`.
+    pub fn prior_output_ids(&self) -> &[Token] {
+        &self.input_ids[self.origin_input_len..]
     }
 
     pub(crate) fn set_match(&mut self, m: MatchResult) {

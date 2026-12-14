@@ -128,20 +128,59 @@ chunked request waits and closes the pass (`chunked_req_waits`).
 Not ported: dynamic chunk sizing, `chunked_req_limit` from the planner,
 Mamba/SWA grid alignment, exact chunk fill, pipeline-parallel chunk handling.
 
+### Retraction and the new-token ratio
+
+SGLang admits requests by reserving room for the tokens that running
+requests will still generate. Reserving the full `max_new_tokens` wastes
+memory, because most requests stop early, so it reserves
+`min(remaining, 4096) * new_token_ratio`. The ratio starts at 0.7, drops by
+`(0.7 - 0.7 * 0.14) / 600` after every decode step that fits, and resets to
+0.7 when nothing is running. When the guess is too low, the next decode step
+does not fit, and `retract_decode` sends requests back to the queue.
+
+In sglang-rs:
+
+- `SchedulerConfig::new_token_ratio` is `None` (reserve the whole budget, so
+  decode never runs out) or `Some(NewTokenRatioConfig)` with SGLang's
+  defaults. New requests always reserve `min(max_new_tokens, 4096)`.
+- `Scheduler::prepare_decode` returns a `DecodeStep`: the requests to decode,
+  the ones retracted, and any aborted. If the step needs more slots than
+  `pool.available() + cache.evictable_size()`, it retracts in SGLang's order
+  (fewest generated tokens first, then longest prompt) until it fits, always
+  keeping one request, and aborts that one if even it cannot decode.
+- A retracted request frees its own slots without caching them and unlocks
+  its prefix, like `release_kv_cache(checkpoint=False)`. Its generated
+  tokens are appended to its prompt, `max_new_tokens` shrinks by the same
+  amount, and `origin_input_len` remembers where the prompt ended. When it is
+  readmitted, the prefix that survived in the cache is reused and the rest is
+  prefilled again. `RunningRequest::all_output_ids` returns every generated
+  token across retractions.
+- After a retraction the ratio becomes
+  `min(1, (decoded + 20 * kept) / (sum of max_new_tokens + 1))` over the
+  requests that stayed.
+- `Scheduler::retract(rid)` is public, for preemption by priority later.
+
+Tests cover full reservation never retracting, the ratio admitting a third
+request that then has to step back, the victim order, a resumed request
+keeping its cached prefix and its tokens, aborting a lone request that cannot
+decode, ratio decay and reset, and a 20-request workload on a small pool that
+retracts and still finishes every request with its exact budget and no leaks.
+
+Not ported: KV backup to host on retraction (PD decode), beam groups,
+`retraction_policy=priority` (comes with priority scheduling), evicting
+the tree right after a retraction (sglang-rs evicts when it allocates).
+
 ### Not ported yet
 
-Retraction and `new_token_ratio` decay, decode batching,
+Decode batching,
 priority scheduling and preemption, DFS-weight and the other rankers,
 disaggregated prefill/decode, overlap scheduling, speculative decoding.
 
 ## 3. Suggested next steps
 
-1. Retraction: when decode or a waiting chunked request runs out of KV
-   memory, push running requests back to the queue (today a chunked request
-   that runs out simply waits).
-2. A decode loop: a `ScheduleBatch`-like struct that mixes prefill and decode
+1. A decode loop: a `ScheduleBatch`-like struct that mixes prefill and decode
    and a `ModelRunner` trait the scheduler calls.
-3. A first model runner on Candle (CPU first, then CUDA) to run a small model
+2. A first model runner on Candle (CPU first, then CUDA) to run a small model
    end to end, with the radix cache feeding real KV slots.
-4. Benchmarks comparing the Rust radix cache with the Python one on
+3. Benchmarks comparing the Rust radix cache with the Python one on
    shared-prefix workloads.

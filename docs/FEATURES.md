@@ -39,7 +39,8 @@ tests use small randomly initialised models.
 | In-queue prefix deprioritization | `schedule_policies/planner.py` | `policy.rs` | done |
 | Prefill admission with KV budget | `scheduler_components/prefill_admission.py` | `adder.rs` | done |
 | Chunked prefill | `prefill_admission.py`, `scheduler.py` | `adder.rs`, `lib.rs` | done |
-| Retraction under memory pressure | `managers/schedule_batch.py` (`retract_decode`), `scheduler.py` | | not started |
+| Retraction under memory pressure | `managers/schedule_batch.py` (`retract_decode`), `scheduler.py` | `lib.rs` (`prepare_decode`, `retract`) | done |
+| New-token ratio estimate | `scheduler_components/new_token_ratio_tracker.py` | `ratio.rs` | done |
 | Decode batching / mixed batches | `managers/schedule_batch.py` | | not started |
 | Priority scheduling and preemption | `prefill_admission.py`, `--enable-priority-scheduling` | | not started |
 | Overlap scheduling (CPU/GPU pipelining) | `managers/overlap_*`, `tp_worker` | | not started |

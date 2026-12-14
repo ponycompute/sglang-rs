@@ -10,11 +10,13 @@
 mod adder;
 mod policy;
 mod pool;
+mod ratio;
 mod request;
 
 pub use adder::{AddReqResult, Admitted, NextChunk, PrefillAdder};
 pub use policy::{SchedulePlanner, SchedulePolicy};
 pub use pool::KvPool;
+pub use ratio::{NewTokenRatio, NewTokenRatioConfig};
 pub use request::Request;
 
 use sglang_radix_cache::{KvIndex, RadixCache, Token};
@@ -36,6 +38,27 @@ impl RunningRequest {
             .max_new_tokens
             .saturating_sub(self.output_ids.len())
     }
+
+    /// Every token generated for this request, including those generated
+    /// before a retraction.
+    pub fn all_output_ids(&self) -> Vec<Token> {
+        let mut out = self.req.prior_output_ids().to_vec();
+        out.extend(&self.output_ids);
+        out
+    }
+}
+
+/// The requests to run in the next decode step, after any retraction
+/// (SGLang: `update_running_batch`).
+#[derive(Debug, Default)]
+pub struct DecodeStep {
+    /// Requests that get one new token this step, by rid.
+    pub rids: Vec<u64>,
+    /// Requests moved back to the waiting queue to free memory. They keep
+    /// their generated tokens and re-prefill them when readmitted.
+    pub retracted: Vec<u64>,
+    /// Requests dropped because even alone they could not decode.
+    pub aborted: Vec<RunningRequest>,
 }
 
 /// One request's share of a prefill batch.
@@ -79,6 +102,11 @@ pub struct SchedulerConfig {
     /// (SGLang: `--chunked-prefill-size`). `None` disables chunking.
     pub chunked_prefill_size: Option<usize>,
     pub page_size: usize,
+    /// How much of a running request's remaining output budget admission
+    /// reserves. `None` reserves all of it, so a decode step never runs out
+    /// of memory; `Some` reserves a decaying fraction, as SGLang does, and
+    /// relies on [`Scheduler::prepare_decode`] to retract when it guesses low.
+    pub new_token_ratio: Option<NewTokenRatioConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,7 +139,12 @@ pub struct Scheduler {
     /// The one request between chunks (SGLang: `chunked_req`). It is in
     /// neither the waiting queue nor the running set.
     chunked: Option<RunningRequest>,
+    new_token_ratio: Option<NewTokenRatio>,
 }
+
+/// Output tokens beyond this are not reserved for any one request
+/// (SGLang: `CLIP_MAX_NEW_TOKENS`).
+pub const CLIP_MAX_NEW_TOKENS: usize = 4096;
 
 impl Scheduler {
     pub fn new(config: SchedulerConfig) -> Self {
@@ -124,7 +157,17 @@ impl Scheduler {
             waiting: Vec::new(),
             running: HashMap::new(),
             chunked: None,
+            new_token_ratio: config.new_token_ratio.map(NewTokenRatio::new),
         }
+    }
+
+    /// The current reservation fraction, if the scheduler estimates one.
+    pub fn new_token_ratio(&self) -> Option<f64> {
+        self.new_token_ratio.map(|r| r.current)
+    }
+
+    pub fn num_running(&self) -> usize {
+        self.running.len()
     }
 
     pub fn add_request(&mut self, req: Request) {
@@ -147,12 +190,106 @@ impl Scheduler {
     /// KV tokens that new requests may use: free slots plus evictable cache,
     /// minus the output budget still reserved by running requests.
     pub fn available_tokens(&self) -> usize {
-        let reserved: usize = self
-            .running
-            .values()
-            .map(|r| r.remaining_output_budget())
-            .sum();
+        let reserved: usize = match self.new_token_ratio {
+            None => self
+                .running
+                .values()
+                .map(|r| r.remaining_output_budget())
+                .sum(),
+            Some(ratio) => self
+                .running
+                .values()
+                .map(|r| {
+                    let budget = r.remaining_output_budget().min(CLIP_MAX_NEW_TOKENS);
+                    (budget as f64 * ratio.current) as usize
+                })
+                .sum(),
+        };
         (self.pool.available() + self.cache.evictable_size()).saturating_sub(reserved)
+    }
+
+    /// Whether every request in `rids` can get one more KV slot, counting
+    /// slots that eviction would free (SGLang: `check_decode_mem`).
+    fn decode_fits(&self, n: usize) -> bool {
+        n <= self.pool.available() + self.cache.evictable_size()
+    }
+
+    /// Picks the running requests for the next decode step. If their next
+    /// tokens do not fit in memory, retracts requests until they do, in
+    /// SGLang's order: fewest generated tokens first, then longest prompt
+    /// first. At least one request always stays; if even that one cannot
+    /// decode, it is aborted (SGLang: `retract_decode`).
+    pub fn prepare_decode(&mut self) -> DecodeStep {
+        let mut step = DecodeStep::default();
+        if self.running.is_empty() {
+            if let Some(r) = self.new_token_ratio.as_mut() {
+                r.reset();
+            }
+            return step;
+        }
+
+        // Most-preferred to keep first; victims come off the end.
+        let mut order: Vec<u64> = self.running.keys().copied().collect();
+        order.sort_by_key(|rid| {
+            let r = &self.running[rid];
+            (
+                std::cmp::Reverse(r.output_ids.len()),
+                r.req.input_ids.len(),
+                std::cmp::Reverse(r.req.arrival),
+                std::cmp::Reverse(*rid),
+            )
+        });
+
+        if self.decode_fits(order.len()) {
+            if let Some(r) = self.new_token_ratio.as_mut() {
+                r.decay_step();
+            }
+        } else {
+            while order.len() > 1 && !self.decode_fits(order.len()) {
+                let victim = order.pop().expect("more than one left");
+                self.retract(victim);
+                step.retracted.push(victim);
+            }
+            if !self.decode_fits(order.len()) {
+                let last = order.pop().expect("one left");
+                let r = self.running.remove(&last).expect("running");
+                step.aborted.push(self.release_unfinished(r));
+            }
+            if let Some(ratio) = self.new_token_ratio.as_mut() {
+                ratio.after_retract(self.running.values());
+            }
+        }
+        order.sort_unstable();
+        step.rids = order;
+        step
+    }
+
+    /// Moves a running request back to the waiting queue and frees its KV.
+    /// The generated tokens join its prompt, so it resumes by prefilling them
+    /// (mostly from cache, if the prefix survived) and then decoding on.
+    pub fn retract(&mut self, rid: u64) -> bool {
+        let Some(r) = self.running.remove(&rid) else {
+            return false;
+        };
+        let r = self.release_unfinished(r);
+        let mut req = r.req;
+        req.max_new_tokens = req.max_new_tokens.saturating_sub(r.output_ids.len());
+        req.input_ids.extend(r.output_ids);
+        req.retraction_count += 1;
+        self.waiting.push(req);
+        true
+    }
+
+    /// Frees a request's own KV slots without caching them and unlocks its
+    /// prefix (SGLang: `release_kv_cache(checkpoint=False)`).
+    fn release_unfinished(&mut self, mut r: RunningRequest) -> RunningRequest {
+        let protected = r.req.prefix_len();
+        self.pool.free(r.kv_indices.drain(protected..));
+        self.cache.dec_lock_ref(r.req.last_node);
+        r.kv_indices.clear();
+        r.req.prefix_indices.clear();
+        r.req.last_node = sglang_radix_cache::NodeId::ROOT;
+        r
     }
 
     /// Picks the next prefill batch, or `None` if nothing can be admitted.

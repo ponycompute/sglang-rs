@@ -17,6 +17,7 @@ fn sched_chunked(
         max_prefill_tokens: max_prefill,
         chunked_prefill_size: chunk,
         page_size,
+        new_token_ratio: None,
     })
 }
 
@@ -382,4 +383,207 @@ fn many_chunked_requests_with_shared_prefixes_do_not_leak() {
             assert_no_leaks(&s);
         }
     }
+}
+
+fn sched_ratio(kv: usize, max_prefill: usize) -> Scheduler {
+    Scheduler::new(SchedulerConfig {
+        policy: SchedulePolicy::Fcfs,
+        kv_capacity: kv,
+        max_prefill_tokens: max_prefill,
+        chunked_prefill_size: None,
+        page_size: 1,
+        new_token_ratio: Some(NewTokenRatioConfig::default()),
+    })
+}
+
+/// Runs one decode step for every request the scheduler picks.
+fn decode_step(s: &mut Scheduler, token: Token) -> DecodeStep {
+    let step = s.prepare_decode();
+    for &rid in &step.rids {
+        s.on_decode_token(rid, token).unwrap();
+    }
+    step
+}
+
+#[test]
+fn full_reservation_never_needs_retraction() {
+    let mut s = sched(SchedulePolicy::Fcfs, 100, 1000);
+    for rid in 0..4 {
+        s.add_request(Request::new(rid, prompt(rid as u32, 0, 10), 15, rid));
+    }
+    s.get_next_batch().unwrap();
+    assert_eq!(s.num_running(), 4);
+    for t in 0..15 {
+        let step = decode_step(&mut s, t);
+        assert!(step.retracted.is_empty());
+        assert_eq!(step.rids.len(), 4);
+    }
+    for rid in 0..4 {
+        s.finish(rid).unwrap();
+    }
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn ratio_admits_more_and_retracts_when_it_guessed_low() {
+    let mut s = sched_ratio(200, 1000);
+    for rid in 0..4 {
+        s.add_request(Request::new(rid, prompt(rid as u32, 0, 10), 60, rid));
+    }
+    // New requests reserve their full budget, so the first batch takes two
+    // (10 + 60 each). Running requests reserve only 0.7 of theirs, which
+    // leaves room for a third; full reservation would not.
+    assert_eq!(s.get_next_batch().unwrap().entries.len(), 2);
+    assert_eq!(s.get_next_batch().unwrap().entries.len(), 1);
+    assert!(s.get_next_batch().is_none());
+    assert_eq!(s.num_running(), 3);
+
+    let mut retracted = Vec::new();
+    for t in 0..60 {
+        let step = decode_step(&mut s, 100 + t);
+        retracted.extend(step.retracted);
+        assert!(step.aborted.is_empty());
+    }
+    // 3 x 70 tokens do not fit in 200, so one request had to step back.
+    assert_eq!(retracted.len(), 1);
+    assert_eq!(s.num_running(), 2);
+    s.cache.check_invariants();
+}
+
+#[test]
+fn retraction_picks_fewest_outputs_then_longest_prompt() {
+    let mut s = sched(SchedulePolicy::Fcfs, 1000, 1000);
+    s.add_request(Request::new(1, prompt(1, 0, 10), 100, 0));
+    s.get_next_batch().unwrap();
+    s.on_decode_token(1, 7).unwrap();
+    s.add_request(Request::new(2, prompt(2, 0, 30), 100, 1));
+    s.add_request(Request::new(3, prompt(3, 0, 20), 100, 2));
+    s.get_next_batch().unwrap();
+
+    // 1 has an output; 2 and 3 have none, and 2 has the longer prompt.
+    let mut hogs = Vec::new();
+    let mut victims = Vec::new();
+    for _ in 0..2 {
+        hogs.push(s.pool.alloc(s.pool.available()).unwrap());
+        let step = s.prepare_decode();
+        victims.extend(step.retracted);
+    }
+    assert_eq!(victims, vec![2, 3]);
+    assert_eq!(s.prepare_decode().rids, vec![1]);
+    for h in hogs {
+        s.pool.free(h);
+    }
+}
+
+#[test]
+fn retracted_request_resumes_with_its_tokens_and_cached_prefix() {
+    let mut s = sched(SchedulePolicy::Fcfs, 1000, 1000);
+    let system = prompt(1, 40, 0);
+    // Cache the system prompt first so the retracted request keeps a prefix.
+    s.add_request(Request::new(9, system.clone(), 0, 0));
+    s.get_next_batch().unwrap();
+    s.finish(9).unwrap();
+
+    let mut p = system.clone();
+    p.extend([5, 6, 7]);
+    s.add_request(Request::new(1, p.clone(), 10, 1));
+    let batch = s.get_next_batch().unwrap();
+    assert_eq!(batch.cached_tokens, 40);
+    for t in [11, 12, 13] {
+        s.on_decode_token(1, t).unwrap();
+    }
+    assert!(s.retract(1));
+    assert_eq!(s.num_running(), 0);
+    assert_eq!(s.num_waiting(), 1);
+    assert_no_leaks(&s);
+
+    let batch = s.get_next_batch().unwrap();
+    // The system prompt is still cached; prompt tail and outputs are redone.
+    assert_eq!(batch.entries, vec![entry(1, 40, 6, true)]);
+    let r = s.running(1).unwrap();
+    assert_eq!(r.req.retraction_count, 1);
+    assert_eq!(r.req.max_new_tokens, 7);
+    assert_eq!(r.req.origin_input_len, 43);
+    for t in [14, 15] {
+        s.on_decode_token(1, t).unwrap();
+    }
+    let done = s.finish(1).unwrap();
+    assert_eq!(done.all_output_ids(), vec![11, 12, 13, 14, 15]);
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn last_request_is_aborted_when_it_cannot_decode() {
+    let mut s = sched(SchedulePolicy::Fcfs, 50, 1000);
+    s.add_request(Request::new(1, prompt(1, 0, 10), 5, 0));
+    s.get_next_batch().unwrap();
+    let free = s.pool.available();
+    let hog = s.pool.alloc(free).unwrap();
+    let step = s.prepare_decode();
+    assert!(step.rids.is_empty());
+    assert!(step.retracted.is_empty());
+    assert_eq!(step.aborted.len(), 1);
+    assert_eq!(step.aborted[0].req.rid, 1);
+    s.pool.free(hog);
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn ratio_decays_while_decoding_and_resets_when_idle() {
+    let mut s = sched_ratio(10_000, 1000);
+    s.add_request(Request::new(1, prompt(1, 0, 10), 1000, 0));
+    s.get_next_batch().unwrap();
+    let start = s.new_token_ratio().unwrap();
+    for t in 0..10 {
+        decode_step(&mut s, t);
+    }
+    assert!(s.new_token_ratio().unwrap() < start);
+    s.finish(1).unwrap();
+    s.prepare_decode();
+    assert_eq!(s.new_token_ratio().unwrap(), start);
+}
+
+#[test]
+fn memory_pressure_workload_finishes_without_leaks() {
+    // Many requests with shared prefixes, a small pool and the ratio
+    // reservation: retractions happen, and every request still finishes
+    // with exactly its budget of tokens.
+    let mut s = sched_ratio(300, 200);
+    let budget = |rid: u64| 40 + (rid as usize * 7) % 50;
+    for rid in 0..20u64 {
+        s.add_request(Request::new(
+            rid,
+            prompt((rid % 3) as u32, 20, 5),
+            budget(rid),
+            rid,
+        ));
+    }
+    let mut finished = std::collections::HashMap::new();
+    let mut retractions = 0;
+    for _ in 0..10_000 {
+        if finished.len() == 20 {
+            break;
+        }
+        s.get_next_batch();
+        let step = s.prepare_decode();
+        retractions += step.retracted.len();
+        assert!(step.aborted.is_empty());
+        for &rid in &step.rids {
+            s.on_decode_token(rid, 1).unwrap();
+            let r = s.running(rid).unwrap();
+            if r.output_ids.len() >= r.req.max_new_tokens {
+                let done = s.finish(rid).unwrap();
+                finished.insert(rid, done.all_output_ids().len());
+            }
+        }
+    }
+    assert_eq!(finished.len(), 20);
+    for (rid, n) in finished {
+        assert_eq!(n, budget(rid), "request {rid}");
+    }
+    assert!(
+        retractions > 0,
+        "the pool is small enough to force retractions"
+    );
+    assert_no_leaks(&s);
 }

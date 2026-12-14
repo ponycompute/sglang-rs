@@ -133,6 +133,10 @@ struct Args {
     /// Projections adapters may target (`all`, `q_proj`, ... `gate_up_proj`).
     #[arg(long, num_args = 1..)]
     lora_target_modules: Vec<String>,
+    /// Keep `/v1/responses` results for `previous_response_id`, retrieval,
+    /// `background` runs and cancel.
+    #[arg(long)]
+    enable_response_store: bool,
     /// cpu, or cuda (needs a build with `--features cuda`; untested).
     #[arg(long, default_value = "cpu")]
     device: String,
@@ -370,6 +374,7 @@ fn main() -> Result<(), String> {
         "max_loaded_loras": a.max_loaded_loras,
         "max_lora_rank": a.max_lora_rank,
         "lora_target_modules": a.lora_target_modules,
+        "enable_response_store": a.enable_response_store,
         "device": a.device,
     });
 
@@ -435,6 +440,7 @@ fn main() -> Result<(), String> {
     .with_custom_logit_processor(a.enable_custom_logit_processor)
     .with_watermark(watermark)
     .with_metrics(metrics)
+    .with_response_store(a.enable_response_store)
     .with_embedding_pooling(match a.embedding_pooling.as_str() {
         "mean" => sglang_engine::Pooling::Mean,
         "cls" => sglang_engine::Pooling::Cls,

@@ -1467,3 +1467,871 @@ async fn lora_requests_need_lora_enabled() {
     assert_eq!(v["success"], false, "{v}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages and Ollama
+
+/// `(event, data)` pairs of an SSE body with named events.
+fn named_events(body: &str) -> Vec<(String, Value)> {
+    body.split("\n\n")
+        .filter_map(|e| {
+            let kind = e.lines().find_map(|l| l.strip_prefix("event: "))?;
+            let data = e.lines().find_map(|l| l.strip_prefix("data: "))?;
+            Some((kind.to_string(), serde_json::from_str(data).unwrap()))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn anthropic_messages_match_chat_and_stream() {
+    let app = app();
+    let msg = json!({
+        "model": "tiny", "max_tokens": 8, "temperature": 0, "system": "be brief",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi there"}]}],
+    });
+    let (s, v) = post(&app, "/v1/messages", msg.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["type"], "message");
+    assert_eq!(v["role"], "assistant");
+    assert!(v["id"].as_str().unwrap().starts_with("msg_"));
+    let (_, chat) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi there"}],
+               "max_tokens": 8, "temperature": 0}),
+    )
+    .await;
+    let text = chat["choices"][0]["message"]["content"].as_str().unwrap();
+    assert_eq!(v["content"][0], json!({"type": "text", "text": text}));
+    let finish = chat["choices"][0]["finish_reason"].as_str().unwrap();
+    assert_eq!(
+        v["stop_reason"],
+        if finish == "length" {
+            "max_tokens"
+        } else {
+            "end_turn"
+        }
+    );
+    assert_eq!(v["usage"]["input_tokens"], chat["usage"]["prompt_tokens"]);
+    assert_eq!(
+        v["usage"]["output_tokens"],
+        chat["usage"]["completion_tokens"]
+    );
+
+    // count_tokens renders the same prompt.
+    let (s, c) = post(&app, "/v1/messages/count_tokens", msg.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["input_tokens"], v["usage"]["input_tokens"]);
+
+    // The stream: message_start, one text block, message_delta, message_stop.
+    let mut sm = msg.clone();
+    sm["stream"] = json!(true);
+    let (s, body) = call(&app, "POST", "/v1/messages", Some(sm)).await;
+    assert_eq!(s, StatusCode::OK);
+    let evs = named_events(&body);
+    let kinds: Vec<&str> = evs.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(kinds[0], "message_start", "{kinds:?}");
+    // The prompt is cached by now, so part of it counts as a cache read.
+    let u = &evs[0].1["message"]["usage"];
+    assert_eq!(
+        u["input_tokens"].as_u64().unwrap() + u["cache_read_input_tokens"].as_u64().unwrap_or(0),
+        v["usage"]["input_tokens"].as_u64().unwrap()
+    );
+    assert_eq!(evs[0].1["message"]["usage"]["output_tokens"], 0);
+    assert_eq!(kinds[1], "content_block_start");
+    assert_eq!(evs[1].1["content_block"]["type"], "text");
+    assert_eq!(
+        &kinds[kinds.len() - 3..],
+        ["content_block_stop", "message_delta", "message_stop"]
+    );
+    let joined: String = evs
+        .iter()
+        .filter(|(k, _)| k == "content_block_delta")
+        .map(|(_, d)| {
+            assert_eq!(d["delta"]["type"], "text_delta");
+            d["delta"]["text"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(joined, text);
+    let end = &evs[evs.len() - 2].1;
+    assert_eq!(end["delta"]["stop_reason"], v["stop_reason"]);
+    assert_eq!(end["usage"]["output_tokens"], v["usage"]["output_tokens"]);
+}
+
+#[tokio::test]
+async fn anthropic_tool_use_round_trip() {
+    let app = app_with(Some("qwen25"));
+    let tools = json!([{"name": "get_weather", "description": "weather",
+        "input_schema": {"type": "object", "properties": {"unit": {"enum": ["c", "f"]}},
+                         "required": ["unit"], "additionalProperties": false}}]);
+    let req = json!({"model": "tiny", "max_tokens": 120, "temperature": 0, "tools": tools,
+        "tool_choice": {"type": "tool", "name": "get_weather", "disable_parallel_tool_use": true},
+        "messages": [{"role": "user", "content": "weather?"}]});
+    let (s, v) = post(&app, "/v1/messages", req.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["stop_reason"], "tool_use", "{v}");
+    let block = &v["content"][0];
+    assert_eq!(block["type"], "tool_use");
+    assert_eq!(block["name"], "get_weather");
+    assert!(
+        ["c", "f"].contains(&block["input"]["unit"].as_str().unwrap()),
+        "{v}"
+    );
+
+    let mut sr = req.clone();
+    sr["stream"] = json!(true);
+    let (_, body) = call(&app, "POST", "/v1/messages", Some(sr)).await;
+    let evs = named_events(&body);
+    let start = evs
+        .iter()
+        .find(|(k, d)| k == "content_block_start" && d["content_block"]["type"] == "tool_use")
+        .expect("a tool_use block");
+    assert_eq!(start.1["content_block"]["name"], "get_weather");
+    let json_text: String = evs
+        .iter()
+        .filter(|(_, d)| d["delta"]["type"] == "input_json_delta")
+        .map(|(_, d)| d["delta"]["partial_json"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        serde_json::from_str::<Value>(&json_text).unwrap(),
+        block["input"]
+    );
+    assert_eq!(
+        evs.iter().find(|(k, _)| k == "message_delta").unwrap().1["delta"]["stop_reason"],
+        "tool_use"
+    );
+}
+
+#[test]
+fn anthropic_history_converts_to_chat_messages() {
+    let state = state_custom(test_tokenizer(), PLAIN_CHAT_TEMPLATE, None, None);
+    let req = json!({"model": "m", "max_tokens": 5, "system": [{"type": "text", "text": "S"}],
+        "messages": [
+            {"role": "system", "content": "S2"},
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hmm"},
+                {"type": "text", "text": "calling"},
+                {"type": "tool_use", "id": "t1", "name": "f", "input": {"x": 1}}]},
+            {"role": "user", "content": [
+                {"type": "text", "text": "before"},
+                {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "R"}]},
+                {"type": "text", "text": "after"}]},
+            {"role": "system", "content": "late"},
+        ],
+        "stop_sequences": ["END"], "top_k": 3,
+        "tool_choice": {"type": "any"},
+        "tools": [{"name": "f", "input_schema": {"type": "object"}},
+                  {"type": "web_search_20250305", "name": "web_search"}]});
+    let b = crate::anthropic::to_chat(&state, &req).unwrap();
+    assert_eq!(
+        b["messages"],
+        json!([
+            {"role": "system", "content": "S\nS2"},
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "reasoning_content": "hmm", "content": "calling",
+             "tool_calls": [{"id": "t1", "type": "function",
+                             "function": {"name": "f", "arguments": "{\"x\":1}"}}]},
+            {"role": "user", "content": "before"},
+            {"role": "tool", "tool_call_id": "t1", "content": "R"},
+            {"role": "user", "content": "after\n\n<system>late</system>"},
+        ])
+    );
+    assert_eq!(b["stop"], json!(["END"]));
+    assert_eq!(b["top_k"], 3);
+    assert_eq!(b["tool_choice"], "required");
+    assert_eq!(b["tools"].as_array().unwrap().len(), 1);
+
+    // Thinking toggles go where the reasoning parser reads them.
+    let qwen = state_custom(test_tokenizer(), PLAIN_CHAT_TEMPLATE, None, Some("qwen3"));
+    let mut t = json!({"model": "m", "max_tokens": 5, "messages": [{"role": "user", "content": "q"}],
+                       "thinking": {"type": "disabled"}});
+    let b = crate::anthropic::to_chat(&qwen, &t).unwrap();
+    assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
+    t["thinking"] = json!({"type": "enabled", "budget_tokens": 100});
+    assert!(crate::anthropic::to_chat(&state, &t)
+        .unwrap_err()
+        .message
+        .contains("without a reasoning parser"));
+    let r1 = state_custom(
+        test_tokenizer(),
+        PLAIN_CHAT_TEMPLATE,
+        None,
+        Some("deepseek-r1"),
+    );
+    t["thinking"] = json!({"type": "disabled"});
+    assert!(crate::anthropic::to_chat(&r1, &t)
+        .unwrap_err()
+        .message
+        .contains("always-on"));
+}
+
+#[tokio::test]
+async fn anthropic_errors_use_its_envelope() {
+    let app = app();
+    let cases = [
+        (json!({"model": "m", "messages": []}), "max_tokens"),
+        (
+            json!({"model": "m", "max_tokens": 0, "messages": []}),
+            "must be positive",
+        ),
+        (
+            json!({"model": "m", "max_tokens": 4, "messages": [{"role": "user", "content": "q"}],
+                   "tool_choice": {"type": "any"}}),
+            "requires at least one custom tool",
+        ),
+        (
+            json!({"model": "m", "max_tokens": 4, "messages": [{"role": "assistant",
+                   "content": [{"type": "redacted_thinking", "data": "x"}]}]}),
+            "redacted_thinking",
+        ),
+    ];
+    for (body, want) in cases {
+        let (s, v) = post(&app, "/v1/messages", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains(want),
+            "{v}"
+        );
+    }
+}
+
+fn ndjson_lines(body: &str) -> Vec<Value> {
+    body.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn ollama_chat_and_generate() {
+    let app = app();
+    let msgs = json!([{"role": "user", "content": "hi"}]);
+    let (s, v) = post(
+        &app,
+        "/api/chat",
+        json!({"model": "tiny", "messages": msgs, "stream": false,
+               "options": {"temperature": 0, "num_predict": 6}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, chat) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({"messages": msgs, "max_tokens": 6, "temperature": 0}),
+    )
+    .await;
+    let text = chat["choices"][0]["message"]["content"].as_str().unwrap();
+    assert_eq!(v["message"], json!({"role": "assistant", "content": text}));
+    assert_eq!(v["done"], true);
+    assert_eq!(v["eval_count"], chat["usage"]["completion_tokens"]);
+    assert_eq!(v["prompt_eval_count"], chat["usage"]["prompt_tokens"]);
+    assert!(v["created_at"].as_str().unwrap().ends_with('Z'));
+
+    // Streaming (the default): content lines, then a done line with counts.
+    let (s, body) = call(
+        &app,
+        "POST",
+        "/api/chat",
+        Some(json!({"model": "tiny", "messages": msgs, "options": {"temperature": 0, "num_predict": 6}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let lines = ndjson_lines(&body);
+    let last = lines.last().unwrap();
+    assert_eq!(last["done"], true);
+    assert_eq!(last["eval_count"], chat["usage"]["completion_tokens"]);
+    let joined: String = lines[..lines.len() - 1]
+        .iter()
+        .map(|l| {
+            assert_eq!(l["done"], false);
+            l["message"]["content"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(joined, text);
+
+    // /api/generate is a raw prompt, like /generate.
+    let (_, native) = post(
+        &app,
+        "/generate",
+        json!({"text": "sys\n\nhello", "sampling_params": {"temperature": 0, "max_new_tokens": 5}}),
+    )
+    .await;
+    let g = json!({"model": "tiny", "prompt": "hello", "system": "sys",
+                   "options": {"temperature": 0, "num_predict": 5}});
+    let mut nb = g.clone();
+    nb["stream"] = json!(false);
+    let (s, v) = post(&app, "/api/generate", nb).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["response"], native["text"]);
+    let want = if native["meta_info"]["finish_reason"]["type"] == "length" {
+        "length"
+    } else {
+        "stop"
+    };
+    assert_eq!(v["done_reason"], want);
+    let (_, body) = call(&app, "POST", "/api/generate", Some(g)).await;
+    let lines = ndjson_lines(&body);
+    assert_eq!(lines.last().unwrap()["done"], true);
+    assert_eq!(lines.last().unwrap()["done_reason"], want);
+    let joined: String = lines
+        .iter()
+        .map(|l| l["response"].as_str().unwrap())
+        .collect();
+    assert_eq!(json!(joined), native["text"]);
+
+    // An empty prompt (the CLI's load request) answers at once.
+    let (_, v) = post(
+        &app,
+        "/api/generate",
+        json!({"model": "tiny", "prompt": "", "stream": false}),
+    )
+    .await;
+    assert_eq!(v["done"], true);
+    assert_eq!(v["response"], "");
+
+    // `format` with a schema constrains the reply.
+    let schema = json!({"type": "object", "properties": {"a": {"enum": ["x", "y"]}},
+                        "required": ["a"], "additionalProperties": false,
+                        "x-guidance": {"whitespace_flexible": false}});
+    let (_, v) = post(
+        &app,
+        "/api/chat",
+        json!({"model": "tiny", "messages": msgs, "stream": false, "format": schema,
+               "options": {"temperature": 0, "num_predict": 60}}),
+    )
+    .await;
+    let out: Value = serde_json::from_str(v["message"]["content"].as_str().unwrap()).unwrap();
+    assert!(out["a"] == "x" || out["a"] == "y", "{v}");
+}
+
+#[tokio::test]
+async fn ollama_tags_show_and_root() {
+    let app = app();
+    let (s, text) = call(&app, "GET", "/api/tags", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["models"][0]["name"], "tiny");
+    let (_, v) = post(&app, "/api/show", json!({"model": "org/Qwen2-Instruct"})).await;
+    assert_eq!(v["details"]["family"], "Qwen2");
+    assert_eq!(v["model_info"]["Qwen2.context_length"], 2048);
+    assert_eq!(v["parameters"], "num_ctx 2048");
+    let (_, text) = call(&app, "GET", "/", None).await;
+    assert_eq!(text, "\"SGLang is running\"");
+}
+
+// ---------------------------------------------------------------------------
+// Responses API
+
+fn responses_app(tool_call_parser: Option<&str>, store: bool) -> Router {
+    router(Arc::new(
+        state_custom(
+            test_tokenizer(),
+            PLAIN_CHAT_TEMPLATE,
+            tool_call_parser,
+            None,
+        )
+        .with_response_store(store),
+    ))
+}
+
+#[tokio::test]
+async fn responses_match_chat_and_stream() {
+    let app = responses_app(None, true);
+    let req = json!({"model": "tiny", "input": "hi there", "instructions": "be brief",
+                     "max_output_tokens": 8, "temperature": 0});
+    let (s, v) = post(&app, "/v1/responses", req.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["object"], "response");
+    assert!(v["id"].as_str().unwrap().starts_with("resp_"));
+    let (_, chat) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi there"}],
+               "max_tokens": 8, "temperature": 0}),
+    )
+    .await;
+    let text = chat["choices"][0]["message"]["content"].as_str().unwrap();
+    let msg = &v["output"][0];
+    assert_eq!(msg["type"], "message");
+    assert_eq!(msg["content"][0]["type"], "output_text");
+    assert_eq!(msg["content"][0]["text"], text);
+    let finish = chat["choices"][0]["finish_reason"].as_str().unwrap();
+    assert_eq!(
+        v["status"],
+        if finish == "length" {
+            "incomplete"
+        } else {
+            "completed"
+        }
+    );
+    if finish == "length" {
+        assert_eq!(v["incomplete_details"]["reason"], "max_output_tokens");
+    }
+    assert_eq!(v["usage"]["input_tokens"], chat["usage"]["prompt_tokens"]);
+    assert_eq!(
+        v["usage"]["output_tokens"],
+        chat["usage"]["completion_tokens"]
+    );
+    assert_eq!(v["instructions"], "be brief");
+    assert_eq!(v["max_output_tokens"], 8);
+
+    // Stored: GET returns it.
+    let id = v["id"].as_str().unwrap();
+    let (s, got) = call(&app, "GET", &format!("/v1/responses/{id}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&got).unwrap(), v);
+
+    // Stream: created, in_progress, item added, part added, deltas, dones, completed.
+    let mut sr = req.clone();
+    sr["stream"] = json!(true);
+    let (s, body) = call(&app, "POST", "/v1/responses", Some(sr)).await;
+    assert_eq!(s, StatusCode::OK);
+    let evs = named_events(&body);
+    let kinds: Vec<&str> = evs.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        &kinds[..4],
+        [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.content_part.added"
+        ],
+        "{kinds:?}"
+    );
+    let n = kinds.len();
+    assert_eq!(
+        &kinds[n - 4..],
+        [
+            "response.output_text.done",
+            "response.content_part.done",
+            "response.output_item.done",
+            if finish == "length" {
+                "response.incomplete"
+            } else {
+                "response.completed"
+            }
+        ]
+    );
+    for (i, (k, d)) in evs.iter().enumerate() {
+        assert_eq!(d["type"], k.as_str());
+        assert_eq!(d["sequence_number"], i);
+    }
+    let joined: String = evs
+        .iter()
+        .filter(|(k, _)| k == "response.output_text.delta")
+        .map(|(_, d)| d["delta"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(joined, text);
+    let last = &evs[n - 1].1["response"];
+    assert_eq!(last["output"][0]["content"][0]["text"], text);
+    assert_eq!(
+        last["usage"]["output_tokens"],
+        chat["usage"]["completion_tokens"]
+    );
+    // The streamed response is stored too.
+    let sid = last["id"].as_str().unwrap();
+    let (s, _) = call(&app, "GET", &format!("/v1/responses/{sid}"), None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn responses_previous_response_continues_history() {
+    let app = responses_app(None, true);
+    let (_, first) = post(
+        &app,
+        "/v1/responses",
+        json!({"input": "one", "max_output_tokens": 4, "temperature": 0}),
+    )
+    .await;
+    let reply = first["output"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id = first["id"].as_str().unwrap();
+    let (s, second) = post(
+        &app,
+        "/v1/responses",
+        json!({"input": "two", "previous_response_id": id, "max_output_tokens": 4, "temperature": 0}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{second}");
+    assert_eq!(second["previous_response_id"], id);
+    // The same conversation spelled out as chat messages.
+    let (_, chat) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({"messages": [{"role": "user", "content": "one"}, {"role": "assistant", "content": reply},
+                             {"role": "user", "content": "two"}],
+               "max_tokens": 4, "temperature": 0}),
+    )
+    .await;
+    assert_eq!(
+        second["usage"]["input_tokens"],
+        chat["usage"]["prompt_tokens"]
+    );
+    assert_eq!(
+        second["output"][0]["content"][0]["text"],
+        chat["choices"][0]["message"]["content"]
+    );
+    // store=false is not kept.
+    let (_, unstored) = post(
+        &app,
+        "/v1/responses",
+        json!({"input": "x", "store": false, "max_output_tokens": 2}),
+    )
+    .await;
+    let uid = unstored["id"].as_str().unwrap();
+    assert_eq!(
+        call(&app, "GET", &format!("/v1/responses/{uid}"), None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn responses_function_calls() {
+    let app = responses_app(Some("qwen25"), true);
+    let tools = json!([{"type": "function", "name": "get_weather", "description": "weather",
+        "parameters": {"type": "object", "properties": {"unit": {"enum": ["c", "f"]}},
+                       "required": ["unit"], "additionalProperties": false}}]);
+    let req = json!({"input": "weather?", "tools": tools, "max_output_tokens": 120, "temperature": 0,
+        "tool_choice": {"type": "function", "name": "get_weather"}, "parallel_tool_calls": false});
+    let (s, v) = post(&app, "/v1/responses", req.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let call_item = v["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["type"] == "function_call")
+        .expect("a call");
+    assert_eq!(call_item["name"], "get_weather");
+    assert!(call_item["call_id"].as_str().unwrap().starts_with("call_"));
+    let args: Value = serde_json::from_str(call_item["arguments"].as_str().unwrap()).unwrap();
+    assert!(["c", "f"].contains(&args["unit"].as_str().unwrap()), "{v}");
+    assert_eq!(v["parallel_tool_calls"], false);
+
+    // Stream: argument deltas join to the same arguments.
+    let mut sr = req.clone();
+    sr["stream"] = json!(true);
+    let (_, body) = call(&app, "POST", "/v1/responses", Some(sr)).await;
+    let evs = named_events(&body);
+    let added = evs
+        .iter()
+        .find(|(k, d)| k == "response.output_item.added" && d["item"]["type"] == "function_call")
+        .expect("call added");
+    assert_eq!(added.1["item"]["name"], "get_weather");
+    let joined: String = evs
+        .iter()
+        .filter(|(k, _)| k == "response.function_call_arguments.delta")
+        .map(|(_, d)| d["delta"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(serde_json::from_str::<Value>(&joined).unwrap(), args);
+    let done = evs
+        .iter()
+        .find(|(k, _)| k == "response.function_call_arguments.done")
+        .unwrap();
+    assert_eq!(done.1["arguments"], joined);
+
+    // The call and its output go back in as input items.
+    let (s, next) = post(
+        &app,
+        "/v1/responses",
+        json!({"input": [
+            {"role": "user", "content": "weather?"},
+            {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"unit\":\"c\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "21C"}],
+            "tools": tools, "tool_choice": "none", "max_output_tokens": 4, "temperature": 0}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{next}");
+    assert_eq!(next["output"][0]["type"], "message");
+
+    // Only function tools are served.
+    let (s, e) = post(
+        &app,
+        "/v1/responses",
+        json!({"input": "x", "tools": [{"type": "web_search"}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("web_search"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn responses_json_schema_format() {
+    let app = responses_app(None, false);
+    let (s, v) = post(
+        &app,
+        "/v1/responses",
+        json!({"input": "x", "max_output_tokens": 60, "temperature": 0,
+               "text": {"format": {"type": "json_schema", "name": "r", "schema":
+                   {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"],
+                    "additionalProperties": false, "x-guidance": {"whitespace_flexible": false}}}}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let text = v["output"][0]["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert!(parsed["ok"].is_boolean(), "{text}");
+    assert_eq!(v["text"]["format"]["type"], "json_schema");
+}
+
+#[tokio::test]
+async fn responses_store_errors() {
+    let off = responses_app(None, false);
+    for (body, param) in [
+        (
+            json!({"input": "x", "previous_response_id": "resp_1"}),
+            "previous_response_id",
+        ),
+        (json!({"input": "x", "background": true}), "background"),
+    ] {
+        let (s, e) = post(&off, "/v1/responses", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(
+            e["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Response store is disabled"),
+            "{e}"
+        );
+        assert_eq!(e["error"]["param"], param);
+    }
+    assert_eq!(
+        call(&off, "GET", "/v1/responses/resp_1", None).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let on = responses_app(None, true);
+    let (s, e) = post(
+        &on,
+        "/v1/responses",
+        json!({"input": "x", "background": true, "store": false}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        e["error"]["message"],
+        "background=true requires store=true."
+    );
+    let (s, e) = post(
+        &on,
+        "/v1/responses",
+        json!({"input": "x", "previous_response_id": "resp_nope"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(
+        e["error"]["message"],
+        "Response with id 'resp_nope' not found."
+    );
+    let (s, body) = call(&on, "GET", "/v1/responses/abc", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        body.contains("Expected an ID that begins with 'resp'"),
+        "{body}"
+    );
+    let (s, e) = post(
+        &on,
+        "/v1/responses",
+        json!({"input": "x", "model": "other"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(e["error"]["message"], "The model 'other' does not exist");
+    let (s, e) = post(
+        &on,
+        "/v1/responses",
+        json!({"input": [{"type": "web_search_call"}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_background_and_cancel() {
+    let app = responses_app(None, true);
+    let (s, v) = post(
+        &app,
+        "/v1/responses",
+        json!({"input": "hi", "background": true, "max_output_tokens": 6, "temperature": 0}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"], "queued");
+    assert_eq!(v["background"], true);
+    let id = v["id"].as_str().unwrap().to_string();
+    let mut done = Value::Null;
+    for _ in 0..200 {
+        let (_, got) = call(&app, "GET", &format!("/v1/responses/{id}"), None).await;
+        let got: Value = serde_json::from_str(&got).unwrap();
+        if got["status"] != "queued" && got["status"] != "in_progress" {
+            done = got;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        ["completed", "incomplete"].contains(&done["status"].as_str().unwrap()),
+        "{done}"
+    );
+    assert_eq!(done["usage"]["output_tokens"], 6);
+    // Cancelling a finished response returns it unchanged.
+    let (s, c) = post(&app, &format!("/v1/responses/{id}/cancel"), json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(c, done);
+
+    // A long run cancelled while it is going.
+    let (_, v) = post(
+        &app,
+        "/v1/responses",
+        json!({"input": "hi", "background": true, "max_output_tokens": 400, "temperature": 0,
+               "ignore_eos": true}),
+    )
+    .await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let (s, c) = post(&app, &format!("/v1/responses/{id}/cancel"), json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    if c["status"] != "completed" && c["status"] != "incomplete" {
+        assert_eq!(c["status"], "cancelled", "{c}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let (_, got) = call(&app, "GET", &format!("/v1/responses/{id}"), None).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&got).unwrap()["status"],
+            "cancelled"
+        );
+    }
+    assert_eq!(
+        post(&app, "/v1/responses/resp_missing/cancel", json!({}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn cohere_embed_matches_openai_embeddings() {
+    let app = app();
+    let (s, v) = post(
+        &app,
+        "/v2/embed",
+        json!({"texts": ["hello world", "abc"], "embedding_types": ["float", "base64", "ubinary", "binary"],
+               "output_dimension": 16}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["response_type"], "embeddings_by_type");
+    assert!(v["id"].as_str().unwrap().starts_with("embd-"));
+    assert_eq!(v["texts"], json!(["hello world", "abc"]));
+    assert_eq!(v["meta"]["api_version"]["version"], "2");
+    let (_, o) = post(
+        &app,
+        "/v1/embeddings",
+        json!({"input": ["hello world", "abc"], "dimensions": 16}),
+    )
+    .await;
+    let (_, ob) = post(
+        &app,
+        "/v1/embeddings",
+        json!({"input": ["hello world", "abc"], "dimensions": 16, "encoding_format": "base64"}),
+    )
+    .await;
+    // Same values as /v1/embeddings, up to batch-order rounding.
+    for i in 0..2 {
+        let row: Vec<f64> = serde_json::from_value(v["embeddings"]["float"][i].clone()).unwrap();
+        let theirs: Vec<f64> = serde_json::from_value(o["data"][i]["embedding"].clone()).unwrap();
+        assert_eq!(row.len(), 16);
+        assert!(row.iter().zip(&theirs).all(|(a, b)| (a - b).abs() < 1e-5));
+        assert_eq!(
+            v["embeddings"]["base64"][i].as_str().unwrap().len(),
+            ob["data"][i]["embedding"].as_str().unwrap().len()
+        );
+        let bytes: Vec<u64> = row
+            .chunks(8)
+            .map(|c| c.iter().fold(0, |b, &x| (b << 1) | u64::from(x >= 0.0)))
+            .collect();
+        assert_eq!(v["embeddings"]["ubinary"][i], json!(bytes));
+        let signed: Vec<i64> = bytes.iter().map(|&b| b as i64 - 128).collect();
+        assert_eq!(v["embeddings"]["binary"][i], json!(signed));
+    }
+    assert_eq!(
+        v["meta"]["billed_units"]["input_tokens"],
+        o["usage"]["prompt_tokens"]
+    );
+    assert_eq!(v["meta"]["billed_units"]["image_tokens"], 0);
+
+    // Only float by default; unrequested types are left out.
+    let (_, d) = post(&app, "/v2/embed", json!({"texts": ["abc"]})).await;
+    assert_eq!(d["embeddings"].as_object().unwrap().len(), 1);
+
+    // Truncation to max_tokens keeps the start (END) or the end (START).
+    let long = "one two three four five six seven eight";
+    let (_, ids) = post(&app, "/v1/embeddings", json!({"input": [long]})).await;
+    let n = ids["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(n > 4);
+    for mode in ["END", "START"] {
+        let (s, t) = post(
+            &app,
+            "/v2/embed",
+            json!({"texts": [long], "truncate": mode, "max_tokens": 4}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{t}");
+        assert_eq!(t["meta"]["billed_units"]["input_tokens"], 4);
+    }
+    let (s, e) = post(
+        &app,
+        "/v2/embed",
+        json!({"texts": [long], "truncate": "NONE", "max_tokens": 4}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        e["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("truncate=NONE"),
+        "{e}"
+    );
+    assert_eq!(e["error"]["type"], "BadRequestError");
+
+    // Text `inputs` go through the chat template.
+    let (s, t) = post(
+        &app,
+        "/v2/embed",
+        json!({"inputs": [{"content": [{"type": "text", "text": "abc"}]}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert!(t["texts"].is_null());
+
+    for (body, status) in [
+        (json!({"texts": []}), StatusCode::BAD_REQUEST),
+        (
+            json!({"texts": ["a"], "images": ["x"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({"images": ["data:x"]}), StatusCode::BAD_REQUEST),
+        (
+            json!({"texts": ["a"], "embedding_types": ["binary"], "output_dimension": 12}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"texts": ["a"], "model": "nope"}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (s, e) = post(&app, "/v2/embed", body.clone()).await;
+        assert_eq!(s, status, "{body} {e}");
+        assert_eq!(e["error"]["code"], status.as_u16());
+    }
+}

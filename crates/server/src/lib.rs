@@ -1,10 +1,16 @@
 //! HTTP server for sglang-rs: OpenAI-compatible `/v1/completions`,
 //! `/v1/chat/completions`, `/v1/embeddings` and `/v1/models`, and SGLang's
 //! native `/generate`, `/encode`, `/health`, `/health_generate`, `/get_model_info` and
-//! `/get_server_info` (SGLang's `http_server.py` and `serving_*.py`).
+//! `/get_server_info` (SGLang's `http_server.py` and `serving_*.py`), plus
+//! the Anthropic, Ollama, Responses and Cohere embed wire formats.
 
+pub(crate) mod anthropic;
+mod cohere;
+mod compat;
 pub mod metrics;
+mod ollama;
 pub mod protocol;
+mod responses;
 pub mod worker;
 
 use std::convert::Infallible;
@@ -57,6 +63,8 @@ pub struct ServerState {
     pub enable_custom_logit_processor: bool,
     /// `--enable-watermark` with its `--watermark-config`.
     pub watermark: Option<WatermarkServerConfig>,
+    /// Stored Responses-API responses (`--enable-response-store`).
+    responses: Option<responses::Store>,
     created: u64,
     next_id: AtomicU64,
 }
@@ -85,6 +93,7 @@ impl ServerState {
             metrics: None,
             enable_custom_logit_processor: false,
             watermark: None,
+            responses: None,
             created: now(),
             next_id: AtomicU64::new(1),
         }
@@ -107,6 +116,13 @@ impl ServerState {
     /// Lets requests name a custom logit processor.
     pub fn with_custom_logit_processor(mut self, enable: bool) -> Self {
         self.enable_custom_logit_processor = enable;
+        self
+    }
+
+    /// Keeps Responses-API responses for `previous_response_id`,
+    /// retrieval and background runs (`--enable-response-store`).
+    pub fn with_response_store(mut self, enable: bool) -> Self {
+        self.responses = enable.then(responses::Store::default);
         self
     }
 
@@ -194,6 +210,17 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/encode", post(encode_native))
         .route("/v1/score", post(score))
         .route("/v1/rerank", post(rerank))
+        .route("/v1/messages", post(anthropic::messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
+        .route("/v1/responses", post(responses::create))
+        .route("/v1/responses/{id}", get(responses::retrieve))
+        .route("/v1/responses/{id}/cancel", post(responses::cancel))
+        .route("/v2/embed", post(cohere::embed_v2))
+        .route("/api/chat", post(ollama::chat))
+        .route("/api/generate", post(ollama::generate))
+        .route("/api/tags", get(ollama::tags))
+        .route("/api/show", post(ollama::show))
+        .route("/", get(root))
         .route("/load_lora_adapter", post(load_lora_adapter))
         .route("/unload_lora_adapter", post(unload_lora_adapter))
         .with_state(state)
@@ -239,6 +266,10 @@ async fn metrics_text(State(s): State<Arc<ServerState>>) -> Response {
         body,
     )
         .into_response()
+}
+
+async fn root() -> Json<&'static str> {
+    Json("SGLang is running")
 }
 
 async fn health() -> StatusCode {
@@ -1453,6 +1484,38 @@ fn reasoning_keeps_special_tokens(name: &str, req: &ChatRequest) -> bool {
     }
 }
 
+fn render_chat(template: &ChatTemplate, req: &ChatRequest, tools: &ToolSetup) -> Result<String> {
+    let msgs = chat_messages_json(&req.messages)?;
+    template
+        .render_with_kwargs(
+            &msgs,
+            true,
+            tools.template_tools.as_ref(),
+            req.chat_template_kwargs.as_ref(),
+        )
+        .map_err(|e| AppError::bad(e.to_string()))
+}
+
+/// The prompt ids a chat body would run with (for token counting).
+pub(crate) fn chat_prompt_ids(
+    s: &ServerState,
+    body: Value,
+) -> std::result::Result<Vec<u32>, compat::ChatError> {
+    let err = |e: AppError| compat::ChatError {
+        status: e.0,
+        message: e.1,
+    };
+    let req: ChatRequest =
+        serde_json::from_value(body).map_err(|e| compat::ChatError::bad(e.to_string()))?;
+    let template = s
+        .chat_template
+        .as_ref()
+        .ok_or_else(|| compat::ChatError::bad("this model has no chat template"))?;
+    let tools = tool_setup(s, &req).map_err(err)?;
+    let prompt = render_chat(template, &req, &tools).map_err(err)?;
+    encode(s, &prompt, false).map_err(err)
+}
+
 async fn chat_completions(
     State(s): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -1466,16 +1529,8 @@ async fn chat_completions(
     if req.messages.is_empty() {
         return Err(AppError::bad("messages is empty"));
     }
-    let msgs = chat_messages_json(&req.messages)?;
     let tools = Arc::new(tool_setup(&s, &req)?);
-    let prompt = template
-        .render_with_kwargs(
-            &msgs,
-            true,
-            tools.template_tools.as_ref(),
-            req.chat_template_kwargs.as_ref(),
-        )
-        .map_err(|e| AppError::bad(e.to_string()))?;
+    let prompt = render_chat(template, &req, &tools)?;
     let reasoning = reasoning_setup(&s, &req, &prompt).map(Arc::new);
     let ids = encode(&s, &prompt, false)?;
     let constraint = match &tools.constraint {
@@ -1540,6 +1595,10 @@ async fn chat_completions(
 
     if req.stream {
         let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+        let continuous = req
+            .stream_options
+            .as_ref()
+            .is_some_and(|o| o.include_usage && o.continuous_usage_stats);
         let mut started = vec![false; n];
         let mut usage = vec![(0usize, 0usize, 0usize); n];
         let mut parsers: Vec<Option<ToolCallParser>> = (0..n).map(|_| tools.parser()).collect();
@@ -1629,6 +1688,16 @@ async fn chat_completions(
                         "index": i, "delta": {}, "logprobs": null,
                         "finish_reason": reason, "matched_stop": matched,
                     })));
+                }
+                if continuous {
+                    let u = json!(Usage::new(
+                        o.prompt_tokens,
+                        o.completion_tokens,
+                        o.cached_tokens
+                    ));
+                    for c in &mut out {
+                        c["usage"] = u.clone();
+                    }
                 }
                 out
             }

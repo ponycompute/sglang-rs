@@ -50,6 +50,9 @@ pub struct Extras {
 pub struct StreamOptions {
     #[serde(default)]
     pub include_usage: bool,
+    /// Puts the running usage on every chunk (SGLang's extension).
+    #[serde(default)]
+    pub continuous_usage_stats: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

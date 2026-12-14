@@ -704,8 +704,20 @@ on disconnect.
   OpenAI routes `model: "base:adapter"` picks the adapter first, as
   SGLang's `_resolve_lora_path` does.
 
-Not ported: images, cross-encoder rerank, the Responses API, API keys and
-multiple tokenizer workers.
+* Other wire formats run through the chat path, so templates, parsers and
+  constraints behave the same: Anthropic `/v1/messages` (`anthropic.rs`)
+  and Ollama `/api/chat` / `/api/generate` (`ollama.rs`) translate the body
+  into a chat request and re-shape the reply or the SSE chunks;
+  `compat.rs` holds the shared pieces (calling the chat handler in
+  process, reading its SSE, the `thinking` switch per reasoning parser).
+  The Responses API (`responses.rs`) does the same and, with
+  `--enable-response-store`, keeps each response with the chat messages it
+  ended on, so `previous_response_id` replays them; `background` runs are
+  tokio tasks that cancel drops. Cohere `/v2/embed` (`cohere.rs`) sits on
+  the embedding path with request-scoped truncation.
+
+Not ported: images, cross-encoder rerank, API keys and multiple tokenizer
+workers.
 
 ## 9. Suggested next steps
 

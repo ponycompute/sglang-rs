@@ -83,7 +83,7 @@ tests use small randomly initialised models.
 | Quantization (FP8, AWQ, GPTQ, ...) | `layers/quantization/` | | needs GPU |
 | LoRA adapters (multi-LoRA batching) | `lora/` | | not started |
 | Vision / multimodal models | `multimodal/`, `models/*vl*` | | not started |
-| Embedding / reward / classify models | `entrypoints/openai/serving_embedding.py` | | not started |
+| Embedding / reward / classify models | `entrypoints/openai/serving_embedding.py`, `layers/pooler.py` | Embeddings from any loaded Llama-family model: `GenerateRequest::embed` with `Pooling::{Last, Mean, Cls}` (`--embedding-pooling`), pooled from the final-norm hidden states across prefill chunks, L2-normalized by the server. Reward and classification heads are not ported | partial |
 | Safetensors weight loading (Hugging Face names, sharded files) | `model_loader/` | `Llama::from_dir` | done |
 
 ## Serving and APIs
@@ -98,7 +98,7 @@ tests use small randomly initialised models.
 | OpenAI `/v1/models` | `entrypoints/http_server.py` | `crates/server` | done |
 | Native `/generate`, `/health`, `/health_generate`, `/get_model_info`, `/get_server_info` | `entrypoints/http_server.py` | `crates/server`: single and batch text or ids, `sampling_params` in SGLang's JSON, logprobs, streaming | done |
 | Server launcher (`launch_server` flags) | `server_args.py`, `launch_server.py` | `sglang-rs` binary: model path, dummy weights, KV size, chunked prefill, mixed chunk, policy, overlap, priority, NGRAM speculation, grammar backend, page size, device | partial |
-| `/v1/embeddings`, `/v1/rerank`, `/v1/score` | `entrypoints/openai/serving_*` | | not started |
+| `/v1/embeddings`, `/v1/rerank`, `/v1/score` | `entrypoints/openai/serving_*` | `crates/server`: `/v1/embeddings` (string, strings, ids or id lists; `encoding_format` float or base64; `dimensions`) and native `/encode`. Rerank and score are not started | partial |
 | Tool / function calling parsers | `function_call/` | `crates/function-call`: 11 of SGLang's 52 `--tool-call-parser` names (`hermes`, `qwen`, `qwen25`, `llama3`, `mistral`, `deepseekv3`, `deepseekv31`, `kimi_k2`, `glm`, `qwen3_coder`, `pythonic`), streaming deltas, unknown tools dropped; `tool_choice` `required` / named through a JSON-schema constraint (`json_array_parser.py`). Not ported: the other model formats, structural-tag constraints for `auto`, `SGLANG_FORWARD_UNKNOWN_TOOLS` | partial |
 | Reasoning content parser | `parser/` | | not started |
 | Responses API, Anthropic / Ollama / Cohere APIs | `entrypoints/*` | | not started |

@@ -587,3 +587,118 @@ async fn chat_tool_choice_errors() {
         assert!(v["message"].as_str().unwrap().contains(needle), "{v}");
     }
 }
+
+#[tokio::test]
+async fn embeddings_float_base64_dimensions_and_encode() {
+    let app = app();
+    let (s, v) = post(
+        &app,
+        "/v1/embeddings",
+        json!({"input": ["hello world", "the cat sat"], "model": "tiny"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["object"], "list");
+    let data = v["data"].as_array().unwrap();
+    assert_eq!(data.len(), 2);
+    let e0: Vec<f32> = serde_json::from_value(data[0]["embedding"].clone()).unwrap();
+    let e1: Vec<f32> = serde_json::from_value(data[1]["embedding"].clone()).unwrap();
+    assert_eq!(e0.len(), ModelConfig::tiny(8).hidden_size);
+    assert_eq!(data[1]["index"], 1);
+    let norm: f32 = e0.iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-4, "{norm}");
+    assert_ne!(e0, e1);
+    let tok = test_tokenizer();
+    let n0 = tok.encode("hello world", true).unwrap().len();
+    let n1 = tok.encode("the cat sat", true).unwrap().len();
+    assert_eq!(v["usage"]["prompt_tokens"], n0 + n1);
+    assert_eq!(v["usage"]["total_tokens"], n0 + n1);
+
+    // The same text alone, base64.
+    let (_, b) = post(
+        &app,
+        "/v1/embeddings",
+        json!({"input": "hello world", "encoding_format": "base64"}),
+    )
+    .await;
+    // Batched and single runs can differ in the last bits.
+    let s64 = b["data"][0]["embedding"].as_str().unwrap();
+    assert_eq!(s64.len(), (e0.len() * 4).div_ceil(3) * 4);
+    let eb = unbase64_f32(s64);
+    assert_eq!(eb.len(), e0.len());
+    for (a, b) in eb.iter().zip(&e0) {
+        assert!((a - b).abs() < 1e-5);
+    }
+
+    // Token ids give the same embedding as their text.
+    let ids = tok.encode("hello world", true).unwrap();
+    let (_, t) = post(&app, "/v1/embeddings", json!({"input": ids})).await;
+    let et: Vec<f32> = serde_json::from_value(t["data"][0]["embedding"].clone()).unwrap();
+    for (a, b) in et.iter().zip(&e0) {
+        assert!((a - b).abs() < 1e-5);
+    }
+
+    // dimensions keeps a prefix and normalizes again.
+    let (_, d) = post(
+        &app,
+        "/v1/embeddings",
+        json!({"input": "hello world", "dimensions": 4}),
+    )
+    .await;
+    let ed: Vec<f32> = serde_json::from_value(d["data"][0]["embedding"].clone()).unwrap();
+    assert_eq!(ed.len(), 4);
+    let mut want = e0[..4].to_vec();
+    normalize(&mut want);
+    for (a, b) in ed.iter().zip(&want) {
+        assert!((a - b).abs() < 1e-5);
+    }
+
+    // Native /encode.
+    let (s, n) = post(&app, "/encode", json!({"text": "hello world"})).await;
+    assert_eq!(s, StatusCode::OK, "{n}");
+    let en: Vec<f32> = serde_json::from_value(n["embedding"].clone()).unwrap();
+    for (a, b) in en.iter().zip(&e0) {
+        assert!((a - b).abs() < 1e-5);
+    }
+    assert_eq!(n["meta_info"]["prompt_tokens"], n0);
+    let (_, nb) = post(&app, "/encode", json!({"text": ["a b", "c"]})).await;
+    assert_eq!(nb.as_array().unwrap().len(), 2);
+
+    // Errors.
+    for bad in [
+        json!({"input": "x", "encoding_format": "hex"}),
+        json!({"input": "x", "dimensions": 0}),
+        json!({"input": "x", "dimensions": 100000}),
+        json!({"input": []}),
+    ] {
+        let (s, e) = post(&app, "/v1/embeddings", bad.clone()).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} {e}");
+    }
+}
+
+#[test]
+fn base64_matches_known_values() {
+    // 1.0f32 = 00 00 80 3f.
+    assert_eq!(base64_f32(&[1.0]), "AACAPw==");
+    assert_eq!(base64_f32(&[1.0, -2.0]), "AACAPwAAAMA=");
+    assert_eq!(base64_f32(&[]), "");
+}
+
+fn unbase64_f32(s: &str) -> Vec<f32> {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bits = 0u32;
+    let mut nbits = 0;
+    let mut bytes = Vec::new();
+    for c in s.bytes().filter(|&c| c != b'=') {
+        bits = bits << 6 | T.iter().position(|&t| t == c).unwrap() as u32;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            bytes.push((bits >> nbits) as u8);
+        }
+    }
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}

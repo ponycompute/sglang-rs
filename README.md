@@ -16,7 +16,7 @@ policy logic, where Rust's ownership model fits well and no GPU is needed:
 | `sglang-engine` | `managers/scheduler.py` event loops, `tp_worker.py`, `speculative/ngram_*`, `entrypoints/engine.py` | the loop that ties it together: scheduling, forward, sampling with penalties and grammar masks, detokenizing with stop strings, overlap scheduling on a runner thread, n-gram speculative decoding, abort |
 | `sglang-grammar` | `srt/constrained/` | structured output: regex, JSON schema, `json_object`, choices (own DFA backend), EBNF and structural tags (llguidance), rollback, jump-forward |
 | `sglang-function-call` | `srt/function_call/` | tool-call parsers for Qwen / Hermes, Llama 3, Mistral, DeepSeek V3 and V3.1, Kimi K2, GLM-4.5, Qwen3-Coder and Pythonic markup, streamed as name and argument deltas |
-| `sglang-server` | `srt/entrypoints/http_server.py`, `entrypoints/openai/serving_*.py`, `server_args.py` | OpenAI-compatible `/v1/completions`, `/v1/chat/completions`, `/v1/models`; native `/generate`, `/health`, `/get_model_info`, `/get_server_info`; SSE streaming; tool calls (`--tool-call-parser`, `tool_choice`); the `sglang-rs` launcher |
+| `sglang-server` | `srt/entrypoints/http_server.py`, `entrypoints/openai/serving_*.py`, `server_args.py` | OpenAI-compatible `/v1/completions`, `/v1/chat/completions`, `/v1/embeddings`, `/v1/models`; native `/generate`, `/encode`, `/health`, `/get_model_info`, `/get_server_info`; SSE streaming; tool calls (`--tool-call-parser`, `tool_choice`); the `sglang-rs` launcher |
 
 ## Run a server
 

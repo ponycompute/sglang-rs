@@ -48,6 +48,9 @@ pub(crate) struct RowPlan {
     pub kind: RowKind,
     /// Prompt logprobs to compute from this row's logits.
     pub score: Option<ScorePlan>,
+    /// Hidden states to return instead of logits (an embedding request):
+    /// every new token's when true, the last token's when false.
+    pub hidden: Option<bool>,
 }
 
 /// Prompt positions to score in an extend row: the logits at row index
@@ -91,6 +94,8 @@ pub(crate) struct RowResult {
     /// Logprobs of `ScorePlan::targets`, from the raw logits (no
     /// temperature or penalties, as SGLang's input logprobs).
     pub prompt_logprobs: Vec<SampledToken>,
+    /// Hidden states, for a row with `RowPlan::hidden`.
+    pub hidden: Vec<f32>,
 }
 
 pub(crate) enum RunnerMsg {
@@ -202,6 +207,8 @@ impl Runner {
                 start: r.start,
                 kv_indices: &r.kv_indices[..r.start + r.tokens.len()],
                 logits: match r.kind {
+                    _ if r.hidden == Some(true) => Logits::HiddenAll,
+                    _ if r.hidden == Some(false) => Logits::HiddenLast,
                     _ if r.score.is_some() => Logits::All,
                     RowKind::Extend { sample: false } => Logits::None,
                     RowKind::Extend { sample: true } | RowKind::Decode => Logits::Last,
@@ -223,7 +230,13 @@ impl Runner {
                 drafts: nd,
                 grammar_failed: false,
                 prompt_logprobs: Vec::new(),
+                hidden: Vec::new(),
             };
+            if r.hidden.is_some() {
+                res.hidden = l;
+                out.push(res);
+                continue;
+            }
             if let Some(sp) = &r.score {
                 for (i, &target) in sp.targets.iter().enumerate() {
                     let j = sp.from + i;

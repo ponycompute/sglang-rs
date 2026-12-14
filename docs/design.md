@@ -419,6 +419,27 @@ are kept. `/generate` returns `input_token_logprobs` and
 `input_top_logprobs`; `/v1/completions` with `echo` and `logprobs` puts the
 prompt tokens in front of the generated ones, with text offsets from 0.
 
+### Embeddings
+
+An embedding request is a `GenerateRequest` with `embed: Some(pooling)`.
+It goes through the same scheduler as generation, so it is batched,
+chunked and retracted like any prompt, with a length limit of one token
+that it never uses. Its extend rows run without sampling and ask the model
+for hidden states instead of logits (`Logits::HiddenAll` or `HiddenLast`:
+the rows after the final RMSNorm, before the LM head). The engine pools
+them per request: `Last` takes the last prompt position from the final
+chunk, `Cls` the first position, and `Mean` sums every position once
+(positions recomputed after a retraction are not counted again) and
+divides at the end. `Mean` and `Cls` cap the prefix match at 0, since a
+cached position has no hidden state; `Last` can use the cache, because the
+last prompt token is always recomputed. When the final chunk's result
+arrives the request finishes with `RequestOutput::embedding` and its
+prompt enters the radix cache; with overlap, a decode row the scheduler
+already planned for it is dropped. The server cuts the vector to
+`dimensions` if given, L2-normalizes it as SGLang's `Pooler` does, and
+encodes it as floats or base64 (little-endian f32). SGLang picks the
+pooling from the model class; here `--embedding-pooling` sets it.
+
 ## 7b. Tool calls (`crates/function-call`)
 
 SGLang has one detector class per model markup, each a hand-written
@@ -472,11 +493,14 @@ on disconnect.
 * `/generate` takes SGLang's `GenerateReqInput` (text or ids, single or
   batch, `sampling_params` in SGLang's JSON) and returns `text`,
   `output_ids` and `meta_info` with SGLang's `finish_reason` shape.
+* `/v1/embeddings` follows `serving_embedding.py` (`input` as a string,
+  strings, ids or id lists; `encoding_format`; `dimensions`), and `/encode`
+  takes `EmbeddingReqInput` and returns `embedding` and `meta_info`.
 * Streaming is server-sent events ending in `data: [DONE]`. Text never shows
   a partial stop string, because the engine holds it back.
 * Errors use OpenAI's body (`{"object": "error", "message", "type", "code"}`).
 
-Not ported: reasoning parsers, images, embeddings, the
+Not ported: reasoning parsers, images, rerank and score, the
 Responses API, metrics, API keys and multiple tokenizer workers.
 
 ## 9. Suggested next steps

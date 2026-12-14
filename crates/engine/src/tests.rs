@@ -540,3 +540,110 @@ fn prompt_logprobs_match_the_model_with_chunks_overlap_and_cache() {
         Err(EngineError::InvalidRequest(_))
     ));
 }
+
+fn reference_hidden(prompt: &[u32]) -> Vec<Vec<f32>> {
+    let tok = test_tokenizer();
+    let mcfg = ModelConfig::tiny(tok.vocab_size());
+    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let mut kv = model.new_kv_pool(64);
+    let slots: Vec<usize> = (0..prompt.len()).collect();
+    let rows = [sglang_model::RowInput {
+        tokens: prompt,
+        start: 0,
+        kv_indices: &slots,
+        logits: sglang_model::Logits::HiddenAll,
+    }];
+    let h = model.forward(&rows, &mut kv).unwrap().remove(0);
+    h.chunks_exact(mcfg.hidden_size)
+        .map(|r| r.to_vec())
+        .collect()
+}
+
+fn assert_close(a: &[f32], b: &[f32], what: &str) {
+    assert_eq!(a.len(), b.len(), "{what}");
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        assert!((x - y).abs() < 1e-4, "{what} [{i}]: {x} vs {y}");
+    }
+}
+
+#[test]
+fn embeddings_match_the_model_with_chunks_overlap_cache_and_retraction() {
+    let prompt = "hello world, the cat sat on the mat";
+    let ids = test_tokenizer().encode(prompt, false).unwrap();
+    let hidden = reference_hidden(&ids);
+    let dim = hidden[0].len();
+    let mean: Vec<f32> = (0..dim)
+        .map(|j| hidden.iter().map(|r| r[j]).sum::<f32>() / hidden.len() as f32)
+        .collect();
+    let expect = |p: Pooling| match p {
+        Pooling::Last => hidden.last().unwrap().clone(),
+        Pooling::Cls => hidden[0].clone(),
+        Pooling::Mean => mean.clone(),
+    };
+    let configs: [fn(&mut EngineConfig); 3] = [
+        |_| {},
+        |c| c.scheduler.chunked_prefill_size = Some(5),
+        |c| {
+            c.scheduler.chunked_prefill_size = Some(4);
+            c.overlap = true;
+        },
+    ];
+    for (k, cfg) in configs.into_iter().enumerate() {
+        let mut e = engine_with(cfg);
+        // Fill the prefix cache first, and run generation alongside.
+        e.generate(vec![req(&e, prompt, greedy(3))]).unwrap();
+        for p in [Pooling::Last, Pooling::Mean, Pooling::Cls] {
+            let r = GenerateRequest {
+                embed: Some(p),
+                ..req(&e, prompt, greedy(5))
+            };
+            let mut reqs = vec![r];
+            reqs.push(req(&e, "the the the hello", greedy(6)));
+            let got = e.generate(reqs).unwrap();
+            let c = &got[0];
+            assert!(c.token_ids.is_empty());
+            assert_eq!(c.prompt_tokens, ids.len());
+            assert_close(
+                c.embedding.as_ref().unwrap(),
+                &expect(p),
+                &format!("{k} {p:?}"),
+            );
+            assert_eq!(got[1].token_ids.len(), 6);
+            assert!(got[1].embedding.is_none());
+        }
+        assert_eq!(e.num_unfinished(), 0);
+    }
+
+    // Many embedding requests in a small pool, with generation pushing
+    // them out: each still gets its own embedding.
+    for overlap in [false, true] {
+        let mut e = engine_with(|c| {
+            c.scheduler.kv_capacity = 90;
+            c.scheduler.chunked_prefill_size = Some(8);
+            c.scheduler.new_token_ratio = Some(sglang_scheduler::NewTokenRatioConfig {
+                init: 0.05,
+                ..Default::default()
+            });
+            c.overlap = overlap;
+        });
+        let mut reqs: Vec<GenerateRequest> =
+            PROMPTS.iter().map(|p| req(&e, p, greedy(30))).collect();
+        for p in [Pooling::Mean, Pooling::Last, Pooling::Cls] {
+            reqs.push(GenerateRequest {
+                embed: Some(p),
+                ..req(&e, prompt, greedy(1))
+            });
+        }
+        let got = e.generate(reqs).unwrap();
+        for (c, p) in got[4..]
+            .iter()
+            .zip([Pooling::Mean, Pooling::Last, Pooling::Cls])
+        {
+            assert_close(
+                c.embedding.as_ref().unwrap(),
+                &expect(p),
+                &format!("pressure overlap {overlap} {p:?}"),
+            );
+        }
+    }
+}

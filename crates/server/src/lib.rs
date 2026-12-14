@@ -1,6 +1,6 @@
 //! HTTP server for sglang-rs: OpenAI-compatible `/v1/completions`,
-//! `/v1/chat/completions` and `/v1/models`, and SGLang's native
-//! `/generate`, `/health`, `/health_generate`, `/get_model_info` and
+//! `/v1/chat/completions`, `/v1/embeddings` and `/v1/models`, and SGLang's
+//! native `/generate`, `/encode`, `/health`, `/health_generate`, `/get_model_info` and
 //! `/get_server_info` (SGLang's `http_server.py` and `serving_*.py`).
 
 pub mod protocol;
@@ -19,7 +19,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use sglang_engine::{GenerateRequest, PromptLogprob, RequestOutput, SampledToken};
+use sglang_engine::{GenerateRequest, Pooling, PromptLogprob, RequestOutput, SampledToken};
 use sglang_function_call::{format_by_name, parse_complete, CallDelta, Tool, ToolCallParser};
 use sglang_grammar::GrammarSpec;
 use sglang_sampling::{FinishReason, SamplingParams};
@@ -41,6 +41,8 @@ pub struct ServerState {
     pub server_args: Value,
     /// `--tool-call-parser`: the format tool calls are parsed from.
     pub tool_call_parser: Option<String>,
+    /// How `/v1/embeddings` and `/encode` pool hidden states.
+    pub embedding_pooling: Pooling,
     created: u64,
     next_id: AtomicU64,
 }
@@ -64,6 +66,7 @@ impl ServerState {
             context_length,
             server_args,
             tool_call_parser: None,
+            embedding_pooling: Pooling::Last,
             created: now(),
             next_id: AtomicU64::new(1),
         }
@@ -73,6 +76,12 @@ impl ServerState {
     /// [`sglang_function_call::PARSER_NAMES`]).
     pub fn with_tool_call_parser(mut self, name: Option<String>) -> Self {
         self.tool_call_parser = name;
+        self
+    }
+
+    /// Sets how embeddings are pooled.
+    pub fn with_embedding_pooling(mut self, pooling: Pooling) -> Self {
+        self.embedding_pooling = pooling;
         self
     }
 
@@ -105,6 +114,8 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/generate", post(generate))
         .route("/v1/completions", post(completions))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/encode", post(encode_native))
         .with_state(state)
 }
 
@@ -207,6 +218,7 @@ struct Choice {
     prompt_tokens: usize,
     completion_tokens: usize,
     cached_tokens: usize,
+    embedding: Option<Vec<f32>>,
 }
 
 impl Choice {
@@ -218,6 +230,9 @@ impl Choice {
         self.prompt_tokens = o.prompt_tokens;
         self.completion_tokens = o.completion_tokens;
         self.cached_tokens = o.cached_tokens;
+        if o.embedding.is_some() {
+            self.embedding = o.embedding;
+        }
         if o.finish_reason.is_some() {
             self.finish = o.finish_reason;
         }
@@ -442,6 +457,7 @@ async fn generate(
                 top_logprobs_num: body.top_logprobs_num,
                 logprob_start_len,
                 priority: body.priority.unwrap_or(0),
+                embed: None,
             });
         }
     }
@@ -492,6 +508,166 @@ fn encode(s: &ServerState, text: &str, special: bool) -> Result<Vec<u32>> {
     s.tokenizer
         .encode(text, special)
         .map_err(|e| AppError::bad(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// /v1/embeddings and /encode
+
+/// Runs embedding requests and returns each pooled embedding, cut to
+/// `dimensions` and L2-normalized (SGLang's `Pooler` with `normalize`),
+/// with its prompt and cached token counts.
+async fn embed(
+    s: &ServerState,
+    inputs: Vec<Vec<u32>>,
+    dimensions: Option<usize>,
+) -> Result<Vec<(Vec<f32>, usize, usize)>> {
+    if inputs.is_empty() {
+        return Err(AppError::bad("the input is empty"));
+    }
+    if dimensions == Some(0) {
+        return Err(AppError::bad("dimensions must be at least 1"));
+    }
+    let reqs = inputs
+        .into_iter()
+        .map(|ids| GenerateRequest {
+            input_ids: ids,
+            embed: Some(s.embedding_pooling),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let n = reqs.len();
+    let choices = collect(s.engine.submit(reqs), n).await?;
+    choices
+        .into_iter()
+        .map(|c| {
+            if let Some(FinishReason::Abort(m)) = &c.finish {
+                return Err(AppError(StatusCode::INTERNAL_SERVER_ERROR, m.clone()));
+            }
+            let mut e = c.embedding.unwrap_or_default();
+            if let Some(d) = dimensions {
+                if d > e.len() {
+                    return Err(AppError::bad(format!(
+                        "dimensions ({d}) is larger than the model's hidden size ({})",
+                        e.len()
+                    )));
+                }
+                e.truncate(d);
+            }
+            normalize(&mut e);
+            Ok((e, c.prompt_tokens, c.cached_tokens))
+        })
+        .collect()
+}
+
+fn normalize(v: &mut [f32]) {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+    for x in v {
+        *x /= norm;
+    }
+}
+
+/// Standard base64 of the little-endian f32 bytes.
+fn base64_f32(v: &[f32]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            if k <= c.len() {
+                out.push(T[(n >> (18 - 6 * k)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+async fn embeddings(
+    State(s): State<Arc<ServerState>>,
+    Json(req): Json<EmbeddingRequest>,
+) -> Result<Response> {
+    let base64 = match req.encoding_format.as_deref() {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(f) => {
+            return Err(AppError::bad(format!(
+                "encoding_format must be float or base64, got {f}"
+            )))
+        }
+    };
+    let inputs = match &req.input {
+        Prompt::Text(t) => vec![encode(&s, t, true)?],
+        Prompt::Texts(ts) => ts
+            .iter()
+            .map(|t| encode(&s, t, true))
+            .collect::<Result<_>>()?,
+        Prompt::Ids(ids) => vec![ids.clone()],
+        Prompt::IdLists(l) => l.clone(),
+    };
+    let out = embed(&s, inputs, req.dimensions).await?;
+    let prompt_tokens: usize = out.iter().map(|o| o.1).sum();
+    let data: Vec<Value> = out
+        .into_iter()
+        .enumerate()
+        .map(|(i, (e, _, _))| {
+            json!({
+                "object": "embedding",
+                "index": i,
+                "embedding": if base64 { json!(base64_f32(&e)) } else { json!(e) },
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "object": "list",
+        "data": data,
+        "model": req.model.clone().unwrap_or_else(|| s.model_name.clone()),
+        "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
+    }))
+    .into_response())
+}
+
+async fn encode_native(
+    State(s): State<Arc<ServerState>>,
+    Json(body): Json<EncodeBody>,
+) -> Result<Response> {
+    let (inputs, batch): (Vec<Vec<u32>>, bool) = match (&body.text, &body.input_ids) {
+        (Some(_), Some(_)) => return Err(AppError::bad("give either text or input_ids, not both")),
+        (Some(OneOrManyText::One(t)), None) => (vec![encode(&s, t, true)?], false),
+        (Some(OneOrManyText::Many(ts)), None) => (
+            ts.iter()
+                .map(|t| encode(&s, t, true))
+                .collect::<Result<_>>()?,
+            true,
+        ),
+        (None, Some(IdsOrBatch::One(ids))) => (vec![ids.clone()], false),
+        (None, Some(IdsOrBatch::Many(ids))) => (ids.clone(), true),
+        (None, None) => return Err(AppError::bad("either text or input_ids should be provided")),
+    };
+    let out = embed(&s, inputs, body.dimensions).await?;
+    let bodies: Vec<Value> = out
+        .into_iter()
+        .map(|(e, prompt, cached)| {
+            json!({
+                "embedding": e,
+                "meta_info": {
+                    "id": s.id("embd"),
+                    "prompt_tokens": prompt,
+                    "cached_tokens": cached,
+                    "finish_reason": {"type": "length", "length": 0},
+                },
+            })
+        })
+        .collect();
+    Ok(Json(if batch {
+        Value::Array(bodies)
+    } else {
+        bodies.into_iter().next().unwrap()
+    })
+    .into_response())
 }
 
 // ---------------------------------------------------------------------------
@@ -599,6 +775,7 @@ async fn completions(
                 // echo + logprobs returns the prompt's logprobs too.
                 logprob_start_len: (req.echo && return_logprob).then_some(0),
                 priority: req.extras.priority.unwrap_or(0),
+                embed: None,
             });
         }
     }
@@ -981,6 +1158,7 @@ async fn chat_completions(
             top_logprobs_num: req.top_logprobs.unwrap_or(0),
             logprob_start_len: None,
             priority: req.extras.priority.unwrap_or(0),
+            embed: None,
         })
         .collect();
     let id = s.id("chatcmpl");

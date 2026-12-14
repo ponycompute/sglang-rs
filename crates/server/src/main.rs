@@ -72,6 +72,10 @@ struct Args {
     /// kimi_k2, llama3, mistral, pythonic, qwen (qwen25), qwen3_coder.
     #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(sglang_function_call::PARSER_NAMES))]
     tool_call_parser: Option<String>,
+    /// How /v1/embeddings and /encode pool hidden states: last (decoder
+    /// embedding models such as e5-mistral), mean, or cls.
+    #[arg(long, default_value = "last", value_parser = ["last", "mean", "cls"])]
+    embedding_pooling: String,
     #[arg(long, default_value_t = 0)]
     random_seed: u64,
     /// cpu, or cuda (needs a build with `--features cuda`; untested).
@@ -218,6 +222,7 @@ fn main() -> Result<(), String> {
         "speculative_algorithm": a.speculative_algorithm,
         "grammar_backend": a.grammar_backend,
         "tool_call_parser": a.tool_call_parser,
+        "embedding_pooling": a.embedding_pooling,
         "page_size": a.page_size,
         "device": a.device,
     });
@@ -267,7 +272,12 @@ fn main() -> Result<(), String> {
         context_length,
         args_json,
     )
-    .with_tool_call_parser(a.tool_call_parser.clone());
+    .with_tool_call_parser(a.tool_call_parser.clone())
+    .with_embedding_pooling(match a.embedding_pooling.as_str() {
+        "mean" => sglang_engine::Pooling::Mean,
+        "cls" => sglang_engine::Pooling::Cls,
+        _ => sglang_engine::Pooling::Last,
+    });
     let app = router(Arc::new(state));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

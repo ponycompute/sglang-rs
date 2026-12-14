@@ -30,6 +30,11 @@ pub enum Logits {
     Last,
     /// Every new token (speculative verification, prompt logprobs).
     All,
+    /// The final hidden state (after the last norm, before the LM head) of
+    /// the last token, for embeddings.
+    HiddenLast,
+    /// The final hidden states of every new token, for embeddings.
+    HiddenAll,
 }
 
 struct Layer {
@@ -243,7 +248,8 @@ impl Llama {
 
     /// Runs the rows, writes their KV into `kv`, and returns, per row, the
     /// logits it asked for (`[n, vocab]` flattened row-major, `n` = 0, 1
-    /// or the number of new tokens).
+    /// or the number of new tokens), or `[n, hidden]` hidden states for the
+    /// `Hidden*` kinds.
     pub fn forward(&self, rows: &[RowInput], kv: &mut KvPool) -> Result<Vec<Vec<f32>>> {
         let cfg = &self.cfg;
         let (nh, nkv, d) = (cfg.num_attention_heads, cfg.num_kv_heads(), cfg.head_dim());
@@ -352,11 +358,13 @@ impl Llama {
             let take = match r.logits {
                 _ if n == 0 => None,
                 Logits::None => None,
-                Logits::Last => Some((off + n - 1, 1)),
-                Logits::All => Some((off, n)),
+                Logits::Last | Logits::HiddenLast => Some((off + n - 1, 1)),
+                Logits::All | Logits::HiddenAll => Some((off, n)),
             };
+            let hidden = matches!(r.logits, Logits::HiddenLast | Logits::HiddenAll);
             out.push(match take {
                 None => Vec::new(),
+                Some((s, k)) if hidden => h.narrow(0, s, k)?.flatten_all()?.to_vec1::<f32>()?,
                 Some((s, k)) => self
                     .lm_head
                     .forward(&h.narrow(0, s, k)?)?

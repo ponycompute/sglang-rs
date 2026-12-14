@@ -233,3 +233,28 @@ pub fn openai_params(
         ..d
     }
 }
+
+/// OpenAI's `/v1/embeddings` body (SGLang's `EmbeddingRequest`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddingRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub input: Prompt,
+    /// `"float"` (the default) or `"base64"` (little-endian f32).
+    #[serde(default)]
+    pub encoding_format: Option<String>,
+    /// Keep the first this many dimensions (then normalize again).
+    #[serde(default)]
+    pub dimensions: Option<usize>,
+    #[serde(default)]
+    pub user: Option<String>,
+}
+
+/// SGLang's native `/encode` body (`EmbeddingReqInput`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct EncodeBody {
+    pub text: Option<OneOrManyText>,
+    pub input_ids: Option<IdsOrBatch>,
+    #[serde(default)]
+    pub dimensions: Option<usize>,
+}

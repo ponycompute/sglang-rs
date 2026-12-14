@@ -78,6 +78,90 @@ pub struct GenerateRequest {
     /// from this position on (SGLang's `logprob_start_len`; `None` is -1).
     pub logprob_start_len: Option<usize>,
     pub priority: i64,
+    /// Return a pooled hidden state instead of generating (an embedding
+    /// request). Sampling params other than the length limit are ignored.
+    pub embed: Option<Pooling>,
+}
+
+/// How an embedding is pooled from the final hidden states (SGLang's
+/// `PoolingType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pooling {
+    /// The last token's hidden state (decoder embedding models).
+    #[default]
+    Last,
+    /// The mean over every prompt position.
+    Mean,
+    /// The first token's hidden state.
+    Cls,
+}
+
+/// An embedding being pooled across a request's extend chunks.
+struct EmbedState {
+    pooling: Pooling,
+    dim: usize,
+    /// The sum of the hidden states of positions `[0, covered)` (Mean), or
+    /// the first (Cls) or last (Last) one.
+    acc: Vec<f32>,
+    covered: usize,
+}
+
+impl EmbedState {
+    /// Adds the hidden states of an extend row starting at `start`.
+    /// Positions that a retracted request recomputes count once.
+    fn add(&mut self, start: usize, hidden: &[f32], last_chunk: bool) {
+        if hidden.is_empty() {
+            return;
+        }
+        let dim = self.dim;
+        match self.pooling {
+            Pooling::Last => {
+                if last_chunk {
+                    self.acc = hidden[hidden.len() - dim..].to_vec();
+                }
+            }
+            Pooling::Cls => {
+                if start == 0 && self.acc.is_empty() {
+                    self.acc = hidden[..dim].to_vec();
+                }
+            }
+            Pooling::Mean => {
+                if self.acc.is_empty() {
+                    self.acc = vec![0.0; dim];
+                }
+                for (i, row) in hidden.chunks_exact(dim).enumerate() {
+                    if start + i < self.covered {
+                        continue;
+                    }
+                    for (a, h) in self.acc.iter_mut().zip(row) {
+                        *a += h;
+                    }
+                }
+                self.covered = self.covered.max(start + hidden.len() / dim);
+            }
+        }
+    }
+
+    /// The pooled embedding (not normalized).
+    fn result(&self) -> Vec<f32> {
+        match self.pooling {
+            Pooling::Mean => {
+                let n = self.covered.max(1) as f32;
+                self.acc.iter().map(|a| a / n).collect()
+            }
+            _ => self.acc.clone(),
+        }
+    }
+
+    /// Which hidden states an extend row needs: all of them, the last one,
+    /// or none (`None`).
+    fn plan(&self, start: usize, sample: bool) -> Option<bool> {
+        match self.pooling {
+            Pooling::Last => sample.then_some(false),
+            Pooling::Mean => Some(true),
+            Pooling::Cls => (start == 0 && self.acc.is_empty()).then_some(true),
+        }
+    }
 }
 
 /// A prompt token's logprob (SGLang's `input_token_logprobs` entry). The
@@ -128,6 +212,9 @@ pub struct RequestOutput {
     pub completion_tokens: usize,
     /// Prompt tokens served from the prefix cache.
     pub cached_tokens: usize,
+    /// The pooled embedding (not normalized), on an embedding request's
+    /// only output.
+    pub embedding: Option<Vec<f32>>,
 }
 
 /// A finished request, from [`Engine::generate`].
@@ -141,6 +228,7 @@ pub struct Completion {
     pub finish_reason: FinishReason,
     pub prompt_tokens: usize,
     pub cached_tokens: usize,
+    pub embedding: Option<Vec<f32>>,
 }
 
 /// Counters for `/get_server_info`-style reporting.
@@ -168,6 +256,7 @@ struct ReqState {
     return_logprob: bool,
     cached_tokens: Option<usize>,
     input_lp: Option<InputLp>,
+    embed: Option<EmbedState>,
 }
 
 /// Prompt logprobs being collected for a request.
@@ -236,8 +325,18 @@ enum RunnerHandle {
 
 /// Rows of a pass the engine is waiting on.
 struct InFlight {
-    /// Request, row kind, and the first prompt position scored (if any).
-    rows: Vec<(u64, RowKind, Option<usize>)>,
+    rows: Vec<Meta>,
+}
+
+/// What the engine planned for one row.
+struct Meta {
+    rid: u64,
+    /// As scheduled (an embedding row runs without sampling, but its last
+    /// chunk is still `Extend { sample: true }` here).
+    kind: RowKind,
+    /// The first prompt position scored, if any.
+    first_target: Option<usize>,
+    start: usize,
 }
 
 pub struct Engine {
@@ -253,6 +352,7 @@ pub struct Engine {
     stale: HashSet<u64>,
     eos: Vec<u32>,
     vocab_size: usize,
+    hidden_size: usize,
     context_length: usize,
     next_rid: u64,
     clock: u64,
@@ -325,6 +425,7 @@ impl Engine {
         Ok(Engine {
             context_length: cfg.context_length.unwrap_or(mcfg.max_position_embeddings),
             vocab_size: mcfg.vocab_size,
+            hidden_size: mcfg.hidden_size,
             sched: Scheduler::new(cfg.scheduler),
             tokenizer,
             runner,
@@ -396,10 +497,18 @@ impl Engine {
             )));
         }
         let room = self.context_length - prompt_len;
-        let max_new = params.max_new_tokens.unwrap_or(room).min(room);
+        let max_new = if req.embed.is_some() {
+            1
+        } else {
+            params.max_new_tokens.unwrap_or(room).min(room)
+        };
         params.max_new_tokens = Some(max_new);
 
-        let spec = req.constraint.or_else(|| constraint_from_params(&params));
+        let spec = if req.embed.is_some() {
+            None
+        } else {
+            req.constraint.or_else(|| constraint_from_params(&params))
+        };
         let grammar =
             match spec {
                 Some(spec) => {
@@ -420,7 +529,7 @@ impl Engine {
             .collect::<Result<Vec<_>, _>>()
             .map_err(EngineError::InvalidRequest)?;
 
-        let logprob_start = if req.return_logprob {
+        let logprob_start = if req.return_logprob && req.embed.is_none() {
             req.logprob_start_len
         } else {
             None
@@ -438,7 +547,12 @@ impl Engine {
         self.clock += 1;
         let sreq = Request::new(rid, req.input_ids.clone(), max_new.max(1), self.clock)
             .with_priority(req.priority)
-            .with_max_prefix_len(logprob_start);
+            .with_max_prefix_len(match req.embed {
+                // Every position's hidden state is needed, so nothing comes
+                // from the cache.
+                Some(Pooling::Mean | Pooling::Cls) => Some(0),
+                _ => logprob_start,
+            });
         self.sched
             .try_add_request(sreq)
             .map_err(EngineError::Scheduler)?;
@@ -476,6 +590,12 @@ impl Engine {
                     top_k: req.top_logprobs_num,
                     vals: vec![None; prompt_len - start],
                     sent: false,
+                }),
+                embed: req.embed.map(|pooling| EmbedState {
+                    pooling,
+                    dim: self.hidden_size,
+                    acc: Vec::new(),
+                    covered: 0,
                 }),
             },
         );
@@ -551,12 +671,16 @@ impl Engine {
                     finish_reason: FinishReason::Abort(String::new()),
                     prompt_tokens: o.prompt_tokens,
                     cached_tokens: 0,
+                    embedding: None,
                 });
                 c.text.push_str(&o.text);
                 c.token_ids.extend(&o.token_ids);
                 c.logprobs.extend(o.logprobs);
                 c.input_logprobs.extend(o.input_logprobs);
                 c.cached_tokens = o.cached_tokens;
+                if o.embedding.is_some() {
+                    c.embedding = o.embedding;
+                }
                 if let Some(f) = o.finish_reason {
                     c.finish_reason = f;
                     done += 1;
@@ -596,7 +720,7 @@ impl Engine {
                 .iter()
                 .chain(b.prefill.iter().flat_map(|p| &p.preempted));
             for &rid in retracted {
-                if prev.rows.iter().any(|(r, _, _)| *r == rid) {
+                if prev.rows.iter().any(|m| m.rid == rid) {
                     self.stale.insert(rid);
                 }
             }
@@ -633,17 +757,35 @@ impl Engine {
                 .get(&e.rid)
                 .and_then(|st| st.input_lp.as_ref())
                 .and_then(|lp| lp.plan(e.start, e.tokens.len()));
-            meta.push((e.rid, kind, score.as_ref().map(|s| e.start + s.from + 1)));
+            let embed = self.states.get(&e.rid).and_then(|st| st.embed.as_ref());
+            let hidden = embed.and_then(|em| em.plan(e.start, e.sample));
+            meta.push(Meta {
+                rid: e.rid,
+                kind,
+                first_target: score.as_ref().map(|s| e.start + s.from + 1),
+                start: e.start,
+            });
             rows.push(RowPlan {
                 rid: e.rid,
                 start: e.start,
                 tokens: e.tokens,
                 kv_indices: e.kv_indices,
-                kind,
+                // An embedding request samples nothing.
+                kind: if embed.is_some() {
+                    RowKind::Extend { sample: false }
+                } else {
+                    kind
+                },
                 score,
+                hidden,
             });
         }
         for d in b.decode_rows {
+            if self.states.get(&d.rid).is_some_and(|st| st.embed.is_some()) {
+                // An embedding request whose last chunk is still in flight
+                // (overlap); it finishes when that chunk is processed.
+                continue;
+            }
             let kind = if self.speculative {
                 RowKind::Verify {
                     max_drafts: d.kv_indices.len() - d.position - 1,
@@ -651,7 +793,12 @@ impl Engine {
             } else {
                 RowKind::Decode
             };
-            meta.push((d.rid, kind, None));
+            meta.push(Meta {
+                rid: d.rid,
+                kind,
+                first_target: None,
+                start: d.position,
+            });
             rows.push(RowPlan {
                 rid: d.rid,
                 start: d.position,
@@ -659,6 +806,7 @@ impl Engine {
                 kv_indices: d.kv_indices,
                 kind,
                 score: None,
+                hidden: None,
             });
         }
         self.in_flight.push_back(InFlight { rows: meta });
@@ -695,8 +843,23 @@ impl Engine {
         outputs: &mut Vec<RequestOutput>,
     ) -> Result<(), EngineError> {
         debug_assert_eq!(pass.rows.len(), results.len());
-        for ((rid, kind, first_target), mut res) in pass.rows.into_iter().zip(results) {
+        for (m, mut res) in pass.rows.into_iter().zip(results) {
+            let Meta {
+                rid,
+                kind,
+                first_target,
+                start,
+            } = m;
             debug_assert_eq!(rid, res.rid);
+            if let Some(em) = self.states.get_mut(&rid).and_then(|s| s.embed.as_mut()) {
+                let last = kind == RowKind::Extend { sample: true };
+                em.add(start, &res.hidden, last);
+                if last {
+                    self.stale.remove(&rid);
+                    self.finish_embedding(rid, outputs);
+                }
+                continue;
+            }
             if let (Some(first), Some(lp)) = (
                 first_target,
                 self.states.get_mut(&rid).and_then(|s| s.input_lp.as_mut()),
@@ -843,10 +1006,30 @@ impl Engine {
                     prompt_tokens: st.prompt_len,
                     completion_tokens: st.output_ids.len(),
                     cached_tokens: st.cached_tokens.unwrap_or(0),
+                    embedding: None,
                 });
             }
         }
         Ok(())
+    }
+
+    fn finish_embedding(&mut self, rid: u64, outputs: &mut Vec<RequestOutput>) {
+        let Some(st) = self.states.remove(&rid) else {
+            return;
+        };
+        if self.sched.finish(rid).is_err() {
+            // Retracted while its last chunk was in flight.
+            self.sched.abort(rid);
+        }
+        self.send(RunnerMsg::Free(rid));
+        outputs.push(RequestOutput {
+            rid,
+            finish_reason: Some(FinishReason::Length(0)),
+            prompt_tokens: st.prompt_len,
+            cached_tokens: st.cached_tokens.unwrap_or(0),
+            embedding: st.embed.map(|e| e.result()),
+            ..Default::default()
+        });
     }
 
     fn finish(
@@ -872,6 +1055,7 @@ impl Engine {
             prompt_tokens: st.prompt_len,
             completion_tokens: st.output_ids.len(),
             cached_tokens: st.cached_tokens.unwrap_or(0),
+            embedding: None,
         });
     }
 }

@@ -100,11 +100,65 @@ impl Tokenizer {
         self.inner.id_to_token(id)
     }
 
-    /// The text form of every id, for grammar compilers that work on the
-    /// raw token strings. Ids with no token map to an empty string.
-    pub fn decoded_vocab(&self) -> Vec<String> {
+    /// The bytes each id stands for, for grammar engines that walk token
+    /// bytes through an automaton. Special tokens map to `None`. Byte-level
+    /// BPE vocabularies (GPT-2, Llama 3, Qwen) are mapped back through the
+    /// byte alphabet; SentencePiece-style ones turn `▁` into a space and
+    /// `<0xNN>` byte-fallback tokens into that byte.
+    pub fn token_bytes(&self) -> Vec<Option<Vec<u8>>> {
+        let byte_level = matches!(
+            self.inner.get_decoder(),
+            Some(tokenizers::DecoderWrapper::ByteLevel(_))
+        );
+        let unicode_to_byte: std::collections::HashMap<char, u8> = testing::bytes_to_unicode()
+            .iter()
+            .enumerate()
+            .map(|(b, &c)| (c, b as u8))
+            .collect();
+        let special: std::collections::HashSet<u32> = self
+            .inner
+            .get_added_tokens_decoder()
+            .iter()
+            .filter(|(_, t)| t.special)
+            .map(|(&id, _)| id)
+            .collect();
         (0..self.vocab_size() as u32)
-            .map(|id| self.decode(&[id], false).unwrap_or_default())
+            .map(|id| {
+                if special.contains(&id) {
+                    return None;
+                }
+                let tok = self.inner.id_to_token(id)?;
+                if byte_level {
+                    tok.chars()
+                        .map(|c| unicode_to_byte.get(&c).copied())
+                        .collect()
+                } else if let Some(hex) = tok
+                    .strip_prefix("<0x")
+                    .and_then(|t| t.strip_suffix('>'))
+                    .filter(|h| h.len() == 2)
+                {
+                    u8::from_str_radix(hex, 16).ok().map(|b| vec![b])
+                } else {
+                    Some(tok.replace('\u{2581}', " ").into_bytes())
+                }
+            })
             .collect()
+    }
+
+    /// Ids of the special tokens that end generation by default: the
+    /// usual end-of-sequence names that exist in this vocabulary.
+    pub fn eos_token_ids(&self) -> Vec<u32> {
+        [
+            "</s>",
+            "<|endoftext|>",
+            "<|eot_id|>",
+            "<|end_of_text|>",
+            "<|im_end|>",
+            "<eos>",
+            "<|eos|>",
+        ]
+        .iter()
+        .filter_map(|t| self.token_to_id(t))
+        .collect()
     }
 }

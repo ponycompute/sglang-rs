@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/radix-cache", "crates/scheduler", "crates/tokenizer"]
+members = ["crates/radix-cache", "crates/scheduler", "crates/tokenizer", "crates/grammar"]
 
 [workspace.package]
 version = "0.1.0"

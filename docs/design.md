@@ -260,7 +260,46 @@ disaggregated prefill/decode, overlap scheduling, speculative decoding.
   Chinese and accented text one byte token at a time and check that no delta
   splits a character.
 
-## 4. Suggested next steps
+## 4. Structured output (`crates/grammar`)
+
+SGLang gives each constrained request a grammar object. Before sampling, the
+grammar fills a vocabulary mask; after sampling, the engine feeds the token
+back. `sglang-grammar` keeps that interface as the `Grammar` trait
+(`accept_token`, `try_accept_tokens`, `rollback`, `is_terminated`,
+`fill_vocab_mask`, `copy`, `jump_forward`) and `GrammarBackend`, which
+compiles a `GrammarSpec` (regex, JSON schema, `json_object`, choice, EBNF,
+structural tag) and caches the result, handing out copies.
+
+- **Outlines backend (our own code).** The regex becomes an anchored
+  byte-level dense DFA (`regex-automata`, `MatchKind::All`). The DFA reports
+  a match one byte late, so a state can look alive only because the text
+  before its last byte matched; we explore the reachable states once and
+  keep only those that can still reach a match. A state's allowed tokens are
+  found by walking a byte trie of the vocabulary, one DFA step per trie
+  edge, and cached per state. EOS is allowed exactly where the text so far is
+  a full match. Jump-forward follows states with a single live byte.
+- **JSON schema to regex** ports outlines' `build_regex_from_schema`,
+  including its whitespace rule (`[ ]?` by default). Properties come out in
+  schema order; optional ones may be skipped, which is built as "pick the
+  first property present, then each later one is required or optional".
+  Recursive `$ref`s are expanded three levels; deeper branches can't be taken,
+  so a recursive list is empty there.
+- **llguidance backend** (Cargo feature `llguidance`, on by default) wraps
+  Microsoft's Rust crate with the same EOS and rollback handling as SGLang's
+  `GuidanceGrammar`. GBNF (`root ::= ...`) is translated to llguidance's
+  Lark syntax. A legacy structural tag becomes
+  `start: seg* TEXT?` where each `seg` is one lexeme "text with no trigger,
+  then trigger k" followed by the rest of one of that trigger's tags
+  (`begin` remainder, `%json` schema, `end`). Making the text and the
+  trigger one lexeme matters: with separate lexemes the lexer keeps
+  extending the free text through the trigger and can't back out.
+  llguidance only allows the canonical tokenization of forced text, so a
+  model has to emit tokens the way the tokenizer would.
+- **Not ported:** the xgrammar backend (a C++ library), the reasoning-aware
+  grammar wrapper (`reasoner_grammar_backend.py`, grammar starts after
+  `</think>`), and batched mask kernels.
+
+## 5. Suggested next steps
 
 1. A decode loop: a `ScheduleBatch`-like struct that mixes prefill and decode
    and a `ModelRunner` trait the scheduler calls.

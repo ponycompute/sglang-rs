@@ -1,0 +1,22 @@
+[package]
+name = "sglang-grammar"
+description = "Grammar-constrained decoding (regex, JSON schema, EBNF, structural tags) for sglang-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["llguidance"]
+# EBNF/Lark grammars, structural tags and a second JSON-schema/regex
+# backend through Microsoft's llguidance (CPU only).
+llguidance = ["dep:llguidance", "dep:toktrie_hf_tokenizers"]
+
+[dependencies]
+sglang-tokenizer = { path = "../tokenizer" }
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "unicode", "dfa-build", "dfa-search"] }
+regex-syntax = "0.8"
+# Schema property order decides the output order, so keep it.
+serde_json = { version = "1", features = ["preserve_order"] }
+llguidance = { version = "1.9", optional = true }
+toktrie_hf_tokenizers = { version = "1.9", optional = true }

@@ -145,3 +145,18 @@ fn chat_template_from_tokenizer_config_with_python_methods() {
         .unwrap();
     assert_eq!(out, "<s>USER: !ls</s>");
 }
+
+#[test]
+fn token_bytes_map_byte_level_tokens_back() {
+    let tok = test_tokenizer();
+    let bytes = tok.token_bytes();
+    assert_eq!(bytes.len(), tok.vocab_size());
+    assert_eq!(bytes[b'a' as usize].as_deref(), Some(&b"a"[..]));
+    assert_eq!(bytes[b' ' as usize].as_deref(), Some(&b" "[..]));
+    assert_eq!(bytes[0xEC].as_deref(), Some(&[0xEC][..]));
+    let world = tok.token_to_id("Ġworld").unwrap();
+    assert_eq!(bytes[world as usize].as_deref(), Some(&b" world"[..]));
+    let eos = tok.token_to_id(EOS).unwrap();
+    assert_eq!(bytes[eos as usize], None);
+    assert_eq!(tok.eos_token_ids(), vec![eos]);
+}

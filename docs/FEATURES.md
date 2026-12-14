@@ -60,9 +60,11 @@ tests use small randomly initialised models.
 | `n > 1` parallel sampling | `sampling_params.py` | | not started |
 | Logprobs (top-k logprobs) | `layers/logits_processor.py` | | not started |
 | Custom logit processors | `sampling/custom_logit_processor.py` | | not started |
-| Structured output: regex | `constrained/` (xgrammar / outlines / llguidance) | | not started |
-| Structured output: JSON schema | `constrained/` | | not started |
-| Structured output: EBNF, structural tags | `constrained/xgrammar_backend.py` | | not started |
+| Structured output: regex | `constrained/` (xgrammar / outlines / llguidance) | `sglang-grammar`: own outlines-style DFA backend (`RegexIndex`, per-state token masks over a vocabulary trie) and llguidance backend | done |
+| Structured output: JSON schema, `json_object`, choices | `constrained/outlines_backend.py`, `llguidance_backend.py` | `json_schema::build_regex_from_schema` port (types, enum/const, required/optional, arrays, formats, anyOf/allOf, `$ref`), or llguidance's schema compiler | done |
+| Structured output: EBNF, structural tags | `constrained/xgrammar_backend.py`, `llguidance_backend.py` | llguidance backend; GBNF converted to Lark; legacy structural tags (`structures` + `triggers`) built as a Lark grammar | done |
+| Grammar rollback, speculative accept, jump-forward | `base_grammar_backend.py`, `jump_forward` in outlines backend | `Grammar::rollback`, `try_accept_tokens`, `jump_forward` + `jump_and_retokenize` | done |
+| xgrammar backend | `constrained/xgrammar_backend.py` | C++ library, not ported; the other two backends cover the same inputs | not started |
 | Speculative decoding (EAGLE, n-gram, standalone draft) | `speculative/` | scheduler hooks: draft slots per decode row, `on_verify`; drafters pending | in progress |
 | Text watermarking | `sampling/watermarking/` | | not started |
 | Deterministic inference | `--enable-deterministic-inference` | | not started |

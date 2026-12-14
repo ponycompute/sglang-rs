@@ -170,10 +170,44 @@ Not ported: KV backup to host on retraction (PD decode), beam groups,
 `retraction_policy=priority` (comes with priority scheduling), evicting
 the tree right after a retraction (sglang-rs evicts when it allocates).
 
+### Forward batches, priority and preemption
+
+`Scheduler::schedule` plans one forward pass, like SGLang's
+`get_next_batch_to_run`: a prefill batch (`ForwardMode::Extend`) whenever
+one can be admitted, otherwise a decode step (`ForwardMode::Decode`) built by
+`prepare_decode`. With `enable_mixed_chunk` and chunked prefill, the running
+requests' decode step rides along in the prefill batch (`ForwardMode::Mixed`):
+the decode rows are settled first, and each one takes a token out of the KV
+budget and out of the chunk budget, as SGLang's mixed chunk does. The model
+runner reports one token for every decode row and for every prefill entry
+whose `is_last_chunk` is set.
+
+`max_running_requests` caps the running set, counting this pass's
+admissions and the chunked request. `PriorityConfig` turns on priority
+scheduling: the planner sorts by priority first (high values first unless
+`low_values_first`), then by the policy; LPM ranks by prefix within a
+priority. With preemption on, a request that hits the running cap or does not
+fit in KV retracts running requests whose priority is worse by more than
+`preemption_threshold` (10, as in SGLang), least urgent and most recent
+first, until their reserved output tokens and own KV slots cover it. Nothing
+is retracted unless enough victims exist. Preempted requests are retracted
+the same way as under memory pressure and listed in
+`PrefillBatch::preempted`. A request that finishes its last chunk joins the
+running set only after admission, so it is never preempted in that pass.
+
+`try_add_request` rejects a request whose prompt plus reserved output is
+larger than the whole pool, which would otherwise wait forever.
+
+Tests cover priority order in both directions, preemption by memory and by
+the running cap, the threshold, preemption turned off, extend-then-decode
+scheduling, the chunk budget in mixed mode, and an engine-style loop of 40
+requests with priorities, chunking, mixed batches, a running cap and a small
+pool that preempts and retracts and still finishes every request with its
+exact budget and no leaks.
+
 ### Not ported yet
 
-Decode batching,
-priority scheduling and preemption, DFS-weight and the other rankers,
+DFS-weight and the other rankers,
 disaggregated prefill/decode, overlap scheduling, speculative decoding.
 
 ## 3. Suggested next steps

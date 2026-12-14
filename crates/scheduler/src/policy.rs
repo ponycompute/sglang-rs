@@ -45,11 +45,31 @@ impl std::str::FromStr for SchedulePolicy {
 #[derive(Debug)]
 pub struct SchedulePlanner {
     policy: SchedulePolicy,
+    /// `Some(1)` sorts low priority values first, `Some(-1)` high values
+    /// first, `None` ignores priority (SGLang: `priority_sign`).
+    priority_sign: Option<i64>,
 }
 
 impl SchedulePlanner {
     pub fn new(policy: SchedulePolicy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            priority_sign: None,
+        }
+    }
+
+    /// Ranks by request priority first, then by the policy.
+    pub fn with_priority(policy: SchedulePolicy, low_values_first: bool) -> Self {
+        Self {
+            policy,
+            priority_sign: Some(if low_values_first { 1 } else { -1 }),
+        }
+    }
+
+    /// Sort key for priority: smaller is admitted first.
+    fn prio(&self, r: &Request) -> i64 {
+        self.priority_sign
+            .map_or(0, |s| r.priority.saturating_mul(s))
     }
 
     pub fn policy(&self) -> SchedulePolicy {
@@ -60,6 +80,20 @@ impl SchedulePlanner {
     /// request's matched prefix against `cache`.
     pub fn calc_priority(&self, waiting: &mut [Request], cache: &mut RadixCache) {
         match self.policy {
+            SchedulePolicy::Lpm if self.priority_sign.is_some() => {
+                // Priority first, then longest prefix within a priority, for
+                // the first PREFIX_MATCH_MAX_QUEUE requests in priority order.
+                waiting.sort_by_key(|r| (self.prio(r), r.arrival));
+                let head = waiting.len().min(PREFIX_MATCH_MAX_QUEUE);
+                let deprioritized = compute_prefix_matches(&mut waiting[..head], cache);
+                waiting[..head].sort_by_key(|r| {
+                    (
+                        self.prio(r),
+                        deprioritized.contains(&r.rid),
+                        usize::MAX - r.prefix_len(),
+                    )
+                });
+            }
             SchedulePolicy::Lpm if waiting.len() <= PREFIX_MATCH_MAX_QUEUE => {
                 let deprioritized = compute_prefix_matches(waiting, cache);
                 // Stable sort keeps arrival order among equal keys.
@@ -72,10 +106,10 @@ impl SchedulePlanner {
                 });
             }
             SchedulePolicy::Lpm | SchedulePolicy::Fcfs => {
-                waiting.sort_by_key(|r| r.arrival);
+                waiting.sort_by_key(|r| (self.prio(r), r.arrival));
             }
             SchedulePolicy::Lof => {
-                waiting.sort_by_key(|r| std::cmp::Reverse(r.max_new_tokens));
+                waiting.sort_by_key(|r| (self.prio(r), std::cmp::Reverse(r.max_new_tokens)));
             }
         }
     }

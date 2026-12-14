@@ -48,6 +48,27 @@ impl RunningRequest {
     }
 }
 
+/// What a forward pass computes (SGLang: `ForwardMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardMode {
+    /// Prefill only.
+    Extend,
+    /// One new token for each running request.
+    Decode,
+    /// A prefill batch with the running requests' decode step folded in.
+    Mixed,
+}
+
+/// One forward pass for the model runner.
+#[derive(Debug)]
+pub struct ForwardBatch {
+    pub mode: ForwardMode,
+    /// Prompt tokens to compute; `None` in decode mode.
+    pub prefill: Option<PrefillBatch>,
+    /// Running requests that get one token; empty in extend mode.
+    pub decode: DecodeStep,
+}
+
 /// The requests to run in the next decode step, after any retraction
 /// (SGLang: `update_running_batch`).
 #[derive(Debug, Default)]
@@ -83,6 +104,8 @@ pub struct PrefillBatch {
     pub extend_tokens: usize,
     /// Prompt tokens that already had KV (cache hits and earlier chunks).
     pub cached_tokens: usize,
+    /// Running requests retracted so that a more urgent request fits.
+    pub preempted: Vec<u64>,
 }
 
 impl PrefillBatch {
@@ -107,12 +130,67 @@ pub struct SchedulerConfig {
     /// of memory; `Some` reserves a decaying fraction, as SGLang does, and
     /// relies on [`Scheduler::prepare_decode`] to retract when it guesses low.
     pub new_token_ratio: Option<NewTokenRatioConfig>,
+    /// Most requests running at once, counting this batch's admissions
+    /// (SGLang: `--max-running-requests`). `None` means no limit.
+    pub max_running_requests: Option<usize>,
+    /// Priority scheduling (SGLang: `--enable-priority-scheduling`).
+    pub priority: Option<PriorityConfig>,
+    /// Run the decode step of running requests inside a prefill batch
+    /// (SGLang: `--enable-mixed-chunk`). Only used with chunked prefill.
+    pub enable_mixed_chunk: bool,
+}
+
+impl SchedulerConfig {
+    /// A config with SGLang's defaults for everything but the sizes.
+    pub fn new(kv_capacity: usize, max_prefill_tokens: usize) -> Self {
+        Self {
+            policy: SchedulePolicy::Fcfs,
+            kv_capacity,
+            max_prefill_tokens,
+            chunked_prefill_size: None,
+            page_size: 1,
+            new_token_ratio: Some(NewTokenRatioConfig::default()),
+            max_running_requests: None,
+            priority: None,
+            enable_mixed_chunk: false,
+        }
+    }
+}
+
+/// Settings for priority scheduling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PriorityConfig {
+    /// Smaller `Request::priority` values are more urgent
+    /// (SGLang: `--schedule-low-priority-values-first`).
+    pub low_values_first: bool,
+    /// Let an urgent request retract less urgent running ones when it does
+    /// not fit (SGLang turns this on with priority scheduling).
+    pub enable_preemption: bool,
+    /// A request may preempt another only if its priority is better by more
+    /// than this (SGLang: `--priority-scheduling-preemption-threshold`, 10).
+    pub preemption_threshold: i64,
+}
+
+impl Default for PriorityConfig {
+    fn default() -> Self {
+        Self {
+            low_values_first: false,
+            enable_preemption: true,
+            preemption_threshold: 10,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchedulerError {
     UnknownRequest(u64),
     OutOfKvMemory,
+    /// The prompt plus its reserved output cannot fit in the whole pool.
+    RequestTooLarge {
+        rid: u64,
+        needed: usize,
+        capacity: usize,
+    },
 }
 
 impl std::fmt::Display for SchedulerError {
@@ -120,6 +198,14 @@ impl std::fmt::Display for SchedulerError {
         match self {
             Self::UnknownRequest(rid) => write!(f, "unknown request {rid}"),
             Self::OutOfKvMemory => write!(f, "out of KV memory"),
+            Self::RequestTooLarge {
+                rid,
+                needed,
+                capacity,
+            } => write!(
+                f,
+                "request {rid} needs {needed} KV tokens but the pool holds {capacity}"
+            ),
         }
     }
 }
@@ -140,6 +226,9 @@ pub struct Scheduler {
     /// neither the waiting queue nor the running set.
     chunked: Option<RunningRequest>,
     new_token_ratio: Option<NewTokenRatio>,
+    max_running_requests: Option<usize>,
+    priority: Option<PriorityConfig>,
+    enable_mixed_chunk: bool,
 }
 
 /// Output tokens beyond this are not reserved for any one request
@@ -149,7 +238,13 @@ pub const CLIP_MAX_NEW_TOKENS: usize = 4096;
 impl Scheduler {
     pub fn new(config: SchedulerConfig) -> Self {
         Self {
-            planner: SchedulePlanner::new(config.policy),
+            planner: match config.priority {
+                Some(p) => SchedulePlanner::with_priority(config.policy, p.low_values_first),
+                None => SchedulePlanner::new(config.policy),
+            },
+            max_running_requests: config.max_running_requests,
+            priority: config.priority,
+            enable_mixed_chunk: config.enable_mixed_chunk,
             max_prefill_tokens: config.max_prefill_tokens,
             chunked_prefill_size: config.chunked_prefill_size,
             cache: RadixCache::new(config.page_size),
@@ -174,6 +269,22 @@ impl Scheduler {
         self.waiting.push(req);
     }
 
+    /// Queues `req` unless it could never be admitted, even into an empty
+    /// pool. A request like that would wait forever.
+    pub fn try_add_request(&mut self, req: Request) -> Result<(), SchedulerError> {
+        let needed = req.input_ids.len() + req.max_new_tokens.min(CLIP_MAX_NEW_TOKENS);
+        let capacity = self.pool.capacity();
+        if needed > capacity {
+            return Err(SchedulerError::RequestTooLarge {
+                rid: req.rid,
+                needed,
+                capacity,
+            });
+        }
+        self.add_request(req);
+        Ok(())
+    }
+
     pub fn num_waiting(&self) -> usize {
         self.waiting.len()
     }
@@ -190,28 +301,76 @@ impl Scheduler {
     /// KV tokens that new requests may use: free slots plus evictable cache,
     /// minus the output budget still reserved by running requests.
     pub fn available_tokens(&self) -> usize {
-        let reserved: usize = match self.new_token_ratio {
-            None => self
-                .running
-                .values()
-                .map(|r| r.remaining_output_budget())
-                .sum(),
-            Some(ratio) => self
-                .running
-                .values()
-                .map(|r| {
-                    let budget = r.remaining_output_budget().min(CLIP_MAX_NEW_TOKENS);
-                    (budget as f64 * ratio.current) as usize
-                })
-                .sum(),
-        };
+        let reserved: usize = self.running.values().map(|r| self.reserved_for(r)).sum();
         (self.pool.available() + self.cache.evictable_size()).saturating_sub(reserved)
+    }
+
+    /// Output tokens admission keeps free for a running request
+    /// (SGLang: `_get_running_request_total_token_offset`).
+    fn reserved_for(&self, r: &RunningRequest) -> usize {
+        match self.new_token_ratio {
+            None => r.remaining_output_budget(),
+            Some(ratio) => {
+                let budget = r.remaining_output_budget().min(CLIP_MAX_NEW_TOKENS);
+                (budget as f64 * ratio.current) as usize
+            }
+        }
     }
 
     /// Whether every request in `rids` can get one more KV slot, counting
     /// slots that eviction would free (SGLang: `check_decode_mem`).
     fn decode_fits(&self, n: usize) -> bool {
         n <= self.pool.available() + self.cache.evictable_size()
+    }
+
+    /// Plans the next forward pass, the way SGLang's
+    /// `get_next_batch_to_run` does: a prefill batch whenever one can be
+    /// admitted, otherwise a decode step for the running requests. With mixed
+    /// chunk on, a prefill batch also carries the running requests' decode.
+    ///
+    /// After the pass, report each new token with [`Self::on_decode_token`]:
+    /// one for every decode row, and one for every prefill entry whose
+    /// `is_last_chunk` is set. Then [`Self::finish`] the requests that stop.
+    pub fn schedule(&mut self) -> Option<ForwardBatch> {
+        let has_prefill_work = !self.waiting.is_empty() || self.chunked.is_some();
+        let mixed = self.enable_mixed_chunk
+            && self.chunked_prefill_size.is_some()
+            && !self.running.is_empty();
+        if mixed && has_prefill_work {
+            // Settle the decode rows first, so admission budgets for them.
+            let mut decode = self.prepare_decode();
+            let prefill = self.prefill_batch(decode.rids.len());
+            // Admission may have preempted some of the decode rows.
+            decode.rids.retain(|rid| self.running.contains_key(rid));
+            let mode = if prefill.is_some() {
+                ForwardMode::Mixed
+            } else {
+                ForwardMode::Decode
+            };
+            return Some(ForwardBatch {
+                mode,
+                prefill,
+                decode,
+            });
+        }
+        if has_prefill_work {
+            if let Some(prefill) = self.get_next_batch() {
+                return Some(ForwardBatch {
+                    mode: ForwardMode::Extend,
+                    prefill: Some(prefill),
+                    decode: DecodeStep::default(),
+                });
+            }
+        }
+        let decode = self.prepare_decode();
+        if decode.rids.is_empty() && decode.aborted.is_empty() {
+            return None;
+        }
+        Some(ForwardBatch {
+            mode: ForwardMode::Decode,
+            prefill: None,
+            decode,
+        })
     }
 
     /// Picks the running requests for the next decode step. If their next
@@ -297,6 +456,13 @@ impl Scheduler {
     /// Call it again only after the previous batch has run: the first thing
     /// it does is publish the previous chunk of a chunked request to the cache.
     pub fn get_next_batch(&mut self) -> Option<PrefillBatch> {
+        self.prefill_batch(0)
+    }
+
+    /// Picks the next prefill batch while `decode_rows` running requests
+    /// decode in the same forward pass: their new tokens come out of the KV
+    /// budget and, as in SGLang's mixed chunk, out of the chunk budget.
+    fn prefill_batch(&mut self, decode_rows: usize) -> Option<PrefillBatch> {
         if let Some(c) = self.chunked.as_mut() {
             Self::checkpoint(&mut self.cache, &mut self.pool, c);
         }
@@ -306,18 +472,21 @@ impl Scheduler {
 
         let mut adder = PrefillAdder::new(
             self.cache.page_size(),
-            self.available_tokens(),
+            self.available_tokens().saturating_sub(decode_rows),
             self.max_prefill_tokens,
-            self.chunked_prefill_size,
+            self.chunked_prefill_size
+                .map(|c| c.saturating_sub(decode_rows)),
         );
         let mut batch = PrefillBatch {
             entries: Vec::new(),
             extend_tokens: 0,
             cached_tokens: 0,
+            preempted: Vec::new(),
         };
 
         // The resumed chunked request goes first, so a long prompt is never
         // starved by short ones.
+        let mut last_chunk_done = None;
         if let Some(mut c) = self.chunked.take() {
             let computed = c.kv_indices.len();
             match adder.add_chunked_req(&c.req, computed) {
@@ -336,7 +505,9 @@ impl Scheduler {
                     batch.extend_tokens += chunk.len;
                     batch.cached_tokens += computed;
                     if chunk.is_last {
-                        self.running.insert(c.req.rid, c);
+                        // Joins the running set after admission, so it
+                        // cannot be preempted in the pass that finishes it.
+                        last_chunk_done = Some(c);
                     } else {
                         self.chunked = Some(c);
                     }
@@ -345,7 +516,11 @@ impl Scheduler {
         }
 
         if !adder.chunked_waits && !self.waiting.is_empty() {
-            self.admit_waiting(&mut adder);
+            let extra = usize::from(last_chunk_done.is_some());
+            batch.preempted = self.admit_waiting(&mut adder, extra);
+        }
+        if let Some(c) = last_chunk_done {
+            self.running.insert(c.req.rid, c);
         }
 
         for Admitted {
@@ -419,7 +594,10 @@ impl Scheduler {
         Ok(r)
     }
 
-    fn admit_waiting(&mut self, adder: &mut PrefillAdder) {
+    /// Admits waiting requests in policy order until one does not fit.
+    /// Returns the running requests preempted along the way.
+    fn admit_waiting(&mut self, adder: &mut PrefillAdder, extra_running: usize) -> Vec<u64> {
+        let mut preempted = Vec::new();
         let mut waiting = std::mem::take(&mut self.waiting);
         self.planner.calc_priority(&mut waiting, &mut self.cache);
         // Policies that skip matching still need a current match to admit.
@@ -432,12 +610,95 @@ impl Scheduler {
         }
         let mut queue = waiting.into_iter();
         for req in queue.by_ref() {
-            if let Err((req, _reason)) = adder.add_one_req(req, &mut self.cache) {
+            let running = self.running.len()
+                + adder.can_run.len()
+                + usize::from(self.chunked.is_some())
+                + extra_running;
+            let at_limit = self.max_running_requests.is_some_and(|m| running >= m);
+            if at_limit && !self.preempt_for(&req, adder, true, &mut preempted) {
                 self.waiting.push(req);
                 break;
             }
+            match adder.add_one_req(req, &mut self.cache) {
+                Ok(()) => {}
+                Err((req, AddReqResult::NoToken))
+                    if self.preempt_for(&req, adder, false, &mut preempted) =>
+                {
+                    if let Err((req, _)) = adder.add_one_req(req, &mut self.cache) {
+                        self.waiting.push(req);
+                        break;
+                    }
+                }
+                Err((req, _reason)) => {
+                    self.waiting.push(req);
+                    break;
+                }
+            }
         }
         self.waiting.extend(queue);
+        preempted
+    }
+
+    /// Retracts running requests less urgent than `req` so that it fits
+    /// (SGLang: `PrefillAdder.preempt_to_schedule`). With `for_slot`, one
+    /// victim is enough to free a running slot; otherwise victims are taken
+    /// until their KV and reserved output tokens cover `req`. Retracts
+    /// nothing unless enough victims exist.
+    fn preempt_for(
+        &mut self,
+        req: &Request,
+        adder: &mut PrefillAdder,
+        for_slot: bool,
+        preempted: &mut Vec<u64>,
+    ) -> bool {
+        let Some(p) = self.priority.filter(|p| p.enable_preemption) else {
+            return false;
+        };
+        if adder.chunked_waits {
+            return false;
+        }
+        let sign: i64 = if p.low_values_first { 1 } else { -1 };
+        // Least urgent first; among equals, the most recent arrival first.
+        let mut candidates: Vec<&RunningRequest> = self.running.values().collect();
+        candidates.sort_by_key(|r| {
+            (
+                r.req.priority.saturating_mul(-sign),
+                std::cmp::Reverse(r.req.arrival),
+                std::cmp::Reverse(r.req.rid),
+            )
+        });
+
+        let need = req.extend_len() + req.max_new_tokens.min(CLIP_MAX_NEW_TOKENS);
+        let mut missing = need.saturating_sub(adder.rem_total_tokens);
+        let mut need_slot = for_slot;
+        let mut victims = Vec::new();
+        let mut gain = 0;
+        for r in candidates {
+            if missing == 0 && !need_slot {
+                break;
+            }
+            let diff = (req.priority - r.req.priority).saturating_mul(-sign);
+            if diff <= p.preemption_threshold {
+                break;
+            }
+            // Its reserved output tokens come back, and so do its own slots.
+            let freed = self.reserved_for(r) + r.kv_indices.len() - r.req.prefix_len();
+            gain += freed;
+            missing = missing.saturating_sub(freed);
+            need_slot = false;
+            victims.push(r.req.rid);
+        }
+        if victims.is_empty() || missing > 0 || need_slot {
+            return false;
+        }
+        for rid in victims {
+            self.retract(rid);
+            preempted.push(rid);
+        }
+        // The retracted requests went to the end of the waiting queue; the
+        // caller merges its queue after them, and the next pass re-sorts.
+        adder.rem_total_tokens += gain;
+        true
     }
 
     /// Publishes the computed part of a chunked request to the cache and

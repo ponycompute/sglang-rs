@@ -41,8 +41,9 @@ tests use small randomly initialised models.
 | Chunked prefill | `prefill_admission.py`, `scheduler.py` | `adder.rs`, `lib.rs` | done |
 | Retraction under memory pressure | `managers/schedule_batch.py` (`retract_decode`), `scheduler.py` | `lib.rs` (`prepare_decode`, `retract`) | done |
 | New-token ratio estimate | `scheduler_components/new_token_ratio_tracker.py` | `ratio.rs` | done |
-| Decode batching / mixed batches | `managers/schedule_batch.py` | | not started |
-| Priority scheduling and preemption | `prefill_admission.py`, `--enable-priority-scheduling` | | not started |
+| Decode batching / mixed batches | `managers/schedule_batch.py`, `scheduler.py` (`get_next_batch_to_run`, `--enable-mixed-chunk`) | `lib.rs` (`schedule`, `ForwardBatch`) | done |
+| Max running requests | `--max-running-requests` | `lib.rs` | done |
+| Priority scheduling and preemption | `prefill_admission.py` (`preempt_to_schedule`), `schedule_policies/` | `policy.rs`, `lib.rs` (`preempt_for`) | done |
 | Overlap scheduling (CPU/GPU pipelining) | `managers/overlap_*`, `tp_worker` | | not started |
 | Bounded LPM, dynamic chunk sizing | `schedule_policies/bounded_lpm.py` | | not started |
 | PD disaggregation | `disaggregation/` | | needs GPU |

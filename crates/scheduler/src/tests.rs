@@ -18,6 +18,9 @@ fn sched_chunked(
         chunked_prefill_size: chunk,
         page_size,
         new_token_ratio: None,
+        max_running_requests: None,
+        priority: None,
+        enable_mixed_chunk: false,
     })
 }
 
@@ -393,6 +396,9 @@ fn sched_ratio(kv: usize, max_prefill: usize) -> Scheduler {
         chunked_prefill_size: None,
         page_size: 1,
         new_token_ratio: Some(NewTokenRatioConfig::default()),
+        max_running_requests: None,
+        priority: None,
+        enable_mixed_chunk: false,
     })
 }
 
@@ -586,4 +592,218 @@ fn memory_pressure_workload_finishes_without_leaks() {
         "the pool is small enough to force retractions"
     );
     assert_no_leaks(&s);
+}
+
+fn sched_prio(kv: usize, max_running: Option<usize>, prio: PriorityConfig) -> Scheduler {
+    Scheduler::new(SchedulerConfig {
+        new_token_ratio: None,
+        max_running_requests: max_running,
+        priority: Some(prio),
+        ..SchedulerConfig::new(kv, 1000)
+    })
+}
+
+#[test]
+fn priority_orders_the_queue_before_the_policy() {
+    let mut s = sched_prio(1000, Some(1), PriorityConfig::default());
+    s.add_request(Request::new(1, prompt(1, 0, 5), 1, 0).with_priority(1));
+    s.add_request(Request::new(2, prompt(2, 0, 5), 1, 1).with_priority(5));
+    s.add_request(Request::new(3, prompt(3, 0, 5), 1, 2).with_priority(5));
+    let mut order = Vec::new();
+    while let Some(b) = s.get_next_batch() {
+        let rid = b.entries[0].rid;
+        order.push(rid);
+        s.finish(rid).unwrap();
+    }
+    assert_eq!(order, vec![2, 3, 1]);
+
+    let low_first = PriorityConfig {
+        low_values_first: true,
+        ..PriorityConfig::default()
+    };
+    let mut s = sched_prio(1000, Some(1), low_first);
+    s.add_request(Request::new(1, prompt(1, 0, 5), 1, 0).with_priority(1));
+    s.add_request(Request::new(2, prompt(2, 0, 5), 1, 1).with_priority(5));
+    let b = s.get_next_batch().unwrap();
+    assert_eq!(b.rids(), vec![1]);
+}
+
+#[test]
+fn urgent_request_preempts_less_urgent_running_ones() {
+    let mut s = sched_prio(100, None, PriorityConfig::default());
+    s.add_request(Request::new(1, prompt(1, 0, 20), 20, 0).with_priority(0));
+    s.add_request(Request::new(2, prompt(2, 0, 20), 20, 1).with_priority(0));
+    assert_eq!(s.get_next_batch().unwrap().entries.len(), 2);
+    for t in 0..3 {
+        s.on_decode_token(1, t).unwrap();
+        s.on_decode_token(2, t).unwrap();
+    }
+    // 20 free tokens; the urgent request needs 30 + 10.
+    s.add_request(Request::new(3, prompt(3, 0, 30), 10, 2).with_priority(100));
+    let b = s.get_next_batch().unwrap();
+    assert_eq!(b.rids(), vec![3]);
+    // The most recent arrival among equals goes first, and one is enough.
+    assert_eq!(b.preempted, vec![2]);
+    assert!(s.running(1).is_some());
+    assert_eq!(s.num_waiting(), 1);
+
+    run_to_end(&mut s, 3, 10);
+    run_to_end(&mut s, 1, 17);
+    let b = s.get_next_batch().unwrap();
+    assert_eq!(b.entries, vec![entry(2, 0, 23, true)]);
+    for t in 0..17 {
+        s.on_decode_token(2, 50 + t).unwrap();
+    }
+    assert_eq!(s.finish(2).unwrap().all_output_ids().len(), 20);
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn preemption_needs_a_priority_gap_above_the_threshold() {
+    let mut s = sched_prio(100, None, PriorityConfig::default());
+    s.add_request(Request::new(1, prompt(1, 0, 40), 40, 0).with_priority(0));
+    s.get_next_batch().unwrap();
+    // Better by exactly the threshold: not enough.
+    s.add_request(Request::new(2, prompt(2, 0, 30), 10, 1).with_priority(10));
+    assert!(s.get_next_batch().is_none());
+    assert!(s.running(1).is_some());
+
+    let no_preempt = PriorityConfig {
+        enable_preemption: false,
+        ..PriorityConfig::default()
+    };
+    let mut s = sched_prio(100, None, no_preempt);
+    s.add_request(Request::new(1, prompt(1, 0, 40), 40, 0));
+    s.get_next_batch().unwrap();
+    s.add_request(Request::new(2, prompt(2, 0, 30), 10, 1).with_priority(1000));
+    assert!(s.get_next_batch().is_none());
+}
+
+#[test]
+fn max_running_requests_caps_admission_and_preemption_frees_a_slot() {
+    let mut s = sched_prio(1000, Some(2), PriorityConfig::default());
+    for rid in 0..3 {
+        s.add_request(Request::new(rid, prompt(rid as u32, 0, 5), 5, rid));
+    }
+    assert_eq!(s.get_next_batch().unwrap().entries.len(), 2);
+    assert!(s.get_next_batch().is_none());
+    assert_eq!(s.num_running(), 2);
+
+    s.add_request(Request::new(9, prompt(9, 0, 5), 5, 9).with_priority(50));
+    let b = s.get_next_batch().unwrap();
+    assert_eq!(b.rids(), vec![9]);
+    assert_eq!(b.preempted, vec![1]);
+    assert_eq!(s.num_running(), 2);
+}
+
+#[test]
+fn schedule_prefers_prefill_then_decodes() {
+    let mut s = sched(SchedulePolicy::Fcfs, 1000, 1000);
+    s.add_request(Request::new(1, prompt(1, 0, 10), 2, 0));
+    let f = s.schedule().unwrap();
+    assert_eq!(f.mode, ForwardMode::Extend);
+    s.on_decode_token(1, 1).unwrap();
+    let f = s.schedule().unwrap();
+    assert_eq!(f.mode, ForwardMode::Decode);
+    assert_eq!(f.decode.rids, vec![1]);
+    s.on_decode_token(1, 2).unwrap();
+    s.finish(1).unwrap();
+    assert!(s.schedule().is_none());
+}
+
+#[test]
+fn mixed_chunk_folds_decode_rows_into_the_prefill() {
+    let mut s = Scheduler::new(SchedulerConfig {
+        new_token_ratio: None,
+        chunked_prefill_size: Some(64),
+        enable_mixed_chunk: true,
+        ..SchedulerConfig::new(10_000, 1000)
+    });
+    s.add_request(Request::new(1, prompt(1, 0, 10), 50, 0));
+    s.add_request(Request::new(2, prompt(2, 0, 10), 50, 1));
+    assert_eq!(s.schedule().unwrap().mode, ForwardMode::Extend);
+    s.on_decode_token(1, 1).unwrap();
+    s.on_decode_token(2, 1).unwrap();
+
+    s.add_request(Request::new(3, prompt(3, 0, 200), 5, 2));
+    let f = s.schedule().unwrap();
+    assert_eq!(f.mode, ForwardMode::Mixed);
+    assert_eq!(f.decode.rids, vec![1, 2]);
+    // Two decode rows leave 62 of the 64-token chunk for the prompt.
+    assert_eq!(f.prefill.unwrap().entries, vec![entry(3, 0, 62, false)]);
+}
+
+#[test]
+fn engine_loop_with_priorities_and_pressure_finishes_everything() {
+    let mut s = Scheduler::new(SchedulerConfig {
+        policy: SchedulePolicy::Lpm,
+        chunked_prefill_size: Some(32),
+        enable_mixed_chunk: true,
+        max_running_requests: Some(6),
+        priority: Some(PriorityConfig::default()),
+        ..SchedulerConfig::new(400, 128)
+    });
+    let budget = |rid: u64| 20 + (rid as usize * 13) % 60;
+    let mut next = 0u64;
+    let mut finished = std::collections::HashMap::new();
+    let (mut preemptions, mut retractions) = (0, 0);
+    for step in 0..20_000u64 {
+        if next < 40 && step % 3 == 0 {
+            let prio = if next % 7 == 0 {
+                100
+            } else {
+                (next % 3) as i64
+            };
+            let p = prompt((next % 4) as u32, 24, 5 + (next as usize % 40));
+            s.add_request(Request::new(next, p, budget(next), next).with_priority(prio));
+            next += 1;
+        }
+        let Some(f) = s.schedule() else {
+            if next == 40 && finished.len() == 40 {
+                break;
+            }
+            continue;
+        };
+        assert!(f.decode.aborted.is_empty());
+        retractions += f.decode.retracted.len();
+        let mut produced: Vec<u64> = f.decode.rids.clone();
+        if let Some(p) = &f.prefill {
+            preemptions += p.preempted.len();
+            produced.extend(p.entries.iter().filter(|e| e.is_last_chunk).map(|e| e.rid));
+        }
+        for rid in produced {
+            s.on_decode_token(rid, 7).unwrap();
+            let r = s.running(rid).unwrap();
+            if r.output_ids.len() >= r.req.max_new_tokens {
+                let done = s.finish(rid).unwrap();
+                finished.insert(rid, done.all_output_ids().len());
+            }
+        }
+    }
+    assert_eq!(finished.len(), 40);
+    for (rid, n) in finished {
+        assert_eq!(n, budget(rid), "request {rid}");
+    }
+    assert!(preemptions + retractions > 0);
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn request_larger_than_the_pool_is_rejected() {
+    let mut s = sched(SchedulePolicy::Fcfs, 100, 1000);
+    let err = s
+        .try_add_request(Request::new(1, prompt(1, 0, 90), 20, 0))
+        .unwrap_err();
+    assert_eq!(
+        err,
+        SchedulerError::RequestTooLarge {
+            rid: 1,
+            needed: 110,
+            capacity: 100
+        }
+    );
+    assert!(s
+        .try_add_request(Request::new(2, prompt(1, 0, 80), 20, 0))
+        .is_ok());
+    assert_eq!(s.num_waiting(), 1);
 }

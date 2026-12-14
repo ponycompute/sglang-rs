@@ -19,6 +19,9 @@ pub struct Request {
     pub origin_input_len: usize,
     /// Times this request was retracted to free KV memory.
     pub retraction_count: u32,
+    /// Scheduling priority; only read when priority scheduling is on.
+    /// Larger is more urgent unless `low_values_first` is set.
+    pub priority: i64,
 }
 
 impl Request {
@@ -27,12 +30,18 @@ impl Request {
             rid,
             origin_input_len: input_ids.len(),
             retraction_count: 0,
+            priority: 0,
             input_ids,
             max_new_tokens,
             arrival,
             prefix_indices: Vec::new(),
             last_node: NodeId::ROOT,
         }
+    }
+
+    pub fn with_priority(mut self, priority: i64) -> Self {
+        self.priority = priority;
+        self
     }
 
     /// Cached prefix length in tokens.

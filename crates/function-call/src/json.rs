@@ -112,6 +112,24 @@ pub struct CallObject {
 /// goes. Arguments given as a JSON string (some models quote the object)
 /// are decoded once the string is whole.
 pub fn scan_call_object(s: &str) -> CallObject {
+    scan_call_object_keys(s, &CALL_KEYS)
+}
+
+/// The keys that hold a call object's name and its arguments.
+#[derive(Debug, Clone, Copy)]
+pub struct Keys {
+    pub name: &'static [&'static str],
+    pub args: &'static [&'static str],
+}
+
+/// `{"name": ..., "arguments" | "parameters": ...}`.
+pub const CALL_KEYS: Keys = Keys {
+    name: &["name"],
+    args: &["arguments", "parameters"],
+};
+
+/// [`scan_call_object`] with other key names.
+pub fn scan_call_object_keys(s: &str, keys: &Keys) -> CallObject {
     let b = s.as_bytes();
     let mut out = CallObject::default();
     let mut i = skip_ws(s, 0);
@@ -156,7 +174,7 @@ pub fn scan_call_object(s: &str) -> CallObject {
             return out;
         }
         i += 1;
-        let is_args = key == "arguments" || key == "parameters";
+        let is_args = keys.args.contains(&key.as_str());
         match scan_value(&s[i..]) {
             Scan::Empty => return out,
             Scan::Invalid => {
@@ -172,7 +190,7 @@ pub fn scan_call_object(s: &str) -> CallObject {
             }
             Scan::Complete { start, end } => {
                 let raw = &s[i + start..i + end];
-                if key == "name" {
+                if keys.name.contains(&key.as_str()) {
                     out.name = serde_json::from_str::<String>(raw).ok();
                 } else if is_args {
                     out.args = Some(if raw.starts_with('"') {

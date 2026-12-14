@@ -2,46 +2,95 @@
 
 use serde_json::Value;
 
-use crate::json::{scan_call_object, scan_value, skip_ws, Scan};
+use crate::json::{scan_call_object_keys, scan_value, skip_ws, Keys, Scan, CALL_KEYS};
 use crate::pythonic::Pythonic;
 use crate::{find_leading, find_markers, Format, Snap, Start, Tool};
 
 /// The `--tool-call-parser` names this port knows (a subset of SGLang's).
 pub const PARSER_NAMES: &[&str] = &[
+    "apertus2509",
+    "cohere_command4",
     "deepseekv3",
     "deepseekv31",
+    "deepseekv32",
+    "deepseekv4",
+    "deepseekv41",
+    "dots",
+    "ernie55",
+    "flint",
+    "gemma4",
+    "gigachat3",
+    "gigachat35",
+    "gigachat4",
     "glm",
+    "glm47",
+    "granite_toolcall_parser",
     "hermes",
+    "hunyuan",
+    "interns1",
+    "iquest_q1",
+    "k2_horizon",
     "kimi_k2",
+    "kimi_k3",
+    "lfm2",
+    "ling3",
     "llama3",
+    "mimo",
+    "minicpm5",
+    "minimax-m2",
+    "minimax-m3",
     "mistral",
+    "nanbeige",
+    "poolside_v1",
     "pythonic",
     "qwen",
     "qwen25",
     "qwen3_coder",
+    "qwen4",
+    "spark25",
+    "step3",
+    "step3p5",
+    "step5",
+    "trinity",
+    "xing4_0",
+    "zyphra_xml",
 ];
 
 /// The format for a `--tool-call-parser` name. `json_array` is the format
 /// used under a `tool_choice` that forces calls.
 pub fn format_by_name(name: &str) -> Option<Box<dyn Format>> {
     Some(match name {
-        "hermes" | "qwen" | "qwen25" => Box::new(Hermes),
+        // Trinity also drops `<think>` tags, which the reasoning parser does.
+        "hermes" | "qwen" | "qwen25" | "trinity" => Box::new(Hermes),
         "llama3" => Box::new(Llama3),
         "mistral" => Box::new(Mistral),
         "deepseekv3" => Box::new(DeepSeekV3),
         "deepseekv31" => Box::new(DeepSeekV31),
         "kimi_k2" => Box::new(KimiK2),
-        "glm" => Box::new(Glm),
-        "qwen3_coder" => Box::new(Qwen3Coder),
+        "glm" | "ling3" => Box::new(Glm),
+        // Same markup as Qwen3-Coder, with small differences in how
+        // malformed calls are recovered.
+        "qwen3_coder"
+        | "qwen4"
+        | "step3p5"
+        | "step5"
+        | "nanbeige"
+        | "mimo"
+        | "granite_toolcall_parser" => Box::new(Qwen3Coder),
         "pythonic" => Box::new(Pythonic),
         "json_array" => Box::new(JsonArray),
-        _ => return None,
+        other => return crate::extra::extra_format(other),
     })
 }
 
 /// A snapshot from a JSON call object.
-fn object_snap(text: &str) -> (Snap, Option<usize>) {
-    let o = scan_call_object(text);
+pub(crate) fn object_snap(text: &str) -> (Snap, Option<usize>) {
+    object_snap_keys(text, &CALL_KEYS)
+}
+
+/// [`object_snap`] with other key names.
+pub(crate) fn object_snap_keys(text: &str, keys: &Keys) -> (Snap, Option<usize>) {
+    let o = scan_call_object_keys(text, keys);
     let complete = o.end.is_some() && !o.invalid;
     let args = match (o.args, complete) {
         (Some(a), _) => a,
@@ -60,7 +109,7 @@ fn object_snap(text: &str) -> (Snap, Option<usize>) {
 
 /// The blocks that each start with `open`: the text after the marker up to
 /// `close` (or the end), and whether `close` was found.
-fn blocks<'a>(section: &'a str, open: &str, close: &str) -> Vec<(&'a str, bool)> {
+pub(crate) fn blocks<'a>(section: &'a str, open: &str, close: &str) -> Vec<(&'a str, bool)> {
     let mut out = Vec::new();
     let mut rest = section;
     while let Some(p) = rest.find(open) {
@@ -90,7 +139,7 @@ fn blocks<'a>(section: &'a str, open: &str, close: &str) -> Vec<(&'a str, bool)>
 
 /// Arguments built from key/value pairs (the XML formats), as
 /// `{"k": v, ...}` in Python's `json.dumps` style, closed once `done`.
-fn args_from_pairs(pairs: &[(String, Value)], done: bool) -> String {
+pub(crate) fn args_from_pairs(pairs: &[(String, Value)], done: bool) -> String {
     let mut s = String::from("{");
     for (i, (k, v)) in pairs.iter().enumerate() {
         if i > 0 {
@@ -137,7 +186,7 @@ pub(crate) fn convert_param(raw: &str, tool: Option<&Tool>, key: &str) -> Value 
     }
 }
 
-fn tool<'a>(tools: &'a [Tool], name: &str) -> Option<&'a Tool> {
+pub(crate) fn tool<'a>(tools: &'a [Tool], name: &str) -> Option<&'a Tool> {
     tools.iter().find(|t| t.name == name)
 }
 
@@ -177,7 +226,12 @@ impl Format for Hermes {
 
 /// Consecutive call objects separated by `sep` (and whitespace), up to an
 /// optional `close`.
-fn object_run(mut s: &str, sep: u8, close: Option<u8>) -> Vec<Snap> {
+pub(crate) fn object_run(s: &str, sep: u8, close: Option<u8>) -> Vec<Snap> {
+    object_run_keys(s, sep, close, &CALL_KEYS)
+}
+
+/// [`object_run`] with other key names.
+pub(crate) fn object_run_keys(mut s: &str, sep: u8, close: Option<u8>, keys: &Keys) -> Vec<Snap> {
     let mut out = Vec::new();
     loop {
         let mut i = skip_ws(s, 0);
@@ -190,7 +244,7 @@ fn object_run(mut s: &str, sep: u8, close: Option<u8>) -> Vec<Snap> {
         if s.as_bytes()[i] != b'{' {
             return out;
         }
-        let (snap, end) = object_snap(&s[i..]);
+        let (snap, end) = object_snap_keys(&s[i..], keys);
         out.push(snap);
         match end {
             Some(e) => s = &s[i + e..],
@@ -279,7 +333,7 @@ const DS_CALL_END: &str = "<｜tool▁call▁end｜>";
 const DS_SEP: &str = "<｜tool▁sep｜>";
 
 /// Raw JSON arguments at the start of `text`, as a snapshot.
-fn json_args_snap(name: String, text: &str, block_done: bool) -> Snap {
+pub(crate) fn json_args_snap(name: String, text: &str, block_done: bool) -> Snap {
     match scan_value(text) {
         Scan::Complete { start, end } => Snap {
             name: Some(name),
@@ -402,6 +456,8 @@ impl Format for Glm {
     fn parse(&self, section: &str, tools: &[Tool]) -> Vec<Snap> {
         let mut out = Vec::new();
         for (body, done) in blocks(section, "<tool_call>", "</tool_call>") {
+            // Ling 3 may put whitespace before the name.
+            let body = body.trim_start();
             // The name ends at a newline (or a literal `\n`) or the first key.
             let ends = [body.find('\n'), body.find("\\n"), body.find("<arg_key>")];
             let Some(name_end) = ends.into_iter().flatten().min() else {

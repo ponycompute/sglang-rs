@@ -453,7 +453,7 @@ OpenAI's deltas: a call's first delta carries its name, later ones the new
 argument text. This works as long as each call's argument text only grows,
 which the formats keep: JSON arguments are passed through raw (a small
 scanner finds where values end without parsing them), and the XML formats
-(GLM, Qwen3-Coder) add a `"key": value` pair only once its closing tag
+(GLM, Qwen3-Coder and the others below) add a `"key": value` pair only once its closing tag
 arrives and close the object when the call ends. XML values are typed by the
 tool's schema as in SGLang (`string` stays a string, other types are parsed
 as JSON, `null` is null), and Pythonic arguments are read by a small parser
@@ -461,6 +461,28 @@ for Python literals. Two differences: argument text is the model's own
 JSON, not re-serialized with `json.dumps` spacing, and Hermes calls end at
 the end of their JSON object, so `</tool_call>` may appear inside an
 argument string. Calls to tools the request did not declare are dropped.
+
+Most of the other markups are two shapes with different tags, so they are
+two configurable types in `extra.rs` rather than one type each.
+`Invoke` covers `<invoke name="f"><parameter name="k">v</parameter>`
+calls (DeepSeek V3.2/V4/V4.1 DSML, GigaChat 3.5/4 GCML, MiniMax M2, ERNIE
+5.5, dots, Step 3, MiniCPM 5), and `KeyValue` covers `NAME<key>k</key>
+<value>v</value>` blocks (GLM-4.7, IQuest Q1, Poolside, Spark 2.5,
+Hunyuan, K2 Horizon, Xing 4.0). Each instance picks how argument text is
+typed, since the detectors differ there (DSML's `string="true"`, MiniMax's
+`yes`/`on` booleans, GLM-4.7 unquoting JSON strings, IQuest keeping them
+raw, Spark's compact JSON). Gemma 4's `key:<|"|>v<|"|>` objects, Kimi K3's
+`<|open|>argument ...<|sep|>` tags and MiniMax M3's namespaced nested
+elements have their own small readers and send their arguments once the
+call is whole. Formats that differ from an existing one only in recovery
+from malformed output share its type (Qwen 4, Step 3.5, Step 5, Nanbeige,
+MiMo and Granite use Qwen3-Coder's; Ling 3 uses GLM's; Trinity uses
+Hermes'). Content around the calls is the text before the first marker;
+SGLang's per-model clean-ups of that text (GigaChat's `<|message_sep|>`,
+Trinity's `<think>` tags, Step 3's text after the section) are not ported.
+Not ported at all: `gpt-oss`, `muse` and `beam` (Harmony-style channels),
+`ergo` (parsed from token ids), `inkling` / `inkling2` (control-token
+headers) and `response_template` (a template-driven engine).
 
 The chat endpoint follows `serving_chat.py`: `tool_choice` `"none"` keeps
 the tools out of the template; `"auto"` (the default when tools are given)

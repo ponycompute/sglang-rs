@@ -13,6 +13,7 @@
 //! streaming state of its own; that is the main difference from SGLang,
 //! whose detectors each carry a hand-written incremental state machine.
 
+mod extra;
 mod formats;
 pub mod json;
 mod pythonic;

@@ -256,3 +256,316 @@ fn required_schema_shapes() {
     assert!(required_schema(&t, Some("nope"), true).is_none());
     assert!(Tool::from_openai(&json!([{"type": "function", "function": {}}])).is_err());
 }
+
+fn search(q: &str) -> Value {
+    json!({ "q": q })
+}
+
+/// DSML text with the given tag prefix (`<｜DSML｜` + `name`).
+fn dsml(section: &str, sp: &str) -> String {
+    let t = |n: &str| format!("<｜DSML｜{sp}{n}");
+    let c = |n: &str| format!("</｜DSML｜{sp}{n}>");
+    format!(
+        "Let me check.\n\n{open}>\n{inv} name=\"get_weather\">\n{par} name=\"city\" string=\"true\">Paris{pc}\n{par} name=\"days\" string=\"false\">3{pc}\n{ic}\n{inv} name=\"search\">\n{{\"q\": \"rust\"}}\n{ic}\n{inv} name=\"search\"/>\n{close}",
+        open = t(section),
+        close = c(section),
+        inv = t("invoke"),
+        ic = c("invoke"),
+        par = t("parameter"),
+        pc = c("parameter"),
+    )
+}
+
+#[test]
+fn deepseek_dsml() {
+    let expect = [
+        ("get_weather", weather()),
+        ("search", search("rust")),
+        ("search", json!({})),
+    ];
+    check(
+        "deepseekv32",
+        &dsml("function_calls", ""),
+        "Let me check.",
+        &expect,
+    );
+    check(
+        "deepseekv4",
+        &dsml("tool_calls", ""),
+        "Let me check.",
+        &expect,
+    );
+    check("deepseekv41", &dsml("calls", " "), "Let me check.", &expect);
+}
+
+#[test]
+fn gigachat() {
+    let text = "Sure.\n<｜GCML｜tool_calls>\n<｜GCML｜invoke name=\"get_weather\">\n<｜GCML｜parameter name=\"city\" string=\"true\">Paris</｜GCML｜parameter>\n<｜GCML｜parameter name=\"days\" string=\"false\">3</｜GCML｜parameter>\n</｜GCML｜invoke>\n<｜GCML｜invoke name=\"search\">\n<｜GCML｜parameter name=\"q\" string=\"true\"> x </｜GCML｜parameter>\n</｜GCML｜invoke>\n</｜GCML｜tool_calls>";
+    for name in ["gigachat35", "gigachat4"] {
+        check(
+            name,
+            text,
+            "Sure.",
+            &[("get_weather", weather()), ("search", search(" x "))],
+        );
+    }
+    let text = "Sure.<|message_sep|>function call<|role_sep|>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}";
+    check("gigachat3", text, "Sure.", &[("get_weather", weather())]);
+    let text = "<|function_call|>{\"name\": \"search\", \"arguments\": {\"q\": \"a\"}}";
+    check("gigachat3", text, "", &[("search", search("a"))]);
+}
+
+#[test]
+fn minimax_ernie_dots_step3_invoke_formats() {
+    let body = "<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n<parameter name=\"days\">3</parameter>\n<parameter name=\"metric\">yes</parameter>\n</invoke>\n<invoke name=\"search\">\n<parameter name=\"q\">\n rust lang \n</parameter>\n</invoke>";
+    let typed = json!({"city": "Paris", "days": 3, "metric": true});
+    for (name, tag) in [
+        ("minimax-m2", "minimax:tool_call"),
+        ("ernie55", "ernie:tool_call"),
+    ] {
+        let text = format!("Checking.\n<{tag}>\n{body}\n</{tag}>");
+        check(
+            name,
+            &text,
+            "Checking.",
+            &[
+                ("get_weather", typed.clone()),
+                ("search", search(" rust lang ")),
+            ],
+        );
+    }
+    // Dots: bare or quoted names, trimmed values.
+    let text = "Hi<dots_function_call>\n<invoke name=get_weather>\n<parameter name=city> Paris </parameter>\n<parameter name='days'>3</parameter>\n</invoke>\n</dots_function_call><dots_function_call><invoke name=\"search\"><parameter name=\"q\">x</parameter></invoke></dots_function_call>";
+    check(
+        "dots",
+        text,
+        "Hi",
+        &[("get_weather", weather()), ("search", search("x"))],
+    );
+    let text = "<｜tool_calls_begin｜>\n<｜tool_call_begin｜>function<｜tool_sep｜><steptml:invoke name=\"get_weather\">\n<steptml:parameter name=\"city\">Paris</steptml:parameter>\n<steptml:parameter name=\"days\">3</steptml:parameter>\n</steptml:invoke><｜tool_call_end｜>\n<｜tool_call_begin｜>function<｜tool_sep｜><steptml:invoke name=\"search\">\n<steptml:parameter name=\"q\">rust</steptml:parameter>\n</steptml:invoke><｜tool_call_end｜>\n<｜tool_calls_end｜>";
+    check(
+        "step3",
+        text,
+        "",
+        &[("get_weather", weather()), ("search", search("rust"))],
+    );
+}
+
+#[test]
+fn minicpm5_cdata_and_entities() {
+    let text = "Ok <function name=\"get_weather\"><param name=\"city\"><![CDATA[New </param> York]]></param><param name=\"days\">3</param></function>\n<function name='search'><param name=\"q\">a &amp; b</param></function>";
+    check(
+        "minicpm5",
+        text,
+        "Ok",
+        &[
+            (
+                "get_weather",
+                json!({"city": "New </param> York", "days": 3}),
+            ),
+            ("search", search("a & b")),
+        ],
+    );
+}
+
+#[test]
+fn glm47_family() {
+    let text = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>\"Paris\"</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>search<arg_key>q</arg_key><arg_value>[1]</arg_value></tool_call>";
+    for name in ["glm47", "flint"] {
+        check(
+            name,
+            text,
+            "",
+            &[("get_weather", weather()), ("search", search("[1]"))],
+        );
+    }
+    // IQuest keeps string arguments exactly as written.
+    let text = "<iquest_tool_call>get_weather<arg_key>city</arg_key><arg_value>\"Paris\"</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></iquest_tool_call>";
+    check(
+        "iquest_q1",
+        text,
+        "",
+        &[("get_weather", json!({"city": "\"Paris\"", "days": 3}))],
+    );
+    let text = "x<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>\nParis\n</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call><tool_call>search\n<arg_key>q</arg_key>\n<arg_value>UTC</arg_value>\n</tool_call>";
+    check(
+        "poolside_v1",
+        text,
+        "x",
+        &[("get_weather", weather()), ("search", search("UTC"))],
+    );
+    for name in ["ling3", "glm"] {
+        let text =
+            "<tool_call>\nsearch\n<arg_key>q</arg_key>\n<arg_value>rust</arg_value>\n</tool_call>";
+        check(name, text, "", &[("search", search("rust"))]);
+    }
+}
+
+#[test]
+fn spark25_sends_compact_arguments() {
+    let text = "<tool_call>get_weather\n<arg_key>city</arg_key><arg_value>Paris</arg_value>\n<arg_key>days</arg_key><arg_value>3.0</arg_value>\n<arg_key>metric</arg_key><arg_value>NULL</arg_value>\n</tool_call>";
+    let expect = json!({"city": "Paris", "days": 3, "metric": null});
+    check("spark25", text, "", &[("get_weather", expect)]);
+    let f = format_by_name("spark25").unwrap();
+    let (_, calls) = parse_complete(f.as_ref(), &tools(), text);
+    assert_eq!(
+        calls[0].arguments,
+        r#"{"city":"Paris","days":3,"metric":null}"#
+    );
+}
+
+#[test]
+fn hunyuan_k2_horizon_xing() {
+    let text = "Sure\n<tool_calls>\n<tool_call>get_weather<tool_sep>\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n</tool_call>\n<tool_call>search<tool_sep>\n<arg_key>q</arg_key>\n<arg_value>a b</arg_value>\n</tool_call>\n</tool_calls>";
+    check(
+        "hunyuan",
+        text,
+        "Sure",
+        &[("get_weather", weather()), ("search", search("a b"))],
+    );
+
+    let text = "<ifm|tool_calls><ifm|tool_call>get_weather<ifm|arg_key>city</ifm|arg_key><ifm|arg_type>string</ifm|arg_type><ifm|arg_value>Paris</ifm|arg_value><ifm|arg_key>days</ifm|arg_key><ifm|arg_value>3</ifm|arg_value><ifm|arg_key>extra</ifm|arg_key><ifm|arg_type>number</ifm|arg_type><ifm|arg_value>2.5</ifm|arg_value></ifm|tool_call><ifm|tool_call>{\"name\": \"search\", \"arguments\": {\"q\": \"UTC\"}}</ifm|tool_call></ifm|tool_calls>";
+    check(
+        "k2_horizon",
+        text,
+        "",
+        &[
+            (
+                "get_weather",
+                json!({"city": "Paris", "days": 3, "extra": 2.5}),
+            ),
+            ("search", search("UTC")),
+        ],
+    );
+
+    let text = "<tool_call>get_weather<param_key>city</param_key> <param_value> Paris </param_value><param_key>days</param_key><param_value>3</param_value></tool_call><tool_call>{\"name\": \"search\", \"arguments\": {\"q\": \"a\"}}</tool_call><tool_call>search{\"q\": \"b\"}</tool_call>";
+    check(
+        "xing4_0",
+        text,
+        "",
+        &[
+            ("get_weather", weather()),
+            ("search", search("a")),
+            ("search", search("b")),
+        ],
+    );
+}
+
+#[test]
+fn json_payload_formats() {
+    let text = "Hi<|action_start|> <|plugin|>\n{\"name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\", \"days\": 3}}<|action_end|><|action_start|> <|plugin|>\n{\"name\": \"search\", \"parameters\": {\"q\": \"x\"}}<|action_end|>";
+    check(
+        "interns1",
+        text,
+        "Hi",
+        &[("get_weather", weather()), ("search", search("x"))],
+    );
+
+    let text = "Plan.<|START_ACTION|>[{\"tool_call_id\": \"0\", \"tool_name\": \"get_weather\", \"parameters\": {\"city\": \"Paris\", \"days\": 3}}, {\"tool_call_id\": \"1\", \"tool_name\": \"search\", \"parameters\": {\"q\": \"x\"}}]<|END_ACTION|>";
+    check(
+        "cohere_command4",
+        text,
+        "Plan.",
+        &[("get_weather", weather()), ("search", search("x"))],
+    );
+
+    let text = "<|tools_prefix|>[{\"get_weather\": {\"city\": \"Paris\", \"days\": 3}}, {\"search\": {\"q\": \"x\"}}]<|tools_suffix|>";
+    check(
+        "apertus2509",
+        text,
+        "",
+        &[("get_weather", weather()), ("search", search("x"))],
+    );
+
+    let text = "Hm<tool_call>\n{\"name\": \"search\", \"arguments\": {\"q\": \"x\"}}\n</tool_call>";
+    check("trinity", text, "Hm", &[("search", search("x"))]);
+}
+
+#[test]
+fn lfm2_pythonic_or_json() {
+    let text = "Ok<|tool_call_start|>[get_weather(city=\"Paris\", days=3), search(q='x')]<|tool_call_end|>";
+    check(
+        "lfm2",
+        text,
+        "Ok",
+        &[("get_weather", weather()), ("search", search("x"))],
+    );
+    let text = "<|tool_call_start|>[{\"name\": \"search\", \"arguments\": {\"q\": \"x\"}}]<|tool_call_end|>";
+    check("lfm2", text, "", &[("search", search("x"))]);
+}
+
+#[test]
+fn gemma4_object_syntax() {
+    let text = "Sure<|tool_call>call:get_weather{city:<|\"|>Paris, France<|\"|>,days:3,tags:[<|\"|>a<|\"|>,b],metric:true}<tool_call|><|tool_call>call:search{q:<|\"|>x}<|\"|>}<tool_call|>";
+    check(
+        "gemma4",
+        text,
+        "Sure",
+        &[
+            (
+                "get_weather",
+                json!({"city": "Paris, France", "days": 3, "tags": ["a", "b"], "metric": true}),
+            ),
+            ("search", search("x}")),
+        ],
+    );
+}
+
+#[test]
+fn kimi_k3_tags() {
+    let text = "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"1\"<|sep|><|open|>argument key=\"city\" type=\"string\"<|sep|>Paris<|close|>argument<|sep|><|open|>argument key=\"days\" type=\"number\"<|sep|>3<|close|>argument<|sep|><|close|>call<|sep|><|open|>call tool=\"search\" index=\"2\"<|sep|><|open|>argument key=\"q\"<|sep|>&quot;x&quot;<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>";
+    check(
+        "kimi_k3",
+        text,
+        "",
+        &[
+            ("get_weather", weather()),
+            ("search", search("&quot;x&quot;")),
+        ],
+    );
+}
+
+#[test]
+fn minimax_m3_nested_elements() {
+    let ns = "]<]minimax[>[";
+    let text = format!(
+        "Ok\n{ns}<tool_call>{ns}<invoke name=\"get_weather\">{ns}<city> Paris {ns}</city>{ns}<days>3{ns}</days>\n{ns} <tags>{ns}<item>a{ns}</item>{ns}<item>true{ns}</item>{ns}</tags>{ns}</invoke>{ns}<invoke name=\"search\">{ns}<q>null{ns}</q>{ns}</invoke>{ns}</tool_call>"
+    );
+    check(
+        "minimax-m3",
+        &text,
+        "Ok",
+        &[
+            (
+                "get_weather",
+                json!({"city": "Paris", "days": 3, "tags": ["a", true]}),
+            ),
+            ("search", search("null")),
+        ],
+    );
+}
+
+#[test]
+fn qwen3_coder_aliases_and_zyphra() {
+    let calls = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>";
+    let text = format!("Ok\n<tool_call>\n{calls}\n</tool_call>");
+    for name in [
+        "qwen4",
+        "step3p5",
+        "step5",
+        "nanbeige",
+        "mimo",
+        "granite_toolcall_parser",
+    ] {
+        check(name, &text, "Ok", &[("get_weather", weather())]);
+    }
+    let text = format!("Ok\n<zyphra_tool_call>\n{calls}\n</zyphra_tool_call>");
+    check("zyphra_xml", &text, "Ok", &[("get_weather", weather())]);
+}
+
+#[test]
+fn every_listed_parser_has_a_format() {
+    for name in PARSER_NAMES {
+        assert!(format_by_name(name).is_some(), "{name}");
+    }
+}

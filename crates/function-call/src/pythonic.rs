@@ -62,7 +62,7 @@ impl Format for Pythonic {
 
 /// JSON in Python's `json.dumps` spacing (`{"a": 1, "b": [1, 2]}`), which
 /// SGLang sends for these arguments.
-fn to_python_json(v: &Value) -> String {
+pub(crate) fn to_python_json(v: &Value) -> String {
     match v {
         Value::Array(a) => format!(
             "[{}]",
@@ -247,4 +247,19 @@ impl P<'_> {
         }
         Err(())
     }
+}
+
+/// A whole Python literal (`True`, `[1, 'a']`, `{'k': None}`), as SGLang's
+/// `ast.literal_eval` fallbacks read it.
+pub(crate) fn python_literal(s: &str) -> Option<Value> {
+    // The trailing space lets a bare word at the end finish.
+    let text = format!("{} ", s.trim());
+    let mut p = P {
+        s: text.as_bytes(),
+        src: &text,
+        i: 0,
+    };
+    let v = p.value().ok()?;
+    p.ws();
+    p.done().then_some(v)
 }

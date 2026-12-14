@@ -314,11 +314,41 @@ token is dropped when the mass before it already exceeds `top_p`), then
 min-p, and one token is drawn with a seeded SplitMix64. Logprobs come from
 the temperature-scaled distribution before truncation.
 
-## 6. Suggested next steps
+## 6. Model runner (`crates/model`)
 
-1. A decode loop: a `ScheduleBatch`-like struct that mixes prefill and decode
-   and a `ModelRunner` trait the scheduler calls.
-2. A first model runner on Candle (CPU first, then CUDA) to run a small model
-   end to end, with the radix cache feeding real KV slots.
+SGLang's `ModelRunner` takes a `ForwardBatch` whose rows are ragged: every
+row's new tokens are packed into one `[T, hidden]` tensor for the
+projections and MLP, and attention reads each row's KV through
+`req_to_token` slot numbers. `Llama::forward` takes the same shape:
+`RowInput { tokens, start, kv_indices, logits }` per row, where
+`kv_indices` covers positions `0..start + tokens.len()` (the radix-cache
+prefix plus the new slots, exactly what the scheduler's extend and decode
+rows carry). The pass writes the new K/V into `KvPool` at those slots and
+then attends per row over the gathered slots with a causal mask offset by
+`start`. Grouped-query attention repeats KV heads; rotary embedding is the
+non-interleaved Hugging Face layout with precomputed cos/sin tables.
+`Logits::{None, Last, All}` matches SGLang's choice between a non-final
+prefill chunk, a normal step, and speculative verification or prompt
+logprobs.
+
+Weights load from Hugging Face names (`model.layers.N.self_attn.q_proj`
+...) through Candle's `VarBuilder`, from memory-mapped safetensors in
+`from_dir`; Qwen2's q/k/v biases and tied embeddings are handled.
+`Llama::random` builds a seeded random model, because this environment
+cannot download weights. Tests check that chunked prefill, decode steps
+on scattered slots, prefix reuse across requests and mixed batches all
+give the same logits as one full prefill (within 1e-4), and that a
+safetensors save and load round trip gives the same model.
+
+The attention here is plain matmul on f32 and gathers KV on the host; it
+is the reference path, not a fast one. FlashInfer-style paged kernels and
+CUDA graphs need a GPU. The `cuda` feature only switches Candle's backend.
+
+## 7. Suggested next steps
+
+1. An engine loop (`crates/engine`) that drives scheduler, model,
+   sampling, grammar and detokenizer together, with overlap and an n-gram
+   drafter on the speculative hooks.
+2. The OpenAI-compatible HTTP server on top of it.
 3. Benchmarks comparing the Rust radix cache with the Python one on
    shared-prefix workloads.

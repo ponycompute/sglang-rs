@@ -12,6 +12,7 @@ policy logic, where Rust's ownership model fits well and no GPU is needed:
 | `sglang-scheduler` | `srt/managers/schedule_policies/`, `scheduler_components/prefill_admission.py`, `schedule_batch.py` | LPM / FCFS / LOF ranking, prefill admission with KV budgets, chunked prefill, retraction under memory pressure, new-token ratio, extend / decode / mixed forward batches, priority scheduling and preemption, overlap and speculative-decoding hooks |
 | `sglang-tokenizer` | `managers/tokenizer_manager.py`, `incremental_detokenize.py`, chat templates | Hugging Face tokenizers, incremental detokenizer, stop strings, Jinja chat templates |
 | `sglang-sampling` | `srt/sampling/`, `layers/sampler.py` | sampling params (same JSON), temperature / top-k / top-p / min-p, penalties, logit bias, seeds, logprobs, finish checks |
+| `sglang-model` | `model_executor/model_runner.py`, `models/llama.py`, `models/qwen2.py` | Llama / Mistral / Qwen2 on Candle (CPU; CUDA behind the `cuda` feature, untested), KV read and written through scheduler slots, ragged extend / decode / mixed batches, safetensors loading |
 | `sglang-grammar` | `srt/constrained/` | structured output: regex, JSON schema, `json_object`, choices (own DFA backend), EBNF and structural tags (llguidance), rollback, jump-forward |
 
 Model execution is out of scope for now. The plan is to reuse existing CUDA
@@ -27,7 +28,7 @@ cargo test
 The radix cache and scheduler use only the standard library. The tokenizer
 crate uses `tokenizers` and `minijinja`. The grammar crate uses
 `regex-automata`, and `llguidance` unless built with
-`--no-default-features`.
+`--no-default-features`. The model crate uses Candle.
 
 [docs/FEATURES.md](docs/FEATURES.md) lists SGLang's features and where each
 one stands here.

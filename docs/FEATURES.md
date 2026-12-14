@@ -73,16 +73,17 @@ tests use small randomly initialised models.
 
 | Feature | SGLang module | sglang-rs | Status |
 |---|---|---|---|
-| Model runner | `model_executor/model_runner.py` | | not started |
-| Llama-family models | `models/llama.py` | | not started |
-| Other architectures (Qwen, Mistral, DeepSeek, Gemma, MoE...) | `models/` | | not started |
+| Model runner (ragged extend / decode / mixed batches over scheduler slots) | `model_executor/model_runner.py` | `crates/model` | done (CPU) |
+| Llama-family models (Llama, Mistral, Qwen2, grouped-query attention, tied embeddings) | `models/llama.py`, `models/qwen2.py` | `crates/model/src/llama.rs` | done (CPU) |
+| Other architectures (DeepSeek, Gemma, MoE...) | `models/` | | not started |
+| Candle CUDA backend | | `crates/model`, feature `cuda` | needs GPU (builds behind the flag, untested) |
 | Attention backends (FlashInfer, FA3, Triton, ...) | `layers/attention/` | | needs GPU |
 | CUDA graphs | `model_executor/cuda_graph_runner.py` | | needs GPU |
 | Quantization (FP8, AWQ, GPTQ, ...) | `layers/quantization/` | | needs GPU |
 | LoRA adapters (multi-LoRA batching) | `lora/` | | not started |
 | Vision / multimodal models | `multimodal/`, `models/*vl*` | | not started |
 | Embedding / reward / classify models | `entrypoints/openai/serving_embedding.py` | | not started |
-| Safetensors weight loading | `model_loader/` | | not started |
+| Safetensors weight loading (Hugging Face names, sharded files) | `model_loader/` | `Llama::from_dir` | done |
 
 ## Serving and APIs
 

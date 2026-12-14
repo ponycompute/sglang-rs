@@ -354,6 +354,15 @@ impl Scheduler {
         (self.pool.available() + self.cache.evictable_size()).saturating_sub(reserved)
     }
 
+    /// KV slots in use by requests (not free and not evictable cache), and
+    /// the pool's capacity (SGLang's `num_used_tokens` and
+    /// `max_total_num_tokens`).
+    pub fn kv_usage(&self) -> (usize, usize) {
+        let cap = self.pool.capacity();
+        let used = cap.saturating_sub(self.pool.available() + self.cache.evictable_size());
+        (used, cap)
+    }
+
     /// Output tokens admission keeps free for a running request
     /// (SGLang: `_get_running_request_total_token_offset`).
     fn reserved_for(&self, r: &RunningRequest) -> usize {

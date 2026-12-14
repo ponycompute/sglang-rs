@@ -243,6 +243,16 @@ pub struct EngineStats {
     pub spec_accepted: u64,
 }
 
+/// What the engine holds right now (SGLang's scheduler gauges).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EngineLoad {
+    pub num_running_reqs: usize,
+    pub num_queue_reqs: usize,
+    /// KV slots held by requests.
+    pub num_used_tokens: usize,
+    pub max_total_num_tokens: usize,
+}
+
 struct ReqState {
     params: SamplingParams,
     prompt_len: usize,
@@ -454,6 +464,17 @@ impl Engine {
 
     pub fn stats(&self) -> &EngineStats {
         &self.stats
+    }
+
+    pub fn load(&self) -> EngineLoad {
+        let (used, cap) = self.sched.kv_usage();
+        EngineLoad {
+            num_running_reqs: self.sched.num_running()
+                + usize::from(self.sched.chunked().is_some()),
+            num_queue_reqs: self.sched.num_waiting(),
+            num_used_tokens: used,
+            max_total_num_tokens: cap,
+        }
     }
 
     pub fn eos_token_ids(&self) -> &[u32] {

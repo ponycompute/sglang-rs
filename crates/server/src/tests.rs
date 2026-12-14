@@ -702,3 +702,71 @@ fn unbase64_f32(s: &str) -> Vec<f32> {
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
+
+#[tokio::test]
+async fn metrics_endpoint_counts_requests() {
+    // Off by default.
+    assert_eq!(
+        call(&app(), "GET", "/metrics", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    let tok = Arc::new(test_tokenizer());
+    let t2 = tok.clone();
+    let m = Arc::new(metrics::Metrics::new("tiny"));
+    let engine = EngineHandle::spawn_with_metrics(
+        move || {
+            let mcfg = ModelConfig::tiny(t2.vocab_size());
+            let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+            Engine::new(model, t2, EngineConfig::new(512)).unwrap()
+        },
+        Some(m.clone()),
+    )
+    .unwrap();
+    let state = ServerState::new(
+        engine,
+        tok,
+        None,
+        "tiny".into(),
+        "dummy".into(),
+        2048,
+        json!({}),
+    )
+    .with_metrics(Some(m));
+    let app = router(Arc::new(state));
+
+    for _ in 0..2 {
+        let (s, _) = post(
+            &app,
+            "/generate",
+            json!({"text": "hello world", "sampling_params": greedy(5)}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    post(&app, "/v1/embeddings", json!({"input": "hello"})).await;
+    let (s, text) = call(&app, "GET", "/metrics", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let get = |name: &str| -> f64 {
+        let prefix = format!("sglang:{name}{{model_name=\"tiny\",engine_type=\"unified\"}} ");
+        text.lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("no {name} in\n{text}"))
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(get("num_requests_total"), 3.0);
+    assert_eq!(get("generation_tokens_total"), 10.0);
+    let prompt = test_tokenizer().encode("hello world", true).unwrap().len();
+    let hello = test_tokenizer().encode("hello", true).unwrap().len();
+    assert_eq!(get("prompt_tokens_total"), (2 * prompt + hello) as f64);
+    // The second identical prompt hits the cache.
+    assert!(get("cached_tokens_total") > 0.0);
+    assert!(get("cache_hit_rate") > 0.0);
+    assert_eq!(get("num_running_reqs"), 0.0);
+    assert_eq!(get("max_total_num_tokens"), 512.0);
+    assert_eq!(get("time_to_first_token_seconds_count"), 3.0);
+    assert_eq!(get("inter_token_latency_seconds_count"), 8.0);
+    assert_eq!(get("e2e_request_latency_seconds_count"), 3.0);
+    assert!(text.contains("# TYPE sglang:e2e_request_latency_seconds histogram"));
+}

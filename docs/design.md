@@ -496,12 +496,21 @@ on disconnect.
 * `/v1/embeddings` follows `serving_embedding.py` (`input` as a string,
   strings, ids or id lists; `encoding_format`; `dimensions`), and `/encode`
   takes `EmbeddingReqInput` and returns `embedding` and `meta_info`.
+* `--enable-metrics` serves Prometheus text at `/metrics` (`metrics.rs`).
+  The engine thread records each request's arrival and outputs, so time to
+  first token, inter-token latency (an output carrying several tokens counts
+  as that many equal gaps) and end-to-end latency are measured where SGLang's
+  tokenizer manager measures them, with its histogram buckets. After every
+  step, before outputs are sent, it also records the engine's load (running
+  and queued requests, KV slots held by requests) and counters; generation
+  throughput is averaged over the last five seconds. Series carry
+  `model_name` and `engine_type="unified"` as in SGLang.
 * Streaming is server-sent events ending in `data: [DONE]`. Text never shows
   a partial stop string, because the engine holds it back.
 * Errors use OpenAI's body (`{"object": "error", "message", "type", "code"}`).
 
 Not ported: reasoning parsers, images, rerank and score, the
-Responses API, metrics, API keys and multiple tokenizer workers.
+Responses API, API keys and multiple tokenizer workers.
 
 ## 9. Suggested next steps
 

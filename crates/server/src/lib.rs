@@ -3,6 +3,7 @@
 //! native `/generate`, `/encode`, `/health`, `/health_generate`, `/get_model_info` and
 //! `/get_server_info` (SGLang's `http_server.py` and `serving_*.py`).
 
+pub mod metrics;
 pub mod protocol;
 pub mod worker;
 
@@ -43,6 +44,8 @@ pub struct ServerState {
     pub tool_call_parser: Option<String>,
     /// How `/v1/embeddings` and `/encode` pool hidden states.
     pub embedding_pooling: Pooling,
+    /// Served at `/metrics` when set (`--enable-metrics`).
+    pub metrics: Option<Arc<metrics::Metrics>>,
     created: u64,
     next_id: AtomicU64,
 }
@@ -67,6 +70,7 @@ impl ServerState {
             server_args,
             tool_call_parser: None,
             embedding_pooling: Pooling::Last,
+            metrics: None,
             created: now(),
             next_id: AtomicU64::new(1),
         }
@@ -76,6 +80,13 @@ impl ServerState {
     /// [`sglang_function_call::PARSER_NAMES`]).
     pub fn with_tool_call_parser(mut self, name: Option<String>) -> Self {
         self.tool_call_parser = name;
+        self
+    }
+
+    /// Serves `metrics` (the one the engine thread records into) at
+    /// `/metrics`.
+    pub fn with_metrics(mut self, metrics: Option<Arc<metrics::Metrics>>) -> Self {
+        self.metrics = metrics;
         self
     }
 
@@ -105,7 +116,12 @@ fn now() -> u64 {
 }
 
 pub fn router(state: Arc<ServerState>) -> Router {
-    Router::new()
+    let router = if state.metrics.is_some() {
+        Router::new().route("/metrics", get(metrics_text))
+    } else {
+        Router::new()
+    };
+    router
         .route("/health", get(health))
         .route("/health_generate", get(health_generate))
         .route("/get_model_info", get(model_info))
@@ -148,6 +164,18 @@ impl IntoResponse for AppError {
 }
 
 type Result<T> = std::result::Result<T, AppError>;
+
+async fn metrics_text(State(s): State<Arc<ServerState>>) -> Response {
+    let body = s.metrics.as_ref().map(|m| m.render()).unwrap_or_default();
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
 
 async fn health() -> StatusCode {
     StatusCode::OK

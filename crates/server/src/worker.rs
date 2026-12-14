@@ -3,6 +3,10 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::metrics::Metrics;
 
 use sglang_engine::{Engine, EngineStats, GenerateRequest, RequestOutput};
 use tokio::sync::{mpsc, oneshot};
@@ -29,10 +33,18 @@ impl EngineHandle {
     where
         F: FnOnce() -> Engine + Send + 'static,
     {
+        Self::spawn_with_metrics(build, None)
+    }
+
+    /// Like [`spawn`](Self::spawn), recording into `metrics`.
+    pub fn spawn_with_metrics<F>(build: F, metrics: Option<Arc<Metrics>>) -> std::io::Result<Self>
+    where
+        F: FnOnce() -> Engine + Send + 'static,
+    {
         let (tx, rx) = channel();
         std::thread::Builder::new()
             .name("sglang-engine".into())
-            .spawn(move || run(build(), rx))?;
+            .spawn(move || run(build(), rx, metrics))?;
         Ok(EngineHandle { tx })
     }
 
@@ -53,9 +65,17 @@ impl EngineHandle {
     }
 }
 
-fn run(mut engine: Engine, rx: Receiver<Cmd>) {
+fn run(mut engine: Engine, rx: Receiver<Cmd>, metrics: Option<Arc<Metrics>>) {
     let mut routes: HashMap<u64, (usize, OutputTx)> = HashMap::new();
+    let record = |o: &RequestOutput| {
+        if let Some(m) = &metrics {
+            m.on_output(o, Instant::now());
+        }
+    };
     loop {
+        if let Some(m) = &metrics {
+            m.on_step(engine.load(), engine.stats(), Instant::now());
+        }
         // Block when idle; otherwise take whatever arrived since the last step.
         let mut cmds = Vec::new();
         if !engine.has_work() {
@@ -86,7 +106,9 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>) {
                             Err(e) => {
                                 // One bad choice fails the whole request.
                                 for (rid, _) in added.drain(..) {
-                                    engine.abort(rid);
+                                    if let Some(o) = engine.abort(rid) {
+                                        record(&o);
+                                    }
                                 }
                                 let _ = tx.send((i, Err(e.to_string())));
                                 break;
@@ -94,6 +116,9 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>) {
                         }
                     }
                     for (rid, i) in added {
+                        if let Some(m) = &metrics {
+                            m.on_arrival(rid, Instant::now());
+                        }
                         routes.insert(rid, (i, tx.clone()));
                     }
                 }
@@ -110,19 +135,28 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>) {
             .collect();
         for rid in gone {
             routes.remove(&rid);
-            engine.abort(rid);
+            if let Some(o) = engine.abort(rid) {
+                record(&o);
+            }
         }
         if !engine.has_work() {
             continue;
         }
         match engine.step() {
             Ok(outs) => {
+                // Gauges first, so a client that has its answer sees them.
+                if let Some(m) = &metrics {
+                    m.on_step(engine.load(), engine.stats(), Instant::now());
+                }
                 for o in outs {
+                    record(&o);
                     let done = o.finish_reason.is_some();
                     let rid = o.rid;
                     if let Some((i, tx)) = routes.get(&rid) {
                         if tx.send((*i, Ok(o))).is_err() && !done {
-                            engine.abort(rid);
+                            if let Some(o) = engine.abort(rid) {
+                                record(&o);
+                            }
                             routes.remove(&rid);
                             continue;
                         }
@@ -139,7 +173,9 @@ fn run(mut engine: Engine, rx: Receiver<Cmd>) {
                     if let Some((i, tx)) = routes.remove(&rid) {
                         let _ = tx.send((i, Err(e.to_string())));
                     }
-                    engine.abort(rid);
+                    if let Some(o) = engine.abort(rid) {
+                        record(&o);
+                    }
                 }
             }
         }

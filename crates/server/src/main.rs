@@ -76,6 +76,9 @@ struct Args {
     /// embedding models such as e5-mistral), mean, or cls.
     #[arg(long, default_value = "last", value_parser = ["last", "mean", "cls"])]
     embedding_pooling: String,
+    /// Serve Prometheus metrics at /metrics.
+    #[arg(long)]
+    enable_metrics: bool,
     #[arg(long, default_value_t = 0)]
     random_seed: u64,
     /// cpu, or cuda (needs a build with `--features cuda`; untested).
@@ -223,44 +226,51 @@ fn main() -> Result<(), String> {
         "grammar_backend": a.grammar_backend,
         "tool_call_parser": a.tool_call_parser,
         "embedding_pooling": a.embedding_pooling,
+        "enable_metrics": a.enable_metrics,
         "page_size": a.page_size,
         "device": a.device,
     });
 
+    let name = a.served_model_name.clone().unwrap_or(model_name);
+    let metrics = a
+        .enable_metrics
+        .then(|| Arc::new(sglang_server::metrics::Metrics::new(&name)));
     let path = a.model_path.clone();
     let tok2 = tokenizer.clone();
     let vocab = tokenizer.vocab_size();
     let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
-    let engine = EngineHandle::spawn(move || {
-        let model = match (&path, dummy, model_cfg) {
-            (Some(_), true, Some(cfg)) => Llama::random(&cfg, 0, &dev),
-            (Some(dir), false, _) => Llama::from_dir(dir, &dev),
-            _ => Llama::random(&ModelConfig::tiny(vocab), 0, &dev),
-        };
-        let model = match model {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = tx.send(Err(e.to_string()));
-                panic!("model load failed: {e}");
+    let engine = EngineHandle::spawn_with_metrics(
+        move || {
+            let model = match (&path, dummy, model_cfg) {
+                (Some(_), true, Some(cfg)) => Llama::random(&cfg, 0, &dev),
+                (Some(dir), false, _) => Llama::from_dir(dir, &dev),
+                _ => Llama::random(&ModelConfig::tiny(vocab), 0, &dev),
+            };
+            let model = match model {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                    panic!("model load failed: {e}");
+                }
+            };
+            match Engine::new(model, tok2, ec) {
+                Ok(e) => {
+                    let _ = tx.send(Ok(e.context_length()));
+                    e
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("{e:?}")));
+                    panic!("engine setup failed: {e:?}");
+                }
             }
-        };
-        match Engine::new(model, tok2, ec) {
-            Ok(e) => {
-                let _ = tx.send(Ok(e.context_length()));
-                e
-            }
-            Err(e) => {
-                let _ = tx.send(Err(format!("{e:?}")));
-                panic!("engine setup failed: {e:?}");
-            }
-        }
-    })
+        },
+        metrics.clone(),
+    )
     .map_err(|e| e.to_string())?;
     let context_length = rx
         .recv()
         .map_err(|_| "the engine thread stopped".to_string())??;
 
-    let name = a.served_model_name.clone().unwrap_or(model_name);
     let state = ServerState::new(
         engine,
         tokenizer,
@@ -273,6 +283,7 @@ fn main() -> Result<(), String> {
         args_json,
     )
     .with_tool_call_parser(a.tool_call_parser.clone())
+    .with_metrics(metrics)
     .with_embedding_pooling(match a.embedding_pooling.as_str() {
         "mean" => sglang_engine::Pooling::Mean,
         "cls" => sglang_engine::Pooling::Cls,

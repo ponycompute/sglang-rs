@@ -104,5 +104,5 @@ tests use small randomly initialised models.
 | Responses API, Anthropic / Ollama / Cohere APIs | `entrypoints/*` | | not started |
 | Offline engine API | `entrypoints/engine.py` | `sglang-engine`: `Engine::{add_request, step, generate, abort}` | done |
 | Request abort | `managers/scheduler.py` (`abort_request`) | `Scheduler::abort`, `Engine::abort` | done |
-| Prometheus metrics | `metrics/` | | not started |
+| Prometheus metrics | `observability/metrics_collector.py` | `crates/server/src/metrics.rs`, `--enable-metrics`, `/metrics`: running/queued requests, used tokens and token usage, cache hit rate, generation throughput, spec accept rate, retractions, token and request counters, and SGLang's TTFT, inter-token and end-to-end latency histograms (same names and buckets). Per-stage, grammar, disaggregation and GPU metrics are not ported | partial |
 | Frontend language (`sgl.gen`, `fork`, ...) | `python/sglang/lang/` | | not started |

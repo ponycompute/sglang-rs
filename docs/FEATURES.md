@@ -57,7 +57,7 @@ tests use small randomly initialised models.
 | frequency / presence / repetition penalties, min_new_tokens | `sampling/penalties.py` | `PenaltyState` (output token counts; additive and scaling penalties as in `_compute_logit_penalties`) | done |
 | logit bias | `sampling/logit_bias.py` | `apply_logit_bias`, keys checked in `verify` | done |
 | Stop strings / stop token ids / stop regex, ignore_eos | `sampling_params.py`, `stop_regex.py` | stop strings: `crates/tokenizer/src/stop.rs`; stop token ids, EOS, `ignore_eos`, length: `check_finish`; stop regex pending | partial |
-| `n > 1` parallel sampling | `sampling_params.py` | | not started |
+| `n > 1` parallel sampling | `sampling_params.py` | at the API layer: `n` requests with seeds `seed + i`, sharing the prompt through the prefix cache | done |
 | Logprobs (top-k logprobs) | `layers/logits_processor.py` | `SampleOutput::{logprob, top_logprobs}` from the temperature-scaled distribution; prompt logprobs pending | partial |
 | Custom logit processors | `sampling/custom_logit_processor.py` | | not started |
 | Structured output: regex | `constrained/` (xgrammar / outlines / llguidance) | `sglang-grammar`: own outlines-style DFA backend (`RegexIndex`, per-state token masks over a vocabulary trie) and llguidance backend | done |
@@ -93,10 +93,11 @@ tests use small randomly initialised models.
 | Tokenizer manager (HF tokenizers) | `managers/tokenizer_manager.py` | `crates/tokenizer` (`Tokenizer`) | done |
 | Incremental detokenizer | `managers/detokenizer_manager.py`, `incremental_detokenize.py` | `crates/tokenizer/src/detokenize.rs` | done |
 | Chat templates | `entrypoints/openai/chat_encoding.py` | `crates/tokenizer/src/chat.rs` (minijinja) | done |
-| OpenAI `/v1/completions` | `entrypoints/openai/serving_completions.py` | | not started |
-| OpenAI `/v1/chat/completions` (incl. streaming) | `entrypoints/openai/serving_chat.py` | | not started |
-| OpenAI `/v1/models` | `entrypoints/http_server.py` | | not started |
-| Native `/generate`, `/health`, `/get_model_info` | `entrypoints/http_server.py` | | not started |
+| OpenAI `/v1/completions` | `entrypoints/openai/serving_completions.py` | `crates/server`: text / id / batch prompts, `n`, `echo`, `logprobs`, stop, SGLang extras (`top_k`, `regex`, `json_schema`, ...), SSE streaming with `include_usage` | done |
+| OpenAI `/v1/chat/completions` (incl. streaming) | `entrypoints/openai/serving_chat.py` | `crates/server`: chat template (tools passed to it), text content parts, `response_format` (`json_object`, `json_schema`), `logprobs` / `top_logprobs`, `n`, SSE streaming. Images and tool-call parsing are not supported | done |
+| OpenAI `/v1/models` | `entrypoints/http_server.py` | `crates/server` | done |
+| Native `/generate`, `/health`, `/health_generate`, `/get_model_info`, `/get_server_info` | `entrypoints/http_server.py` | `crates/server`: single and batch text or ids, `sampling_params` in SGLang's JSON, logprobs, streaming | done |
+| Server launcher (`launch_server` flags) | `server_args.py`, `launch_server.py` | `sglang-rs` binary: model path, dummy weights, KV size, chunked prefill, mixed chunk, policy, overlap, priority, NGRAM speculation, grammar backend, page size, device | partial |
 | `/v1/embeddings`, `/v1/rerank`, `/v1/score` | `entrypoints/openai/serving_*` | | not started |
 | Tool / function calling parsers | `function_call/` | | not started |
 | Reasoning content parser | `parser/` | | not started |

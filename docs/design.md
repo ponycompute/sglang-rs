@@ -390,8 +390,36 @@ the prefix cache, so a prompt that was entirely cached had nothing left to
 compute and no logits for its first token. It now matches all but the last
 token, as SGLang's `adjust_max_prefix_ids` does.
 
-## 8. Suggested next steps
+## 8. HTTP server (`crates/server`)
 
-1. The OpenAI-compatible HTTP server on top of it.
-2. Benchmarks comparing the Rust radix cache with the Python one on
-   shared-prefix workloads.
+SGLang's `http_server.py` hands requests to the `TokenizerManager`, which
+talks to the scheduler process over ZMQ. Here the engine runs on one
+thread (`worker.rs`, `EngineHandle`): it blocks when idle, takes new
+requests from a channel, steps, and sends each output to the request's
+channel. Axum handlers on a Tokio runtime submit `GenerateRequest`s and
+read those channels. A handler whose client goes away drops its receiver,
+and the engine thread aborts the request on its next step, as SGLang does
+on disconnect.
+
+* `/v1/completions` and `/v1/chat/completions` follow
+  `serving_completions.py` and `serving_chat.py`: OpenAI fields map to
+  `SamplingParams` (`openai_params`), SGLang's extras (`top_k`, `min_p`,
+  `regex`, `json_schema`, `ebnf`, `ignore_eos`, ...) are accepted on the same
+  body, `response_format` becomes a grammar constraint, and `n` becomes `n`
+  requests with seeds `seed + i`. Usage counts each prompt once.
+* `/generate` takes SGLang's `GenerateReqInput` (text or ids, single or
+  batch, `sampling_params` in SGLang's JSON) and returns `text`,
+  `output_ids` and `meta_info` with SGLang's `finish_reason` shape.
+* Streaming is server-sent events ending in `data: [DONE]`. Text never shows
+  a partial stop string, because the engine holds it back.
+* Errors use OpenAI's body (`{"object": "error", "message", "type", "code"}`).
+
+Not ported: tool-call and reasoning parsers, images, embeddings, the
+Responses API, metrics, API keys and multiple tokenizer workers.
+
+## 9. Suggested next steps
+
+1. Benchmarks comparing the Rust radix cache with the Python one on
+   shared-prefix workloads, and end-to-end throughput on a small model.
+2. Tool-call parsing for chat completions.
+3. Stop regex and prompt logprobs.

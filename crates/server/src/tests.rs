@@ -1,0 +1,363 @@
+use super::*;
+use axum::body::Body;
+use axum::http::Request;
+use http_body_util::BodyExt;
+use sglang_engine::{Engine, EngineConfig};
+use sglang_model::{Device, Llama, ModelConfig};
+use sglang_tokenizer::testing::test_tokenizer;
+use tower::ServiceExt;
+
+fn app() -> Router {
+    let tok = Arc::new(test_tokenizer());
+    let t2 = tok.clone();
+    let engine = EngineHandle::spawn(move || {
+        let mcfg = ModelConfig::tiny(t2.vocab_size());
+        let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+        Engine::new(model, t2, EngineConfig::new(512)).unwrap()
+    })
+    .unwrap();
+    let tmpl = ChatTemplate::new(PLAIN_CHAT_TEMPLATE, None, None).unwrap();
+    let state = ServerState::new(
+        engine,
+        tok,
+        Some(tmpl),
+        "tiny".into(),
+        "dummy".into(),
+        2048,
+        json!({"load_format": "dummy"}),
+    );
+    router(Arc::new(state))
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, String) {
+    let req = Request::builder().method(method).uri(uri);
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap(),
+        None => req.body(Body::empty()).unwrap(),
+    };
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn post(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    let (s, text) = call(app, "POST", uri, Some(body)).await;
+    (
+        s,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+/// The `data:` payloads of an SSE body.
+fn sse_events(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|l| l.strip_prefix("data: ").or_else(|| l.strip_prefix("data:")))
+        .map(str::to_string)
+        .collect()
+}
+
+fn greedy(max: usize) -> Value {
+    json!({"temperature": 0.0, "max_new_tokens": max, "ignore_eos": true})
+}
+
+#[tokio::test]
+async fn health_models_and_info() {
+    let app = app();
+    assert_eq!(call(&app, "GET", "/health", None).await.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, "GET", "/health_generate", None).await.0,
+        StatusCode::OK
+    );
+    let (_, m) = call(&app, "GET", "/v1/models", None).await;
+    let m: Value = serde_json::from_str(&m).unwrap();
+    assert_eq!(m["data"][0]["id"], "tiny");
+    let (_, info) = call(&app, "GET", "/get_model_info", None).await;
+    assert!(info.contains("\"is_generation\":true"));
+    let (_, info) = call(&app, "GET", "/get_server_info", None).await;
+    let info: Value = serde_json::from_str(&info).unwrap();
+    assert!(info["stats"]["forward_passes"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn generate_native_single_and_batch() {
+    let app = app();
+    let (s, v) = post(
+        &app,
+        "/generate",
+        json!({"text": "hello world", "sampling_params": greedy(8)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["output_ids"].as_array().unwrap().len(), 8);
+    assert_eq!(v["meta_info"]["finish_reason"]["type"], "length");
+    assert_eq!(v["meta_info"]["completion_tokens"], 8);
+
+    // Same prompt again: deterministic, and the prefix cache is used.
+    let (_, v2) = post(
+        &app,
+        "/generate",
+        json!({"text": "hello world", "sampling_params": greedy(8)}),
+    )
+    .await;
+    assert_eq!(v["output_ids"], v2["output_ids"]);
+    assert_eq!(v["text"], v2["text"]);
+
+    let (_, b) = post(
+        &app,
+        "/generate",
+        json!({"text": ["hello world", "the cat"], "sampling_params": greedy(4), "return_logprob": true}),
+    )
+    .await;
+    let b = b.as_array().unwrap();
+    assert_eq!(b.len(), 2);
+    assert_eq!(
+        b[0]["output_ids"],
+        json!(v["output_ids"].as_array().unwrap()[..4])
+    );
+    assert_eq!(
+        b[1]["meta_info"]["output_token_logprobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn generate_streams_cumulative_text() {
+    let app = app();
+    let (_, full) = post(
+        &app,
+        "/generate",
+        json!({"text": "abc abc", "sampling_params": greedy(6)}),
+    )
+    .await;
+    let (s, body) = call(
+        &app,
+        "POST",
+        "/generate",
+        Some(json!({"text": "abc abc", "sampling_params": greedy(6), "stream": true})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let ev = sse_events(&body);
+    assert_eq!(ev.last().unwrap(), "[DONE]");
+    let last: Value = serde_json::from_str(&ev[ev.len() - 2]).unwrap();
+    assert_eq!(last["text"], full["text"]);
+    assert_eq!(last["meta_info"]["finish_reason"]["type"], "length");
+}
+
+#[tokio::test]
+async fn completions_basic_n_echo_logprobs() {
+    let app = app();
+    let (s, v) = post(
+        &app,
+        "/v1/completions",
+        json!({"model": "tiny", "prompt": "hello world", "max_tokens": 5, "temperature": 0.0,
+               "ignore_eos": true, "logprobs": 2, "echo": true}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["object"], "text_completion");
+    let c = &v["choices"][0];
+    assert!(c["text"].as_str().unwrap().starts_with("hello world"));
+    assert_eq!(c["finish_reason"], "length");
+    assert_eq!(c["logprobs"]["tokens"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        c["logprobs"]["top_logprobs"][0]
+            .as_object()
+            .unwrap()
+            .len()
+            .min(2),
+        2
+    );
+    assert_eq!(c["logprobs"]["text_offset"][0], 11);
+    assert_eq!(v["usage"]["completion_tokens"], 5);
+
+    // n = 3 with a seed: three choices, prompt counted once.
+    let (_, v) = post(
+        &app,
+        "/v1/completions",
+        json!({"prompt": "the cat", "max_tokens": 6, "temperature": 1.0, "n": 3, "seed": 7, "ignore_eos": true}),
+    )
+    .await;
+    assert_eq!(v["choices"].as_array().unwrap().len(), 3);
+    assert_eq!(v["usage"]["completion_tokens"], 18);
+    let p = v["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(p > 0 && p < 10);
+}
+
+#[tokio::test]
+async fn completions_stream_matches_and_reports_usage() {
+    let app = app();
+    let body =
+        json!({"prompt": "hello world", "max_tokens": 7, "temperature": 0.0, "ignore_eos": true});
+    let (_, full) = post(&app, "/v1/completions", body.clone()).await;
+    let mut sb = body.clone();
+    sb["stream"] = json!(true);
+    sb["stream_options"] = json!({"include_usage": true});
+    let (_, text) = call(&app, "POST", "/v1/completions", Some(sb)).await;
+    let ev = sse_events(&text);
+    assert_eq!(ev.last().unwrap(), "[DONE]");
+    let chunks: Vec<Value> = ev[..ev.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str(e).unwrap())
+        .collect();
+    let joined: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"].get(0).and_then(|c| c["text"].as_str()))
+        .collect();
+    assert_eq!(joined, full["choices"][0]["text"].as_str().unwrap());
+    let usage = chunks.last().unwrap();
+    assert_eq!(usage["usage"]["completion_tokens"], 7);
+    assert!(chunks
+        .iter()
+        .any(|c| c["choices"][0]["finish_reason"] == "length"));
+}
+
+#[tokio::test]
+async fn completions_stop_string() {
+    let app = app();
+    let (_, full) = post(
+        &app,
+        "/v1/completions",
+        json!({"prompt": "hello world", "max_tokens": 12, "temperature": 0.0, "ignore_eos": true}),
+    )
+    .await;
+    let text = full["choices"][0]["text"].as_str().unwrap().to_string();
+    // Stop on a short piece from the middle of the greedy output.
+    let mid: String = text.chars().skip(3).take(2).collect();
+    if mid.trim().is_empty() {
+        return;
+    }
+    let (_, v) = post(
+        &app,
+        "/v1/completions",
+        json!({"prompt": "hello world", "max_tokens": 12, "temperature": 0.0, "ignore_eos": true, "stop": mid}),
+    )
+    .await;
+    let c = &v["choices"][0];
+    assert_eq!(c["finish_reason"], "stop");
+    assert_eq!(c["matched_stop"], json!(mid));
+    assert!(!c["text"].as_str().unwrap().contains(&mid));
+    assert!(text.starts_with(c["text"].as_str().unwrap()));
+}
+
+#[tokio::test]
+async fn chat_completion_and_stream() {
+    let app = app();
+    let body = json!({
+        "model": "tiny",
+        "messages": [{"role": "system", "content": "be brief"},
+                     {"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        "max_tokens": 6, "temperature": 0.0, "ignore_eos": true, "logprobs": true, "top_logprobs": 2,
+    });
+    let (s, v) = post(&app, "/v1/chat/completions", body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["object"], "chat.completion");
+    assert_eq!(v["choices"][0]["message"]["role"], "assistant");
+    assert_eq!(
+        v["choices"][0]["logprobs"]["content"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+    assert_eq!(
+        v["choices"][0]["logprobs"]["content"][0]["top_logprobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let mut sb = body.clone();
+    sb["stream"] = json!(true);
+    let (_, text) = call(&app, "POST", "/v1/chat/completions", Some(sb)).await;
+    let ev = sse_events(&text);
+    assert_eq!(ev.last().unwrap(), "[DONE]");
+    let chunks: Vec<Value> = ev[..ev.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str(e).unwrap())
+        .collect();
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    let joined: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(
+        joined,
+        v["choices"][0]["message"]["content"].as_str().unwrap()
+    );
+    assert_eq!(
+        chunks.last().unwrap()["choices"][0]["finish_reason"],
+        "length"
+    );
+}
+
+#[cfg(feature = "llguidance")]
+#[tokio::test]
+async fn chat_response_format_json_schema() {
+    let app = app();
+    let schema = json!({
+        "type": "object",
+        "properties": {"name": {"type": "string", "maxLength": 8}, "age": {"type": "integer", "minimum": 0, "maximum": 150}},
+        "required": ["name", "age"],
+        "additionalProperties": false,
+        // Compact JSON: a random model would otherwise pad with whitespace.
+        "x-guidance": {"whitespace_flexible": false},
+    });
+    let (s, v) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({"messages": [{"role": "user", "content": "person"}], "max_tokens": 300,
+               "temperature": 0.0,
+               "response_format": {"type": "json_schema", "json_schema": {"name": "p", "schema": schema}}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let content = v["choices"][0]["message"]["content"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(content).unwrap_or_else(|e| panic!("{e}: {content}"));
+    assert!(parsed["name"].is_string() && parsed["age"].is_i64());
+}
+
+#[tokio::test]
+async fn bad_requests_get_openai_errors() {
+    let app = app();
+    let (s, v) = post(
+        &app,
+        "/v1/completions",
+        json!({"prompt": "hi", "temperature": -1.0}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["object"], "error");
+    assert_eq!(v["code"], 400);
+
+    let (s, _) = post(&app, "/v1/chat/completions", json!({"messages": []})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (s, v) = post(
+        &app,
+        "/generate",
+        json!({"input_ids": [999999], "sampling_params": greedy(2)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    let (s, _) = post(&app, "/generate", json!({"sampling_params": greedy(2)})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // The engine still serves after errors.
+    let (s, _) = post(
+        &app,
+        "/generate",
+        json!({"text": "ok", "sampling_params": greedy(2)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+}

@@ -44,6 +44,7 @@ fn verify_rejects_bad_values() {
         Box::new(|p| p.frequency_penalty = 3.0),
         Box::new(|p| p.repetition_penalty = 0.0),
         Box::new(|p| p.temperature = f32::NAN),
+        Box::new(|p| p.temperature = -1.0),
         Box::new(|p| {
             p.min_new_tokens = 10;
             p.max_new_tokens = Some(5)

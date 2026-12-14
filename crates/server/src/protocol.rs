@@ -1,0 +1,225 @@
+//! Request and response bodies: OpenAI's completions and chat completions,
+//! and SGLang's native `/generate`.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sglang_sampling::{OneOrMany, SamplingParams};
+
+/// `"text"`, `["a", "b"]`, `[1, 2]` or `[[1, 2], [3]]`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Prompt {
+    Text(String),
+    Texts(Vec<String>),
+    Ids(Vec<u32>),
+    IdLists(Vec<Vec<u32>>),
+}
+
+/// SGLang-specific sampling extras accepted on the OpenAI endpoints.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Extras {
+    pub top_k: Option<i64>,
+    pub min_p: Option<f32>,
+    pub min_tokens: Option<usize>,
+    pub repetition_penalty: Option<f32>,
+    pub stop_token_ids: Option<Vec<u32>>,
+    pub ignore_eos: Option<bool>,
+    pub skip_special_tokens: Option<bool>,
+    pub no_stop_trim: Option<bool>,
+    pub regex: Option<String>,
+    pub json_schema: Option<String>,
+    pub ebnf: Option<String>,
+    pub priority: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompletionRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub prompt: Prompt,
+    pub max_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub n: Option<usize>,
+    #[serde(default)]
+    pub stream: bool,
+    pub stream_options: Option<StreamOptions>,
+    pub logprobs: Option<usize>,
+    #[serde(default)]
+    pub echo: bool,
+    pub stop: Option<OneOrMany>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub logit_bias: Option<HashMap<String, f32>>,
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(flatten)]
+    pub extras: Extras,
+}
+
+/// Message content: a string or a list of parts (only text parts are
+/// supported).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Content {
+    Text(String),
+    Parts(Vec<Value>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatMessageIn {
+    pub role: String,
+    #[serde(default)]
+    pub content: Option<Content>,
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResponseFormat {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub json_schema: Option<JsonSchemaFormat>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct JsonSchemaFormat {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(alias = "schema_")]
+    pub schema: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatRequest {
+    #[serde(default)]
+    pub model: Option<String>,
+    pub messages: Vec<ChatMessageIn>,
+    pub max_tokens: Option<usize>,
+    pub max_completion_tokens: Option<usize>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub n: Option<usize>,
+    #[serde(default)]
+    pub stream: bool,
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    pub logprobs: bool,
+    pub top_logprobs: Option<usize>,
+    pub stop: Option<OneOrMany>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub logit_bias: Option<HashMap<String, f32>>,
+    pub seed: Option<i64>,
+    pub response_format: Option<ResponseFormat>,
+    pub tools: Option<Value>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(flatten)]
+    pub extras: Extras,
+}
+
+/// SGLang's `/generate` body (`GenerateReqInput`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct GenerateBody {
+    pub text: Option<OneOrManyText>,
+    pub input_ids: Option<IdsOrBatch>,
+    #[serde(default)]
+    pub sampling_params: Option<SamplingParams>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub return_logprob: bool,
+    #[serde(default)]
+    pub top_logprobs_num: usize,
+    #[serde(default)]
+    pub priority: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum OneOrManyText {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum IdsOrBatch {
+    One(Vec<u32>),
+    Many(Vec<Vec<u32>>),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Usage {
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub total_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PromptTokensDetails {
+    pub cached_tokens: usize,
+}
+
+impl Usage {
+    pub fn new(prompt: usize, completion: usize, cached: usize) -> Self {
+        Usage {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt + completion,
+            prompt_tokens_details: (cached > 0).then_some(PromptTokensDetails {
+                cached_tokens: cached,
+            }),
+        }
+    }
+}
+
+/// Fills the common OpenAI sampling fields into SGLang sampling params.
+#[allow(clippy::too_many_arguments)]
+pub fn openai_params(
+    max_tokens: Option<usize>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    stop: Option<OneOrMany>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    logit_bias: Option<HashMap<String, f32>>,
+    seed: Option<i64>,
+    extras: &Extras,
+) -> SamplingParams {
+    let d = SamplingParams::default();
+    SamplingParams {
+        max_new_tokens: max_tokens,
+        temperature: temperature.unwrap_or(d.temperature),
+        top_p: top_p.unwrap_or(d.top_p),
+        top_k: extras.top_k.unwrap_or(d.top_k),
+        min_p: extras.min_p.unwrap_or(d.min_p),
+        stop,
+        stop_token_ids: extras.stop_token_ids.clone(),
+        presence_penalty: presence_penalty.unwrap_or(0.0),
+        frequency_penalty: frequency_penalty.unwrap_or(0.0),
+        repetition_penalty: extras.repetition_penalty.unwrap_or(1.0),
+        min_new_tokens: extras.min_tokens.unwrap_or(0),
+        ignore_eos: extras.ignore_eos.unwrap_or(false),
+        skip_special_tokens: extras.skip_special_tokens.unwrap_or(true),
+        no_stop_trim: extras.no_stop_trim.unwrap_or(false),
+        regex: extras.regex.clone(),
+        json_schema: extras.json_schema.clone(),
+        ebnf: extras.ebnf.clone(),
+        logit_bias,
+        sampling_seed: seed,
+        ..d
+    }
+}

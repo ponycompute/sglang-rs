@@ -1,0 +1,828 @@
+//! HTTP server for sglang-rs: OpenAI-compatible `/v1/completions`,
+//! `/v1/chat/completions` and `/v1/models`, and SGLang's native
+//! `/generate`, `/health`, `/health_generate`, `/get_model_info` and
+//! `/get_server_info` (SGLang's `http_server.py` and `serving_*.py`).
+
+pub mod protocol;
+pub mod worker;
+
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use serde_json::{json, Value};
+use sglang_engine::{GenerateRequest, RequestOutput, SampledToken};
+use sglang_grammar::GrammarSpec;
+use sglang_sampling::{FinishReason, SamplingParams};
+use sglang_tokenizer::{ChatTemplate, Tokenizer};
+
+use protocol::*;
+pub use worker::EngineHandle;
+use worker::OutputRx;
+
+/// What the handlers share.
+pub struct ServerState {
+    pub engine: EngineHandle,
+    pub tokenizer: Arc<Tokenizer>,
+    pub chat_template: Option<ChatTemplate>,
+    pub model_name: String,
+    pub model_path: String,
+    pub context_length: usize,
+    /// Settings shown by `/get_server_info`.
+    pub server_args: Value,
+    created: u64,
+    next_id: AtomicU64,
+}
+
+impl ServerState {
+    pub fn new(
+        engine: EngineHandle,
+        tokenizer: Arc<Tokenizer>,
+        chat_template: Option<ChatTemplate>,
+        model_name: String,
+        model_path: String,
+        context_length: usize,
+        server_args: Value,
+    ) -> Self {
+        ServerState {
+            engine,
+            tokenizer,
+            chat_template,
+            model_name,
+            model_path,
+            context_length,
+            server_args,
+            created: now(),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    fn id(&self, prefix: &str) -> String {
+        format!(
+            "{prefix}-{:016x}",
+            self.next_id.fetch_add(1, Ordering::Relaxed) ^ self.created
+        )
+    }
+
+    fn token_str(&self, id: u32) -> String {
+        self.tokenizer.decode(&[id], false).unwrap_or_default()
+    }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn router(state: Arc<ServerState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/health_generate", get(health_generate))
+        .route("/get_model_info", get(model_info))
+        .route("/get_server_info", get(server_info))
+        .route("/v1/models", get(models))
+        .route("/generate", post(generate))
+        .route("/v1/completions", post(completions))
+        .route("/v1/chat/completions", post(chat_completions))
+        .with_state(state)
+}
+
+/// An OpenAI-style error body.
+#[derive(Debug)]
+pub struct AppError(StatusCode, String);
+
+impl AppError {
+    fn bad(msg: impl Into<String>) -> Self {
+        AppError(StatusCode::BAD_REQUEST, msg.into())
+    }
+}
+
+impl IntoResponse for AppError {
+    fn into_response(self) -> Response {
+        let kind = if self.0 == StatusCode::BAD_REQUEST {
+            "BadRequestError"
+        } else {
+            "InternalServerError"
+        };
+        let body = json!({
+            "object": "error",
+            "message": self.1,
+            "type": kind,
+            "param": null,
+            "code": self.0.as_u16(),
+        });
+        (self.0, Json(body)).into_response()
+    }
+}
+
+type Result<T> = std::result::Result<T, AppError>;
+
+async fn health() -> StatusCode {
+    StatusCode::OK
+}
+
+async fn health_generate(State(s): State<Arc<ServerState>>) -> Result<StatusCode> {
+    let req = GenerateRequest {
+        input_ids: vec![s.tokenizer.eos_token_ids().first().copied().unwrap_or(0)],
+        sampling_params: SamplingParams {
+            max_new_tokens: Some(1),
+            ignore_eos: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    collect(s.engine.submit(vec![req]), 1).await?;
+    Ok(StatusCode::OK)
+}
+
+async fn model_info(State(s): State<Arc<ServerState>>) -> Json<Value> {
+    Json(json!({
+        "model_path": s.model_path,
+        "tokenizer_path": s.model_path,
+        "is_generation": true,
+        "served_model_name": s.model_name,
+    }))
+}
+
+async fn server_info(State(s): State<Arc<ServerState>>) -> Json<Value> {
+    let stats = s.engine.stats().await.unwrap_or_default();
+    let mut info = s.server_args.clone();
+    info["version"] = json!(env!("CARGO_PKG_VERSION"));
+    info["context_length"] = json!(s.context_length);
+    info["stats"] = json!({
+        "forward_passes": stats.forward_passes,
+        "prefill_tokens": stats.prefill_tokens,
+        "cached_tokens": stats.cached_tokens,
+        "generated_tokens": stats.generated_tokens,
+        "retractions": stats.retractions,
+        "spec_drafts": stats.spec_drafts,
+        "spec_accepted": stats.spec_accepted,
+    });
+    Json(info)
+}
+
+async fn models(State(s): State<Arc<ServerState>>) -> Json<Value> {
+    Json(json!({
+        "object": "list",
+        "data": [{
+            "id": s.model_name,
+            "object": "model",
+            "created": s.created,
+            "owned_by": "sglang-rs",
+            "root": s.model_name,
+            "max_model_len": s.context_length,
+        }],
+    }))
+}
+
+/// Everything one choice produced.
+#[derive(Debug, Default, Clone)]
+struct Choice {
+    text: String,
+    token_ids: Vec<u32>,
+    logprobs: Vec<SampledToken>,
+    finish: Option<FinishReason>,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    cached_tokens: usize,
+}
+
+impl Choice {
+    fn add(&mut self, o: RequestOutput) {
+        self.text.push_str(&o.text);
+        self.token_ids.extend(&o.token_ids);
+        self.logprobs.extend(o.logprobs);
+        self.prompt_tokens = o.prompt_tokens;
+        self.completion_tokens = o.completion_tokens;
+        self.cached_tokens = o.cached_tokens;
+        if o.finish_reason.is_some() {
+            self.finish = o.finish_reason;
+        }
+    }
+}
+
+/// Waits for `n` choices to finish.
+async fn collect(mut rx: OutputRx, n: usize) -> Result<Vec<Choice>> {
+    let mut choices = vec![Choice::default(); n];
+    let mut left = n;
+    while left > 0 {
+        let Some((i, out)) = rx.recv().await else {
+            return Err(AppError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the engine stopped".into(),
+            ));
+        };
+        let o = out.map_err(AppError::bad)?;
+        let done = o.finish_reason.is_some();
+        choices[i].add(o);
+        if done {
+            left -= 1;
+        }
+    }
+    Ok(choices)
+}
+
+/// What a streaming formatter is handed.
+enum StreamEvent {
+    Out(usize, RequestOutput),
+    /// After every choice finished.
+    End,
+}
+
+/// Turns engine outputs into server-sent events: `format` maps each output
+/// to zero or more JSON chunks; `[DONE]` ends the stream.
+fn sse<F>(rx: OutputRx, n: usize, format: F) -> Response
+where
+    F: FnMut(StreamEvent) -> Vec<Value> + Send + 'static,
+{
+    struct St<F> {
+        rx: OutputRx,
+        left: usize,
+        done: bool,
+        format: F,
+    }
+    let st = St {
+        rx,
+        left: n,
+        done: false,
+        format,
+    };
+    let stream = futures_util::stream::unfold(st, |mut st| async move {
+        if st.done {
+            return None;
+        }
+        let mut events: Vec<String> = Vec::new();
+        match st.rx.recv().await {
+            None => {
+                events.push(json!({"error": {"message": "the engine stopped"}}).to_string());
+                st.done = true;
+            }
+            Some((_, Err(e))) => {
+                events.push(json!({"error": {"message": e, "code": 400}}).to_string());
+                st.done = true;
+            }
+            Some((i, Ok(o))) => {
+                if o.finish_reason.is_some() {
+                    st.left -= 1;
+                }
+                events.extend(
+                    (st.format)(StreamEvent::Out(i, o))
+                        .iter()
+                        .map(Value::to_string),
+                );
+                if st.left == 0 {
+                    events.extend((st.format)(StreamEvent::End).iter().map(Value::to_string));
+                    st.done = true;
+                }
+            }
+        }
+        if st.done {
+            events.push("[DONE]".into());
+        }
+        Some((events, st))
+    })
+    .flat_map(|events| {
+        futures_util::stream::iter(
+            events
+                .into_iter()
+                .map(|e| Ok::<_, Infallible>(Event::default().data(e))),
+        )
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn matched_stop(f: &FinishReason) -> Value {
+    match f {
+        FinishReason::StopToken(t) => json!(t),
+        FinishReason::StopString(s) => json!(s),
+        _ => Value::Null,
+    }
+}
+
+fn finish_reason_str(f: &Option<FinishReason>) -> Value {
+    f.as_ref().map(|f| json!(f.openai())).unwrap_or(Value::Null)
+}
+
+// ---------------------------------------------------------------------------
+// /generate
+
+fn native_finish(f: &Option<FinishReason>) -> Value {
+    match f {
+        None => Value::Null,
+        Some(FinishReason::Length(n)) => json!({"type": "length", "length": n}),
+        Some(FinishReason::StopToken(t)) => json!({"type": "stop", "matched": t}),
+        Some(FinishReason::StopString(s)) => json!({"type": "stop", "matched": s}),
+        Some(FinishReason::Abort(m)) => json!({"type": "abort", "message": m}),
+    }
+}
+
+fn native_logprobs(lps: &[SampledToken]) -> (Value, Value) {
+    let tokens: Vec<Value> = lps
+        .iter()
+        .map(|l| json!([l.logprob, l.token, null]))
+        .collect();
+    let tops: Vec<Value> = lps
+        .iter()
+        .map(|l| {
+            Value::Array(
+                l.top_logprobs
+                    .iter()
+                    .map(|(t, p)| json!([p, t, null]))
+                    .collect(),
+            )
+        })
+        .collect();
+    (Value::Array(tokens), Value::Array(tops))
+}
+
+fn native_body(id: &str, c: &Choice, return_logprob: bool) -> Value {
+    let mut meta = json!({
+        "id": id,
+        "finish_reason": native_finish(&c.finish),
+        "prompt_tokens": c.prompt_tokens,
+        "completion_tokens": c.completion_tokens,
+        "cached_tokens": c.cached_tokens,
+    });
+    if return_logprob {
+        let (tok, top) = native_logprobs(&c.logprobs);
+        meta["output_token_logprobs"] = tok;
+        meta["output_top_logprobs"] = top;
+    }
+    json!({ "text": c.text, "output_ids": c.token_ids, "meta_info": meta })
+}
+
+async fn generate(
+    State(s): State<Arc<ServerState>>,
+    Json(body): Json<GenerateBody>,
+) -> Result<Response> {
+    let (inputs, batch): (Vec<Vec<u32>>, bool) = match (&body.text, &body.input_ids) {
+        (Some(_), Some(_)) => return Err(AppError::bad("give either text or input_ids, not both")),
+        (Some(OneOrManyText::One(t)), None) => (vec![encode(&s, t, true)?], false),
+        (Some(OneOrManyText::Many(ts)), None) => (
+            ts.iter()
+                .map(|t| encode(&s, t, true))
+                .collect::<Result<_>>()?,
+            true,
+        ),
+        (None, Some(IdsOrBatch::One(ids))) => (vec![ids.clone()], false),
+        (None, Some(IdsOrBatch::Many(ids))) => (ids.clone(), true),
+        (None, None) => return Err(AppError::bad("either text or input_ids should be provided")),
+    };
+    let params = body.sampling_params.clone().unwrap_or_default();
+    let n = params.n.max(1);
+    let mut reqs = Vec::new();
+    for ids in &inputs {
+        for j in 0..n {
+            reqs.push(GenerateRequest {
+                input_ids: ids.clone(),
+                sampling_params: with_seed_offset(&params, j),
+                constraint: None,
+                return_logprob: body.return_logprob,
+                top_logprobs_num: body.top_logprobs_num,
+                priority: body.priority.unwrap_or(0),
+            });
+        }
+    }
+    let total = reqs.len();
+    let ids: Vec<String> = (0..total).map(|_| s.id("gen")).collect();
+    let rx = s.engine.submit(reqs);
+    let batch = batch || n > 1;
+    if body.stream {
+        let mut acc = vec![Choice::default(); total];
+        let lp = body.return_logprob;
+        return Ok(sse(rx, total, move |ev| match ev {
+            StreamEvent::Out(i, o) => {
+                acc[i].add(o);
+                let mut v = native_body(&ids[i], &acc[i], lp);
+                if batch {
+                    v["index"] = json!(i);
+                }
+                vec![v]
+            }
+            StreamEvent::End => Vec::new(),
+        }));
+    }
+    let choices = collect(rx, total).await?;
+    let bodies: Vec<Value> = choices
+        .iter()
+        .zip(&ids)
+        .map(|(c, id)| native_body(id, c, body.return_logprob))
+        .collect();
+    Ok(Json(if batch {
+        Value::Array(bodies)
+    } else {
+        bodies.into_iter().next().unwrap()
+    })
+    .into_response())
+}
+
+/// Choice `j` of `n` gets seed `seed + j`, so choices differ.
+fn with_seed_offset(p: &SamplingParams, j: usize) -> SamplingParams {
+    let mut p = p.clone();
+    if j > 0 {
+        p.sampling_seed = p.sampling_seed.map(|s| s.wrapping_add(j as i64));
+    }
+    p.n = 1;
+    p
+}
+
+fn encode(s: &ServerState, text: &str, special: bool) -> Result<Vec<u32>> {
+    s.tokenizer
+        .encode(text, special)
+        .map_err(|e| AppError::bad(e.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// /v1/completions
+
+fn completion_logprobs(s: &ServerState, lps: &[SampledToken], offset0: usize) -> Value {
+    let mut tokens = Vec::new();
+    let mut token_logprobs = Vec::new();
+    let mut top = Vec::new();
+    let mut offsets = Vec::new();
+    let mut off = offset0;
+    for l in lps {
+        let t = s.token_str(l.token);
+        offsets.push(off);
+        off += t.len();
+        tokens.push(t);
+        token_logprobs.push(l.logprob);
+        let m: serde_json::Map<String, Value> = l
+            .top_logprobs
+            .iter()
+            .map(|(id, p)| (s.token_str(*id), json!(p)))
+            .collect();
+        top.push(Value::Object(m));
+    }
+    json!({ "tokens": tokens, "token_logprobs": token_logprobs, "top_logprobs": top, "text_offset": offsets })
+}
+
+async fn completions(
+    State(s): State<Arc<ServerState>>,
+    Json(req): Json<CompletionRequest>,
+) -> Result<Response> {
+    let prompts: Vec<(Vec<u32>, String)> = match &req.prompt {
+        Prompt::Text(t) => vec![(encode(&s, t, true)?, t.clone())],
+        Prompt::Texts(ts) => ts
+            .iter()
+            .map(|t| Ok((encode(&s, t, true)?, t.clone())))
+            .collect::<Result<_>>()?,
+        Prompt::Ids(ids) => vec![(
+            ids.clone(),
+            s.tokenizer.decode(ids, false).unwrap_or_default(),
+        )],
+        Prompt::IdLists(l) => l
+            .iter()
+            .map(|ids| {
+                (
+                    ids.clone(),
+                    s.tokenizer.decode(ids, false).unwrap_or_default(),
+                )
+            })
+            .collect(),
+    };
+    if prompts.is_empty() {
+        return Err(AppError::bad("the prompt is empty"));
+    }
+    let n = req.n.unwrap_or(1).max(1);
+    let params = openai_params(
+        Some(req.max_tokens.unwrap_or(16)),
+        req.temperature,
+        req.top_p,
+        req.stop.clone(),
+        req.presence_penalty,
+        req.frequency_penalty,
+        req.logit_bias.clone(),
+        req.seed,
+        &req.extras,
+    );
+    let return_logprob = req.logprobs.is_some();
+    let mut reqs = Vec::new();
+    for (ids, _) in &prompts {
+        for j in 0..n {
+            reqs.push(GenerateRequest {
+                input_ids: ids.clone(),
+                sampling_params: with_seed_offset(&params, j),
+                constraint: None,
+                return_logprob,
+                top_logprobs_num: req.logprobs.unwrap_or(0),
+                priority: req.extras.priority.unwrap_or(0),
+            });
+        }
+    }
+    let total = reqs.len();
+    let echo: Vec<String> = (0..total)
+        .map(|i| {
+            if req.echo {
+                prompts[i / n].1.clone()
+            } else {
+                String::new()
+            }
+        })
+        .collect();
+    let id = s.id("cmpl");
+    let model = req.model.clone().unwrap_or_else(|| s.model_name.clone());
+    let rx = s.engine.submit(reqs);
+    let created = now();
+
+    if req.stream {
+        let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+        let mut started = vec![false; total];
+        let mut usage = vec![(0usize, 0usize, 0usize); total];
+        let mut text_len = echo.iter().map(String::len).collect::<Vec<_>>();
+        let st = s.clone();
+        return Ok(sse(rx, total, move |ev| match ev {
+            StreamEvent::Out(i, o) => {
+                let mut text = String::new();
+                if !started[i] {
+                    started[i] = true;
+                    text.push_str(&echo[i]);
+                }
+                text.push_str(&o.text);
+                let logprobs = if return_logprob {
+                    let v = completion_logprobs(&st, &o.logprobs, text_len[i]);
+                    text_len[i] += o.text.len();
+                    v
+                } else {
+                    Value::Null
+                };
+                usage[i] = (o.prompt_tokens, o.completion_tokens, o.cached_tokens);
+                let fin = &o.finish_reason;
+                if text.is_empty() && fin.is_none() {
+                    return Vec::new();
+                }
+                vec![json!({
+                    "id": id, "object": "text_completion", "created": created, "model": model,
+                    "choices": [{
+                        "index": i, "text": text, "logprobs": logprobs,
+                        "finish_reason": finish_reason_str(fin),
+                        "matched_stop": fin.as_ref().map(matched_stop).unwrap_or(Value::Null),
+                    }],
+                })]
+            }
+            StreamEvent::End => {
+                if !include_usage {
+                    return Vec::new();
+                }
+                let u = total_usage(&usage, n);
+                vec![json!({
+                    "id": id, "object": "text_completion", "created": created, "model": model,
+                    "choices": [], "usage": u,
+                })]
+            }
+        }));
+    }
+
+    let choices = collect(rx, total).await?;
+    let usage: Vec<(usize, usize, usize)> = choices
+        .iter()
+        .map(|c| (c.prompt_tokens, c.completion_tokens, c.cached_tokens))
+        .collect();
+    let out: Vec<Value> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            json!({
+                "index": i,
+                "text": format!("{}{}", echo[i], c.text),
+                "logprobs": if return_logprob { completion_logprobs(&s, &c.logprobs, echo[i].len()) } else { Value::Null },
+                "finish_reason": finish_reason_str(&c.finish),
+                "matched_stop": c.finish.as_ref().map(matched_stop).unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "id": id, "object": "text_completion", "created": created, "model": model,
+        "choices": out, "usage": total_usage(&usage, n),
+    }))
+    .into_response())
+}
+
+/// Prompt tokens count once per prompt (not per choice), as SGLang does.
+fn total_usage(per_choice: &[(usize, usize, usize)], n: usize) -> Usage {
+    let mut prompt = 0;
+    let mut completion = 0;
+    let mut cached = 0;
+    for (i, (p, c, k)) in per_choice.iter().enumerate() {
+        if i % n == 0 {
+            prompt += p;
+            cached += k;
+        }
+        completion += c;
+    }
+    Usage::new(prompt, completion, cached)
+}
+
+// ---------------------------------------------------------------------------
+// /v1/chat/completions
+
+fn chat_messages_json(msgs: &[ChatMessageIn]) -> Result<Value> {
+    let mut out = Vec::new();
+    for m in msgs {
+        let content = match &m.content {
+            None => String::new(),
+            Some(Content::Text(t)) => t.clone(),
+            Some(Content::Parts(parts)) => {
+                let mut text = String::new();
+                for p in parts {
+                    match p["type"].as_str() {
+                        Some("text") => text.push_str(p["text"].as_str().unwrap_or("")),
+                        other => {
+                            return Err(AppError::bad(format!(
+                                "content part type {} is not supported (text only)",
+                                other.unwrap_or("?")
+                            )))
+                        }
+                    }
+                }
+                text
+            }
+        };
+        let mut obj = m.rest.clone();
+        obj.insert("role".into(), json!(m.role));
+        obj.insert("content".into(), json!(content));
+        out.push(Value::Object(obj));
+    }
+    Ok(Value::Array(out))
+}
+
+fn chat_logprobs(s: &ServerState, lps: &[SampledToken]) -> Value {
+    let entry = |id: u32, p: f32| {
+        let t = s.token_str(id);
+        json!({ "token": t, "logprob": p, "bytes": t.as_bytes() })
+    };
+    let content: Vec<Value> = lps
+        .iter()
+        .map(|l| {
+            let mut e = entry(l.token, l.logprob);
+            e["top_logprobs"] =
+                Value::Array(l.top_logprobs.iter().map(|(t, p)| entry(*t, *p)).collect());
+            e
+        })
+        .collect();
+    json!({ "content": content })
+}
+
+fn response_format_constraint(rf: &Option<ResponseFormat>) -> Result<Option<GrammarSpec>> {
+    let Some(rf) = rf else { return Ok(None) };
+    match rf.kind.as_str() {
+        "text" => Ok(None),
+        "json_object" => Ok(Some(GrammarSpec::JsonObject)),
+        "json_schema" => {
+            let schema = rf
+                .json_schema
+                .as_ref()
+                .and_then(|j| j.schema.clone())
+                .ok_or_else(|| AppError::bad("response_format.json_schema.schema is required"))?;
+            Ok(Some(GrammarSpec::JsonSchema(schema.to_string())))
+        }
+        other => Err(AppError::bad(format!(
+            "response_format type {other} is not supported"
+        ))),
+    }
+}
+
+async fn chat_completions(
+    State(s): State<Arc<ServerState>>,
+    Json(req): Json<ChatRequest>,
+) -> Result<Response> {
+    let template = s
+        .chat_template
+        .as_ref()
+        .ok_or_else(|| AppError::bad("this model has no chat template"))?;
+    if req.messages.is_empty() {
+        return Err(AppError::bad("messages is empty"));
+    }
+    let msgs = chat_messages_json(&req.messages)?;
+    let prompt = template
+        .render_json(&msgs, true, req.tools.as_ref())
+        .map_err(|e| AppError::bad(e.to_string()))?;
+    let ids = encode(&s, &prompt, false)?;
+    let constraint = response_format_constraint(&req.response_format)?;
+    let n = req.n.unwrap_or(1).max(1);
+    let params = openai_params(
+        req.max_completion_tokens.or(req.max_tokens),
+        req.temperature,
+        req.top_p,
+        req.stop.clone(),
+        req.presence_penalty,
+        req.frequency_penalty,
+        req.logit_bias.clone(),
+        req.seed,
+        &req.extras,
+    );
+    let reqs: Vec<GenerateRequest> = (0..n)
+        .map(|j| GenerateRequest {
+            input_ids: ids.clone(),
+            sampling_params: with_seed_offset(&params, j),
+            constraint: constraint.clone(),
+            return_logprob: req.logprobs,
+            top_logprobs_num: req.top_logprobs.unwrap_or(0),
+            priority: req.extras.priority.unwrap_or(0),
+        })
+        .collect();
+    let id = s.id("chatcmpl");
+    let model = req.model.clone().unwrap_or_else(|| s.model_name.clone());
+    let created = now();
+    let rx = s.engine.submit(reqs);
+    let return_logprob = req.logprobs;
+
+    if req.stream {
+        let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+        let mut started = vec![false; n];
+        let mut usage = vec![(0usize, 0usize, 0usize); n];
+        let st = s.clone();
+        let chunk = move |choice: Value| {
+            json!({
+                "id": id, "object": "chat.completion.chunk", "created": created,
+                "model": model, "choices": [choice],
+            })
+        };
+        let usage_chunk = {
+            let chunk = chunk.clone();
+            move |u: Usage| {
+                let mut c = chunk(Value::Null);
+                c["choices"] = json!([]);
+                c["usage"] = json!(u);
+                c
+            }
+        };
+        return Ok(sse(rx, n, move |ev| match ev {
+            StreamEvent::Out(i, o) => {
+                let mut out = Vec::new();
+                if !started[i] {
+                    started[i] = true;
+                    out.push(chunk(json!({
+                        "index": i, "delta": {"role": "assistant", "content": ""},
+                        "logprobs": null, "finish_reason": null,
+                    })));
+                }
+                usage[i] = (o.prompt_tokens, o.completion_tokens, o.cached_tokens);
+                if !o.text.is_empty() || (return_logprob && !o.logprobs.is_empty()) {
+                    out.push(chunk(json!({
+                        "index": i, "delta": {"content": o.text},
+                        "logprobs": if return_logprob { chat_logprobs(&st, &o.logprobs) } else { Value::Null },
+                        "finish_reason": null,
+                    })));
+                }
+                if let Some(f) = &o.finish_reason {
+                    out.push(chunk(json!({
+                        "index": i, "delta": {}, "logprobs": null,
+                        "finish_reason": f.openai(), "matched_stop": matched_stop(f),
+                    })));
+                }
+                out
+            }
+            StreamEvent::End => {
+                if include_usage {
+                    vec![usage_chunk(total_usage(&usage, n))]
+                } else {
+                    Vec::new()
+                }
+            }
+        }));
+    }
+
+    let choices = collect(rx, n).await?;
+    let usage: Vec<(usize, usize, usize)> = choices
+        .iter()
+        .map(|c| (c.prompt_tokens, c.completion_tokens, c.cached_tokens))
+        .collect();
+    let out: Vec<Value> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            json!({
+                "index": i,
+                "message": {"role": "assistant", "content": c.text},
+                "logprobs": if return_logprob { chat_logprobs(&s, &c.logprobs) } else { Value::Null },
+                "finish_reason": finish_reason_str(&c.finish),
+                "matched_stop": c.finish.as_ref().map(matched_stop).unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "id": id, "object": "chat.completion", "created": created, "model": model,
+        "choices": out, "usage": total_usage(&usage, n),
+    }))
+    .into_response())
+}
+
+/// A plain chat template for `--load-format dummy` and for models whose
+/// tokenizer config has none (`--chat-template plain`).
+pub const PLAIN_CHAT_TEMPLATE: &str = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}";
+
+#[cfg(test)]
+mod tests;

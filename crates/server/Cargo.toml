@@ -1,0 +1,36 @@
+[package]
+name = "sglang-server"
+description = "OpenAI-compatible and SGLang-native HTTP server for sglang-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "sglang-rs"
+path = "src/main.rs"
+
+[features]
+default = ["llguidance"]
+llguidance = ["sglang-engine/llguidance", "sglang-grammar/llguidance"]
+# Candle's CUDA backend for the model. Untested here (no GPU).
+cuda = ["sglang-model/cuda"]
+
+[dependencies]
+sglang-engine = { path = "../engine", default-features = false }
+sglang-grammar = { path = "../grammar", default-features = false }
+sglang-model = { path = "../model" }
+sglang-sampling = { path = "../sampling" }
+sglang-scheduler = { path = "../scheduler" }
+sglang-tokenizer = { path = "../tokenizer" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "signal"] }
+tokio-stream = "0.1"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

@@ -15,10 +15,23 @@ policy logic, where Rust's ownership model fits well and no GPU is needed:
 | `sglang-model` | `model_executor/model_runner.py`, `models/llama.py`, `models/qwen2.py` | Llama / Mistral / Qwen2 on Candle (CPU; CUDA behind the `cuda` feature, untested), KV read and written through scheduler slots, ragged extend / decode / mixed batches, safetensors loading |
 | `sglang-engine` | `managers/scheduler.py` event loops, `tp_worker.py`, `speculative/ngram_*`, `entrypoints/engine.py` | the loop that ties it together: scheduling, forward, sampling with penalties and grammar masks, detokenizing with stop strings, overlap scheduling on a runner thread, n-gram speculative decoding, abort |
 | `sglang-grammar` | `srt/constrained/` | structured output: regex, JSON schema, `json_object`, choices (own DFA backend), EBNF and structural tags (llguidance), rollback, jump-forward |
+| `sglang-server` | `srt/entrypoints/http_server.py`, `entrypoints/openai/serving_*.py`, `server_args.py` | OpenAI-compatible `/v1/completions`, `/v1/chat/completions`, `/v1/models`; native `/generate`, `/health`, `/get_model_info`, `/get_server_info`; SSE streaming; the `sglang-rs` launcher |
 
-Model execution is out of scope for now. The plan is to reuse existing CUDA
-kernels (FlashInfer and friends) and Rust model runners (Candle, mistral.rs)
-rather than rewrite them.
+## Run a server
+
+```sh
+# A tiny random model and a test tokenizer, to try the API with no download:
+cargo run --release -p sglang-server -- --load-format dummy --port 30000
+
+# A Llama / Mistral / Qwen2 checkpoint in Hugging Face format (CPU):
+cargo run --release -p sglang-server -- --model-path /path/to/Qwen2.5-0.5B-Instruct
+
+curl localhost:30000/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"hi"}],"max_tokens":32}'
+```
+
+Models run on the CPU with Candle. A CUDA build (`--features cuda`,
+`--device cuda`) compiles but is untested.
 
 ## Build and test
 

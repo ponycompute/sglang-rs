@@ -413,8 +413,8 @@ impl Engine {
             !self.in_flight.is_empty()
         };
         if wait {
-            let results = self.recv()?;
             let pass = self.in_flight.pop_front().expect("a pass in flight");
+            let results = self.recv()?;
             self.process(pass, results, &mut outputs)?;
         }
         Ok(outputs)

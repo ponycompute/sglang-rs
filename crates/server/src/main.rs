@@ -1,0 +1,283 @@
+//! `sglang-rs`: serve a model over HTTP, like `python -m sglang.launch_server`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use clap::Parser;
+use serde_json::json;
+use sglang_engine::{Engine, EngineConfig, NgramConfig};
+use sglang_grammar::{Backend, GrammarConfig};
+use sglang_model::{Device, Llama, ModelConfig};
+use sglang_scheduler::{PriorityConfig, SchedulePolicy};
+use sglang_server::{router, EngineHandle, ServerState, PLAIN_CHAT_TEMPLATE};
+use sglang_tokenizer::{ChatTemplate, Tokenizer};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "sglang-rs",
+    about = "An experimental Rust port of SGLang's server"
+)]
+struct Args {
+    /// A Hugging Face model directory (config.json, *.safetensors,
+    /// tokenizer.json). Not needed with `--load-format dummy`.
+    #[arg(long)]
+    model_path: Option<PathBuf>,
+    /// `auto` reads safetensors; `dummy` uses random weights (a tiny model
+    /// and a test tokenizer when there is no model path).
+    #[arg(long, default_value = "auto")]
+    load_format: String,
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    #[arg(long, default_value_t = 30000)]
+    port: u16,
+    #[arg(long)]
+    served_model_name: Option<String>,
+    /// A chat template file (Jinja), or `plain` for a simple built-in one.
+    #[arg(long)]
+    chat_template: Option<String>,
+    /// KV cache size in tokens.
+    #[arg(long, default_value_t = 16384)]
+    max_total_tokens: usize,
+    #[arg(long, default_value_t = 16384)]
+    max_prefill_tokens: usize,
+    /// Chunk size for long prompts; -1 turns chunking off.
+    #[arg(long, default_value_t = 8192, allow_hyphen_values = true)]
+    chunked_prefill_size: i64,
+    #[arg(long)]
+    enable_mixed_chunk: bool,
+    #[arg(long)]
+    max_running_requests: Option<usize>,
+    /// lpm, fcfs, lof (also random and dfs-weight, which map to their nearest).
+    #[arg(long, default_value = "fcfs")]
+    schedule_policy: String,
+    #[arg(long)]
+    disable_overlap_schedule: bool,
+    #[arg(long)]
+    enable_priority_scheduling: bool,
+    #[arg(long)]
+    schedule_low_priority_values_first: bool,
+    #[arg(long, default_value_t = 1)]
+    page_size: usize,
+    /// Only NGRAM runs here; EAGLE and draft models are not ported.
+    #[arg(long)]
+    speculative_algorithm: Option<String>,
+    #[arg(long, default_value_t = 4)]
+    speculative_num_draft_tokens: usize,
+    /// llguidance, outlines or none.
+    #[arg(long, default_value = "llguidance")]
+    grammar_backend: String,
+    #[arg(long)]
+    context_length: Option<usize>,
+    #[arg(long, default_value_t = 0)]
+    random_seed: u64,
+    /// cpu, or cuda (needs a build with `--features cuda`; untested).
+    #[arg(long, default_value = "cpu")]
+    device: String,
+}
+
+fn device(name: &str) -> Result<Device, String> {
+    match name {
+        "cpu" => Ok(Device::Cpu),
+        "cuda" => Device::new_cuda(0).map_err(|e| format!("cuda: {e}")),
+        other => Err(format!("unknown device {other}")),
+    }
+}
+
+fn load_chat_template(
+    arg: &Option<String>,
+    dir: Option<&Path>,
+) -> Result<Option<ChatTemplate>, String> {
+    match arg.as_deref() {
+        Some("plain") => ChatTemplate::new(PLAIN_CHAT_TEMPLATE, None, None)
+            .map(Some)
+            .map_err(|e| e.to_string()),
+        Some(path) => {
+            let src = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+            ChatTemplate::new(&src, None, None)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        }
+        None => {
+            let Some(dir) = dir else { return Ok(None) };
+            let p = dir.join("tokenizer_config.json");
+            match std::fs::read_to_string(&p) {
+                Ok(json) => match ChatTemplate::from_tokenizer_config(&json) {
+                    Ok(t) => Ok(Some(t)),
+                    Err(e) => {
+                        eprintln!("no chat template ({e}); /v1/chat/completions will return 400");
+                        Ok(None)
+                    }
+                },
+                Err(_) => Ok(None),
+            }
+        }
+    }
+}
+
+fn main() -> Result<(), String> {
+    let a = Args::parse();
+    let dev = device(&a.device)?;
+    let dummy = a.load_format == "dummy";
+
+    let (tokenizer, model_cfg, model_name, template): (
+        Arc<Tokenizer>,
+        Option<ModelConfig>,
+        String,
+        _,
+    ) = match (&a.model_path, dummy) {
+        (Some(dir), _) => {
+            let tok =
+                Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
+            let cfg_json =
+                std::fs::read_to_string(dir.join("config.json")).map_err(|e| e.to_string())?;
+            let cfg: ModelConfig = serde_json::from_str(&cfg_json).map_err(|e| e.to_string())?;
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "model".into());
+            let t = load_chat_template(&a.chat_template, Some(dir))?;
+            (Arc::new(tok), Some(cfg), name, t)
+        }
+        (None, true) => {
+            let tok = sglang_tokenizer::testing::test_tokenizer();
+            let t = load_chat_template(
+                &Some(a.chat_template.clone().unwrap_or("plain".into())),
+                None,
+            )?;
+            (Arc::new(tok), None, "dummy".into(), t)
+        }
+        (None, false) => return Err("--model-path is required (or use --load-format dummy)".into()),
+    };
+
+    let mut sc = sglang_scheduler::SchedulerConfig::new(a.max_total_tokens, a.max_prefill_tokens);
+    sc.policy = match a.schedule_policy.as_str() {
+        "random" => SchedulePolicy::Fcfs,
+        "dfs-weight" => SchedulePolicy::Lpm,
+        p => p.parse().map_err(|e: String| e)?,
+    };
+    sc.chunked_prefill_size =
+        (a.chunked_prefill_size > 0).then_some(a.chunked_prefill_size as usize);
+    sc.enable_mixed_chunk = a.enable_mixed_chunk;
+    sc.max_running_requests = a.max_running_requests;
+    sc.page_size = a.page_size;
+    if a.enable_priority_scheduling {
+        sc.priority = Some(PriorityConfig {
+            low_values_first: a.schedule_low_priority_values_first,
+            ..Default::default()
+        });
+    }
+    let speculative = match a.speculative_algorithm.as_deref() {
+        None => None,
+        Some(s) if s.eq_ignore_ascii_case("ngram") => Some(NgramConfig {
+            num_draft_tokens: a.speculative_num_draft_tokens,
+            ..Default::default()
+        }),
+        Some(s) => {
+            return Err(format!(
+                "speculative algorithm {s} is not ported (only NGRAM)"
+            ))
+        }
+    };
+    let grammar = match a.grammar_backend.as_str() {
+        "none" => None,
+        "outlines" | "xgrammar" => Some(GrammarConfig {
+            backend: Backend::Outlines,
+            ..Default::default()
+        }),
+        #[cfg(feature = "llguidance")]
+        "llguidance" => Some(GrammarConfig {
+            backend: Backend::Llguidance,
+            ..Default::default()
+        }),
+        other => {
+            return Err(format!(
+                "grammar backend {other} is not available in this build"
+            ))
+        }
+    };
+    let mut ec = EngineConfig::new(a.max_total_tokens);
+    ec.scheduler = sc;
+    ec.overlap = !a.disable_overlap_schedule && speculative.is_none();
+    ec.speculative = speculative;
+    ec.grammar = grammar;
+    ec.context_length = a.context_length;
+    ec.random_seed = a.random_seed;
+
+    let args_json = json!({
+        "model_path": a.model_path.as_ref().map(|p| p.display().to_string()).unwrap_or("dummy".into()),
+        "load_format": a.load_format,
+        "max_total_tokens": a.max_total_tokens,
+        "chunked_prefill_size": a.chunked_prefill_size,
+        "enable_mixed_chunk": a.enable_mixed_chunk,
+        "schedule_policy": a.schedule_policy,
+        "disable_overlap_schedule": !ec.overlap,
+        "speculative_algorithm": a.speculative_algorithm,
+        "grammar_backend": a.grammar_backend,
+        "page_size": a.page_size,
+        "device": a.device,
+    });
+
+    let path = a.model_path.clone();
+    let tok2 = tokenizer.clone();
+    let vocab = tokenizer.vocab_size();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
+    let engine = EngineHandle::spawn(move || {
+        let model = match (&path, dummy, model_cfg) {
+            (Some(_), true, Some(cfg)) => Llama::random(&cfg, 0, &dev),
+            (Some(dir), false, _) => Llama::from_dir(dir, &dev),
+            _ => Llama::random(&ModelConfig::tiny(vocab), 0, &dev),
+        };
+        let model = match model {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = tx.send(Err(e.to_string()));
+                panic!("model load failed: {e}");
+            }
+        };
+        match Engine::new(model, tok2, ec) {
+            Ok(e) => {
+                let _ = tx.send(Ok(e.context_length()));
+                e
+            }
+            Err(e) => {
+                let _ = tx.send(Err(format!("{e:?}")));
+                panic!("engine setup failed: {e:?}");
+            }
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    let context_length = rx
+        .recv()
+        .map_err(|_| "the engine thread stopped".to_string())??;
+
+    let name = a.served_model_name.clone().unwrap_or(model_name);
+    let state = ServerState::new(
+        engine,
+        tokenizer,
+        template,
+        name.clone(),
+        a.model_path
+            .map(|p| p.display().to_string())
+            .unwrap_or("dummy".into()),
+        context_length,
+        args_json,
+    );
+    let app = router(Arc::new(state));
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    rt.block_on(async move {
+        let addr = format!("{}:{}", a.host, a.port);
+        let listener = tokio::net::TcpListener::bind(&addr)
+            .await
+            .map_err(|e| format!("{addr}: {e}"))?;
+        eprintln!("sglang-rs serving {name} on http://{addr}");
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
+            })
+            .await
+            .map_err(|e| e.to_string())
+    })
+}

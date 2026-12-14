@@ -102,7 +102,8 @@ impl SamplingParams {
     /// SGLang's `__post_init__`: temperature 0 becomes greedy (`top_k = 1`),
     /// `top_k = -1` keeps every token, and empty constraints are dropped.
     pub fn normalize(&mut self) {
-        if self.temperature < SAMPLING_EPS {
+        // Only 0 <= t < eps is greedy; a negative value is left for verify.
+        if (0.0..SAMPLING_EPS).contains(&self.temperature) {
             self.temperature = 1.0;
             self.top_k = 1;
         }

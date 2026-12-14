@@ -12,6 +12,10 @@ fn app() -> Router {
 }
 
 fn app_with(tool_call_parser: Option<&str>) -> Router {
+    app_full(tool_call_parser, None)
+}
+
+fn app_full(tool_call_parser: Option<&str>, reasoning_parser: Option<&str>) -> Router {
     let tok = Arc::new(test_tokenizer());
     let t2 = tok.clone();
     let engine = EngineHandle::spawn(move || {
@@ -30,7 +34,8 @@ fn app_with(tool_call_parser: Option<&str>) -> Router {
         2048,
         json!({"load_format": "dummy"}),
     )
-    .with_tool_call_parser(tool_call_parser.map(str::to_string));
+    .with_tool_call_parser(tool_call_parser.map(str::to_string))
+    .with_reasoning_parser(reasoning_parser.map(str::to_string));
     router(Arc::new(state))
 }
 
@@ -769,4 +774,63 @@ async fn metrics_endpoint_counts_requests() {
     assert_eq!(get("inter_token_latency_seconds_count"), 8.0);
     assert_eq!(get("e2e_request_latency_seconds_count"), 3.0);
     assert!(text.contains("# TYPE sglang:e2e_request_latency_seconds histogram"));
+}
+
+/// Joins one delta field of a chat stream.
+fn joined_delta(text: &str, field: &str) -> String {
+    sse_events(text)
+        .iter()
+        .filter(|e| *e != "[DONE]")
+        .map(|e| serde_json::from_str::<Value>(e).unwrap())
+        .filter_map(|c| c["choices"][0]["delta"][field].as_str().map(str::to_string))
+        .collect()
+}
+
+#[cfg(feature = "llguidance")]
+#[tokio::test]
+async fn chat_reasoning_content_split_streamed_and_toggled() {
+    let app = app_full(None, Some("deepseek-r1"));
+    let body = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 40,
+                      "temperature": 0.0, "regex": "[a-z]{6}</think>[a-z]{4}"});
+    let (s, v) = post(&app, "/v1/chat/completions", body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let m = &v["choices"][0]["message"];
+    let thought = m["reasoning_content"].as_str().unwrap().to_string();
+    let answer = m["content"].as_str().unwrap().to_string();
+    assert_eq!(thought.len(), 6, "{v}");
+    assert_eq!(answer.len(), 4, "{v}");
+
+    // Streamed: the same split, as reasoning_content then content deltas,
+    // whether reasoning streams or comes in one piece.
+    for stream_reasoning in [true, false] {
+        let mut sb = body.clone();
+        sb["stream"] = json!(true);
+        sb["stream_reasoning"] = json!(stream_reasoning);
+        let (_, text) = call(&app, "POST", "/v1/chat/completions", Some(sb)).await;
+        assert_eq!(joined_delta(&text, "reasoning_content"), thought);
+        assert_eq!(joined_delta(&text, "content"), answer);
+    }
+
+    // separate_reasoning false: the raw text.
+    let mut nb = body.clone();
+    nb["separate_reasoning"] = json!(false);
+    let (_, v) = post(&app, "/v1/chat/completions", nb).await;
+    let m = &v["choices"][0]["message"];
+    assert!(m.get("reasoning_content").is_none());
+    assert_eq!(m["content"], json!(format!("{thought}</think>{answer}")));
+
+    // Qwen3 thinks by default; enable_thinking false (a template kwarg)
+    // makes the same output the answer.
+    let app = app_full(None, Some("qwen3"));
+    let (_, v) = post(&app, "/v1/chat/completions", body.clone()).await;
+    assert_eq!(
+        v["choices"][0]["message"]["reasoning_content"],
+        json!(thought)
+    );
+    let mut kb = body.clone();
+    kb["chat_template_kwargs"] = json!({"enable_thinking": false});
+    let (_, v) = post(&app, "/v1/chat/completions", kb).await;
+    let m = &v["choices"][0]["message"];
+    assert!(m["reasoning_content"].is_null(), "{v}");
+    assert_eq!(m["content"], json!(format!("{thought}</think>{answer}")));
 }

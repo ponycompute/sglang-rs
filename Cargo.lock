@@ -1897,6 +1897,13 @@ name = "sglang-radix-cache"
 version = "0.1.0"
 
 [[package]]
+name = "sglang-reasoning"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "sglang-sampling"
 version = "0.1.0"
 dependencies = [
@@ -1925,6 +1932,7 @@ dependencies = [
  "sglang-function-call",
  "sglang-grammar",
  "sglang-model",
+ "sglang-reasoning",
  "sglang-sampling",
  "sglang-scheduler",
  "sglang-tokenizer",

@@ -473,6 +473,37 @@ the arguments) and parses that array, so it works without a parser. A
 finish by stop becomes `"tool_calls"` when there are calls, and Kimi K2
 gets its `functions.NAME:INDEX` call ids.
 
+## 7c. Reasoning (`crates/reasoning`)
+
+SGLang's `reasoning_parser.py` has a base detector and about forty
+subclasses. Most subclasses change only the markers, the tool-call marker
+that also ends the block, and whether the block is open from the start
+("forced"). So the port has one detector, `ReasoningParser`, configured by a
+`Spec` (markers, label, tool marker, `Force`, the default reasoning mode
+and `force_nonempty_content`), and a `Kind` adds the few rules a format
+needs on top: Step5 and GigaChat 4 never reopen a prefilled block, Qwen4
+treats only `</think>` as markup, MiniMax-M3 drops a stray leading end
+marker, Granite trims the newlines before the answer, Cohere unwraps its
+`<|START_TEXT|>` block and passes `<|START_ACTION|>` through to the
+tool-call parser. The streaming code follows the base class line by line:
+a chunk that could still become a marker is held, the start marker is
+stripped once, the reasoning tail that could be the start of the end or
+tool marker is held back, and `finish` flushes what is left (as the answer
+under `force_nonempty_content`). A test streams every format's cases in
+chunks of every size and checks the result equals the one-shot parse.
+
+Whether a request starts inside the block is SGLang's `force_reasoning`:
+the template forcing it, or the parser's default mode read from
+`chat_template_kwargs` (`enable_thinking`, `thinking`, `thinking_mode`) or
+`reasoning_effort`. SGLang works out the template part from the
+template's source; here the rendered prompt is read instead: a prompt that
+ends with the start marker opens the block, and one that ends with a
+closed block (thinking off) does not. `chat_template_kwargs` are also
+passed to the template, so `enable_thinking` changes the prompt as it does
+in SGLang. In a chat response the reasoning goes to `reasoning_content`
+(the message field, or `delta.reasoning_content` chunks) and only the
+answer goes on to the tool-call parser.
+
 ## 8. HTTP server (`crates/server`)
 
 SGLang's `http_server.py` hands requests to the `TokenizerManager`, which
@@ -509,8 +540,8 @@ on disconnect.
   a partial stop string, because the engine holds it back.
 * Errors use OpenAI's body (`{"object": "error", "message", "type", "code"}`).
 
-Not ported: reasoning parsers, images, rerank and score, the
-Responses API, API keys and multiple tokenizer workers.
+Not ported: images, rerank and score, the Responses API, API keys and
+multiple tokenizer workers.
 
 ## 9. Suggested next steps
 

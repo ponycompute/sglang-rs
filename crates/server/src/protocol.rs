@@ -129,6 +129,15 @@ pub struct ChatRequest {
     pub parallel_tool_calls: Option<bool>,
     #[serde(default)]
     pub user: Option<String>,
+    /// Extra chat-template variables, such as `enable_thinking`.
+    pub chat_template_kwargs: Option<serde_json::Map<String, Value>>,
+    /// Splits reasoning into `reasoning_content` (default true; needs
+    /// `--reasoning-parser`).
+    pub separate_reasoning: Option<bool>,
+    /// Streams reasoning as it comes (default true); false sends it in one
+    /// piece when the block closes.
+    pub stream_reasoning: Option<bool>,
+    pub reasoning_effort: Option<String>,
     #[serde(flatten)]
     pub extras: Extras,
 }

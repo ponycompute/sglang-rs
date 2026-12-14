@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use sglang_engine::{GenerateRequest, Pooling, PromptLogprob, RequestOutput, SampledToken};
 use sglang_function_call::{format_by_name, parse_complete, CallDelta, Tool, ToolCallParser};
 use sglang_grammar::GrammarSpec;
+use sglang_reasoning::ReasoningParser;
 use sglang_sampling::{FinishReason, SamplingParams};
 use sglang_tokenizer::{ChatTemplate, Tokenizer};
 
@@ -42,6 +43,9 @@ pub struct ServerState {
     pub server_args: Value,
     /// `--tool-call-parser`: the format tool calls are parsed from.
     pub tool_call_parser: Option<String>,
+    /// `--reasoning-parser`: splits chat output into `reasoning_content`
+    /// and the answer.
+    pub reasoning_parser: Option<String>,
     /// How `/v1/embeddings` and `/encode` pool hidden states.
     pub embedding_pooling: Pooling,
     /// Served at `/metrics` when set (`--enable-metrics`).
@@ -69,6 +73,7 @@ impl ServerState {
             context_length,
             server_args,
             tool_call_parser: None,
+            reasoning_parser: None,
             embedding_pooling: Pooling::Last,
             metrics: None,
             created: now(),
@@ -80,6 +85,13 @@ impl ServerState {
     /// [`sglang_function_call::PARSER_NAMES`]).
     pub fn with_tool_call_parser(mut self, name: Option<String>) -> Self {
         self.tool_call_parser = name;
+        self
+    }
+
+    /// Sets the reasoning parser (a name from
+    /// [`sglang_reasoning::REASONING_PARSER_NAMES`]).
+    pub fn with_reasoning_parser(mut self, name: Option<String>) -> Self {
+        self.reasoning_parser = name;
         self
     }
 
@@ -1139,6 +1151,66 @@ fn tool_call_deltas(s: &ServerState, setup: &ToolSetup, deltas: &[CallDelta]) ->
     )
 }
 
+/// How a chat request splits reasoning from the answer.
+struct ReasoningSetup {
+    spec: sglang_reasoning::Spec,
+    /// Whether the model starts inside the reasoning block.
+    requested: bool,
+    stream: bool,
+    nonempty: Option<bool>,
+}
+
+impl ReasoningSetup {
+    fn parser(&self) -> ReasoningParser {
+        ReasoningParser::from_spec(self.spec, self.requested, self.stream, self.nonempty)
+    }
+}
+
+/// Works out reasoning parsing for a chat request, as SGLang's
+/// `serving_chat.py` does: with `--reasoning-parser` set and
+/// `separate_reasoning` not false, the model starts inside the reasoning
+/// block when the rendered prompt leaves one open, or else when the
+/// model's default reasoning mode says the request thinks. (SGLang reads
+/// the first from the chat template's source; this port reads the prompt
+/// the template produced.)
+fn reasoning_setup(s: &ServerState, req: &ChatRequest, prompt: &str) -> Option<ReasoningSetup> {
+    let name = s.reasoning_parser.as_deref()?;
+    if req.separate_reasoning == Some(false) {
+        return None;
+    }
+    let spec = sglang_reasoning::spec(name)?;
+    let kwargs = req.chat_template_kwargs.clone().unwrap_or_default();
+    let requested = match spec.prompt_opens(prompt) {
+        Some(opens) => opens,
+        None => spec.request_thinks(&kwargs, req.reasoning_effort.as_deref()),
+    };
+    let mut nonempty = match kwargs.get("force_nonempty_content") {
+        Some(Value::Bool(true)) => Some(true),
+        _ => None,
+    };
+    if name == "granite_thinking_parser"
+        && kwargs.get("enable_thinking") == Some(&Value::Bool(false))
+    {
+        nonempty = Some(true);
+    }
+    Some(ReasoningSetup {
+        spec,
+        requested,
+        stream: req.stream_reasoning.unwrap_or(true),
+        nonempty,
+    })
+}
+
+/// Parsers whose markers are special tokens the detokenizer would drop
+/// (SGLang's `_patch_reasoning_skip_special_tokens`).
+fn reasoning_keeps_special_tokens(name: &str, req: &ChatRequest) -> bool {
+    match name {
+        "xing4_0" | "qwen4" | "gigachat4" => true,
+        "mistral" => req.reasoning_effort.as_deref().is_some_and(|e| e != "none"),
+        _ => false,
+    }
+}
+
 async fn chat_completions(
     State(s): State<Arc<ServerState>>,
     Json(req): Json<ChatRequest>,
@@ -1153,8 +1225,14 @@ async fn chat_completions(
     let msgs = chat_messages_json(&req.messages)?;
     let tools = Arc::new(tool_setup(&s, &req)?);
     let prompt = template
-        .render_json(&msgs, true, tools.template_tools.as_ref())
+        .render_with_kwargs(
+            &msgs,
+            true,
+            tools.template_tools.as_ref(),
+            req.chat_template_kwargs.as_ref(),
+        )
         .map_err(|e| AppError::bad(e.to_string()))?;
+    let reasoning = reasoning_setup(&s, &req, &prompt).map(Arc::new);
     let ids = encode(&s, &prompt, false)?;
     let constraint = match &tools.constraint {
         Some(c) => Some(c.clone()),
@@ -1175,6 +1253,13 @@ async fn chat_completions(
     let mut params = params;
     if tools.format.is_some() {
         // Tool-call markers are often special tokens.
+        params.skip_special_tokens = false;
+    }
+    if reasoning.is_some()
+        && s.reasoning_parser
+            .as_deref()
+            .is_some_and(|n| reasoning_keeps_special_tokens(n, &req))
+    {
         params.skip_special_tokens = false;
     }
     let reqs: Vec<GenerateRequest> = (0..n)
@@ -1200,6 +1285,9 @@ async fn chat_completions(
         let mut started = vec![false; n];
         let mut usage = vec![(0usize, 0usize, 0usize); n];
         let mut parsers: Vec<Option<ToolCallParser>> = (0..n).map(|_| tools.parser()).collect();
+        let mut thinkers: Vec<Option<ReasoningParser>> = (0..n)
+            .map(|_| reasoning.as_ref().map(|r| r.parser()))
+            .collect();
         let st = s.clone();
         let chunk = move |choice: Value| {
             json!({
@@ -1227,9 +1315,30 @@ async fn chat_completions(
                     })));
                 }
                 usage[i] = (o.prompt_tokens, o.completion_tokens, o.cached_tokens);
+                let (thought, text) = match thinkers[i].as_mut() {
+                    Some(t) => {
+                        let mut r = t.push(&o.text);
+                        if o.finish_reason.is_some() {
+                            r.extend(t.finish());
+                        }
+                        (r.reasoning, r.normal)
+                    }
+                    None => (String::new(), o.text.clone()),
+                };
+                let mut lp = if return_logprob && !o.logprobs.is_empty() {
+                    chat_logprobs(&st, &o.logprobs)
+                } else {
+                    Value::Null
+                };
+                if !thought.is_empty() {
+                    out.push(chunk(json!({
+                        "index": i, "delta": {"reasoning_content": thought},
+                        "logprobs": std::mem::take(&mut lp), "finish_reason": null,
+                    })));
+                }
                 let (content, calls) = match parsers[i].as_mut() {
                     Some(p) => {
-                        let mut d = p.push(&o.text);
+                        let mut d = p.push(&text);
                         if o.finish_reason.is_some() {
                             let f = p.finish();
                             d.normal_text.push_str(&f.normal_text);
@@ -1237,12 +1346,7 @@ async fn chat_completions(
                         }
                         (d.normal_text, d.calls)
                     }
-                    None => (o.text.clone(), Vec::new()),
-                };
-                let mut lp = if return_logprob && !o.logprobs.is_empty() {
-                    chat_logprobs(&st, &o.logprobs)
-                } else {
-                    Value::Null
+                    None => (text, Vec::new()),
                 };
                 if !content.is_empty() || (!lp.is_null() && calls.is_empty()) {
                     out.push(chunk(json!({
@@ -1289,11 +1393,21 @@ async fn chat_completions(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let mut message = json!({"role": "assistant", "content": c.text});
+            let (thought, text) = match &reasoning {
+                Some(r) => {
+                    let p = r.parser().parse_complete(&c.text);
+                    (Some(p.reasoning), p.normal)
+                }
+                None => (None, c.text.clone()),
+            };
+            let mut message = json!({"role": "assistant", "content": text});
+            if let Some(t) = thought {
+                message["reasoning_content"] = if t.is_empty() { Value::Null } else { json!(t) };
+            }
             let mut finish = json!(finish_reason_str(&c.finish));
             let mut matched = c.finish.as_ref().map(matched_stop).unwrap_or(Value::Null);
             if let Some(f) = tools.format.as_deref().and_then(format_by_name) {
-                let (content, calls) = parse_complete(f.as_ref(), &tools.tools, &c.text);
+                let (content, calls) = parse_complete(f.as_ref(), &tools.tools, &text);
                 message["content"] = json!(content);
                 if !calls.is_empty() {
                     if content.is_empty() {

@@ -160,3 +160,17 @@ fn token_bytes_map_byte_level_tokens_back() {
     assert_eq!(bytes[eos as usize], None);
     assert_eq!(tok.eos_token_ids(), vec![eos]);
 }
+
+#[test]
+fn chat_template_kwargs_reach_the_template() {
+    let src = "{% for m in messages %}{{ m.content }}{% endfor %}{% if add_generation_prompt %}<think>{% if enable_thinking is defined and not enable_thinking %}</think>{% endif %}{% endif %}";
+    let t = ChatTemplate::new(src, None, None).unwrap();
+    let msgs = serde_json::json!([{"role": "user", "content": "hi"}]);
+    assert_eq!(t.render_json(&msgs, true, None).unwrap(), "hi<think>");
+    let off = serde_json::json!({"enable_thinking": false, "messages": "ignored"});
+    assert_eq!(
+        t.render_with_kwargs(&msgs, true, None, off.as_object())
+            .unwrap(),
+        "hi<think></think>"
+    );
+}

@@ -158,17 +158,43 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         tools: Option<&serde_json::Value>,
     ) -> Result<String, ChatTemplateError> {
+        self.render_with_kwargs(messages, add_generation_prompt, tools, None)
+    }
+
+    /// [`render_json`](Self::render_json) with extra template variables
+    /// (SGLang's `chat_template_kwargs`, such as `enable_thinking`). They
+    /// cannot replace `messages`, `tools`, `add_generation_prompt` or the
+    /// special tokens.
+    pub fn render_with_kwargs(
+        &self,
+        messages: &serde_json::Value,
+        add_generation_prompt: bool,
+        tools: Option<&serde_json::Value>,
+        kwargs: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<String, ChatTemplateError> {
         let tmpl = self
             .env
             .get_template("chat")
             .map_err(|e| ChatTemplateError(e.to_string()))?;
-        tmpl.render(minijinja::context! {
-            messages => Value::from_serialize(messages),
-            add_generation_prompt => add_generation_prompt,
-            bos_token => self.bos_token.clone().unwrap_or_default(),
-            eos_token => self.eos_token.clone().unwrap_or_default(),
-            tools => tools.map(Value::from_serialize),
-        })
-        .map_err(|e| ChatTemplateError(e.to_string()))
+        let mut ctx = kwargs.cloned().unwrap_or_default();
+        ctx.insert("messages".into(), messages.clone());
+        ctx.insert(
+            "add_generation_prompt".into(),
+            serde_json::Value::Bool(add_generation_prompt),
+        );
+        ctx.insert(
+            "bos_token".into(),
+            self.bos_token.clone().unwrap_or_default().into(),
+        );
+        ctx.insert(
+            "eos_token".into(),
+            self.eos_token.clone().unwrap_or_default().into(),
+        );
+        ctx.insert(
+            "tools".into(),
+            tools.cloned().unwrap_or(serde_json::Value::Null),
+        );
+        tmpl.render(Value::from_serialize(&ctx))
+            .map_err(|e| ChatTemplateError(e.to_string()))
     }
 }

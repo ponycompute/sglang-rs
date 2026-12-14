@@ -72,6 +72,11 @@ struct Args {
     /// kimi_k2, llama3, mistral, pythonic, qwen (qwen25), qwen3_coder.
     #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(sglang_function_call::PARSER_NAMES))]
     tool_call_parser: Option<String>,
+    /// Splits chat output into reasoning_content and the answer: deepseek-r1,
+    /// qwen3, glm45, kimi_k2, mistral, gemma4 and the other names SGLang
+    /// uses for marker-based formats.
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(sglang_reasoning::REASONING_PARSER_NAMES))]
+    reasoning_parser: Option<String>,
     /// How /v1/embeddings and /encode pool hidden states: last (decoder
     /// embedding models such as e5-mistral), mean, or cls.
     #[arg(long, default_value = "last", value_parser = ["last", "mean", "cls"])]
@@ -225,6 +230,7 @@ fn main() -> Result<(), String> {
         "speculative_algorithm": a.speculative_algorithm,
         "grammar_backend": a.grammar_backend,
         "tool_call_parser": a.tool_call_parser,
+        "reasoning_parser": a.reasoning_parser,
         "embedding_pooling": a.embedding_pooling,
         "enable_metrics": a.enable_metrics,
         "page_size": a.page_size,
@@ -283,6 +289,7 @@ fn main() -> Result<(), String> {
         args_json,
     )
     .with_tool_call_parser(a.tool_call_parser.clone())
+    .with_reasoning_parser(a.reasoning_parser.clone())
     .with_metrics(metrics)
     .with_embedding_pooling(match a.embedding_pooling.as_str() {
         "mean" => sglang_engine::Pooling::Mean,

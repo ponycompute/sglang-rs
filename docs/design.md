@@ -90,16 +90,55 @@ until it says stop.
 * Tests check that every slot is either free or in the tree after each round,
   that running prefixes are never evicted, and the ordering of each policy.
 
+### Chunked prefill
+
+**What SGLang does.** With `--chunked-prefill-size N`, `PrefillAdder` keeps a
+per-batch chunk budget (`rem_chunk_tokens`). A request whose prompt does not
+fit the remaining budget is cut, page-aligned, and becomes `new_chunked_req`
+with no output tokens reserved. Only one request can be mid-prefill at a time
+(`has_chunked_req`). Between batches the scheduler keeps it in `chunked_req`,
+outside both the waiting queue and the running batch. After each chunk runs,
+`checkpoint_kv_cache` / `RadixCache.checkpoint` inserts the computed prefix
+into the tree, frees duplicate slots, re-matches to adopt the tree's slots and
+moves the request's lock to the new prefix end. On the next pass,
+`add_chunked_req` is called **before** any waiting request, sizes the next
+chunk from the remaining budget and memory, and when no room is left the
+chunked request waits and closes the pass (`chunked_req_waits`).
+
+**Rust mapping.**
+
+* `SchedulerConfig::chunked_prefill_size: Option<usize>`; `None` keeps the
+  old run-whole behaviour.
+* `PrefillAdder` gains `rem_chunk_tokens`, `has_chunked` and `chunked_waits`.
+  `add_one_req` cuts a too-long prompt to a page-aligned chunk;
+  `add_chunked_req` returns a `NextChunk { len, is_last }`. A non-final chunk
+  always stops before the prompt end, and the last chunk reserves the output
+  budget.
+* Locking a matched prefix now charges the tokens it takes out of the
+  evictable pool against the KV budget, as SGLang adds `inc_lock_ref`'s delta.
+* `Scheduler` holds `chunked: Option<RunningRequest>`. `get_next_batch`
+  checkpoints it first, then resumes it ahead of the waiting queue.
+* `PrefillBatch` now lists `PrefillEntry { rid, start, len, is_last_chunk }`
+  so a model runner knows which prompt slice to compute.
+* Tests cover splitting, page-aligned cuts, the one-chunked-request rule,
+  sharing leftover budget, cache reuse of a half-prefilled prompt by another
+  request, waiting when KV runs out, and a leak check over many rounds at
+  page sizes 1 and 4.
+
+Not ported: dynamic chunk sizing, `chunked_req_limit` from the planner,
+Mamba/SWA grid alignment, exact chunk fill, pipeline-parallel chunk handling.
+
 ### Not ported yet
 
-Chunked prefill, retraction and `new_token_ratio` decay, decode batching,
+Retraction and `new_token_ratio` decay, decode batching,
 priority scheduling and preemption, DFS-weight and the other rankers,
 disaggregated prefill/decode, overlap scheduling, speculative decoding.
 
 ## 3. Suggested next steps
 
-1. Chunked prefill in `PrefillAdder`, then retraction when decode runs out of
-   KV memory.
+1. Retraction: when decode or a waiting chunked request runs out of KV
+   memory, push running requests back to the queue (today a chunked request
+   that runs out simply waits).
 2. A decode loop: a `ScheduleBatch`-like struct that mixes prefill and decode
    and a `ModelRunner` trait the scheduler calls.
 3. A first model runner on Candle (CPU first, then CUDA) to run a small model

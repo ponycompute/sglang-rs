@@ -2,15 +2,17 @@
 //! `managers/scheduler_components/prefill_admission.py`.
 //!
 //! This crate runs no model. It decides which waiting requests to prefill,
-//! keeps their cached prefixes locked in the radix cache while they run, and
-//! writes their KV slots back into the cache when they finish. A model
-//! runner plugs in later by consuming [`PrefillBatch`] and reporting tokens
-//! with [`Scheduler::on_decode_token`].
+//! splits long prompts into chunks, keeps cached prefixes locked in the radix
+//! cache while requests run, and writes their KV slots back into the cache
+//! when they finish. A model runner plugs in later by consuming
+//! [`PrefillBatch`] and reporting tokens with [`Scheduler::on_decode_token`].
 
+mod adder;
 mod policy;
 mod pool;
 mod request;
 
+pub use adder::{AddReqResult, Admitted, NextChunk, PrefillAdder};
 pub use policy::{SchedulePlanner, SchedulePolicy};
 pub use pool::KvPool;
 pub use request::Request;
@@ -18,67 +20,12 @@ pub use request::Request;
 use sglang_radix_cache::{KvIndex, RadixCache, Token};
 use std::collections::HashMap;
 
-/// Outcome of trying to admit one request (SGLang: `AddReqResult`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddReqResult {
-    /// Admitted; try the next request.
-    Continue,
-    /// Not enough KV room for this request's prompt plus its output budget.
-    NoToken,
-    /// Stopped for another reason, such as the per-batch prefill token limit.
-    Other,
-}
-
-/// Tracks the token budgets of one prefill batch while requests are added
-/// (SGLang: `PrefillAdder`, without chunked prefill for now).
-#[derive(Debug)]
-pub struct PrefillAdder {
-    /// KV tokens left for prompts and reserved outputs.
-    pub rem_total_tokens: usize,
-    /// Prompt tokens left in this batch.
-    pub rem_input_tokens: usize,
-    pub can_run: Vec<Request>,
-}
-
-impl PrefillAdder {
-    pub fn new(rem_total_tokens: usize, rem_input_tokens: usize) -> Self {
-        Self {
-            rem_total_tokens,
-            rem_input_tokens,
-            can_run: Vec::new(),
-        }
-    }
-
-    /// Tries to admit `req`, whose prefix match must be current. On success
-    /// the request's prefix is locked in `cache` so it cannot be evicted.
-    pub fn add_one_req(
-        &mut self,
-        req: Request,
-        cache: &mut RadixCache,
-    ) -> Result<(), (Request, AddReqResult)> {
-        let extend = req.extend_len();
-        let needed = extend + req.max_new_tokens;
-        if needed > self.rem_total_tokens {
-            return Err((req, AddReqResult::NoToken));
-        }
-        // Always let the first request in, even if its prompt is larger than
-        // the batch limit; SGLang would chunk it instead.
-        if extend > self.rem_input_tokens && !self.can_run.is_empty() {
-            return Err((req, AddReqResult::Other));
-        }
-        cache.inc_lock_ref(req.last_node);
-        self.rem_total_tokens -= needed;
-        self.rem_input_tokens = self.rem_input_tokens.saturating_sub(extend);
-        self.can_run.push(req);
-        Ok(())
-    }
-}
-
-/// A request that has been prefilled or is decoding.
+/// A request that has been (partly) prefilled.
 #[derive(Debug)]
 pub struct RunningRequest {
     pub req: Request,
-    /// KV slots for every token so far: cached prefix, prompt, then outputs.
+    /// KV slots for every token computed so far: prompt, then outputs.
+    /// The first `req.prefix_len()` of them belong to the radix cache.
     pub kv_indices: Vec<KvIndex>,
     pub output_ids: Vec<Token>,
 }
@@ -91,15 +38,34 @@ impl RunningRequest {
     }
 }
 
+/// One request's share of a prefill batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillEntry {
+    pub rid: u64,
+    /// Prompt position of the first token computed in this batch. Tokens
+    /// before it already have KV (cached prefix or earlier chunks).
+    pub start: usize,
+    /// Prompt tokens computed in this batch.
+    pub len: usize,
+    /// False when more chunks of this prompt follow in later batches.
+    pub is_last_chunk: bool,
+}
+
 /// One prefill batch handed to the model runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefillBatch {
-    /// Admitted request ids, in admission order.
-    pub rids: Vec<u64>,
-    /// Prompt tokens to compute in this batch (cached prefixes excluded).
+    /// In admission order. A resumed chunked request, if any, comes first.
+    pub entries: Vec<PrefillEntry>,
+    /// Prompt tokens to compute in this batch.
     pub extend_tokens: usize,
-    /// Prompt tokens served from the prefix cache.
+    /// Prompt tokens that already had KV (cache hits and earlier chunks).
     pub cached_tokens: usize,
+}
+
+impl PrefillBatch {
+    pub fn rids(&self) -> Vec<u64> {
+        self.entries.iter().map(|e| e.rid).collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +75,9 @@ pub struct SchedulerConfig {
     pub kv_capacity: usize,
     /// Prompt tokens allowed in one prefill batch.
     pub max_prefill_tokens: usize,
+    /// Prompt tokens computed per batch before a long prompt is split
+    /// (SGLang: `--chunked-prefill-size`). `None` disables chunking.
+    pub chunked_prefill_size: Option<usize>,
     pub page_size: usize,
 }
 
@@ -134,10 +103,14 @@ impl std::error::Error for SchedulerError {}
 pub struct Scheduler {
     planner: SchedulePlanner,
     max_prefill_tokens: usize,
+    chunked_prefill_size: Option<usize>,
     pub cache: RadixCache,
     pub pool: KvPool,
     waiting: Vec<Request>,
     running: HashMap<u64, RunningRequest>,
+    /// The one request between chunks (SGLang: `chunked_req`). It is in
+    /// neither the waiting queue nor the running set.
+    chunked: Option<RunningRequest>,
 }
 
 impl Scheduler {
@@ -145,10 +118,12 @@ impl Scheduler {
         Self {
             planner: SchedulePlanner::new(config.policy),
             max_prefill_tokens: config.max_prefill_tokens,
+            chunked_prefill_size: config.chunked_prefill_size,
             cache: RadixCache::new(config.page_size),
             pool: KvPool::new(config.kv_capacity),
             waiting: Vec::new(),
             running: HashMap::new(),
+            chunked: None,
         }
     }
 
@@ -164,6 +139,11 @@ impl Scheduler {
         self.running.get(&rid)
     }
 
+    /// The request currently between chunks, if any.
+    pub fn chunked(&self) -> Option<&RunningRequest> {
+        self.chunked.as_ref()
+    }
+
     /// KV tokens that new requests may use: free slots plus evictable cache,
     /// minus the output budget still reserved by running requests.
     pub fn available_tokens(&self) -> usize {
@@ -176,59 +156,94 @@ impl Scheduler {
     }
 
     /// Picks the next prefill batch, or `None` if nothing can be admitted.
+    ///
+    /// Call it again only after the previous batch has run: the first thing
+    /// it does is publish the previous chunk of a chunked request to the cache.
     pub fn get_next_batch(&mut self) -> Option<PrefillBatch> {
-        if self.waiting.is_empty() {
-            return None;
+        if let Some(c) = self.chunked.as_mut() {
+            Self::checkpoint(&mut self.cache, &mut self.pool, c);
         }
-        let mut waiting = std::mem::take(&mut self.waiting);
-        self.planner.calc_priority(&mut waiting, &mut self.cache);
-        // Policies that skip matching still need a current match to admit.
-        if self.planner.policy() != SchedulePolicy::Lpm
-            || waiting.len() > policy::PREFIX_MATCH_MAX_QUEUE
-        {
-            for r in waiting.iter_mut() {
-                r.set_match(self.cache.match_prefix(&r.input_ids));
-            }
-        }
-
-        let mut adder = PrefillAdder::new(self.available_tokens(), self.max_prefill_tokens);
-        let mut queue = waiting.into_iter();
-        for req in queue.by_ref() {
-            if let Err((req, _reason)) = adder.add_one_req(req, &mut self.cache) {
-                self.waiting.push(req);
-                break;
-            }
-        }
-        self.waiting.extend(queue);
-        if adder.can_run.is_empty() {
+        if self.waiting.is_empty() && self.chunked.is_none() {
             return None;
         }
 
+        let mut adder = PrefillAdder::new(
+            self.cache.page_size(),
+            self.available_tokens(),
+            self.max_prefill_tokens,
+            self.chunked_prefill_size,
+        );
         let mut batch = PrefillBatch {
-            rids: Vec::new(),
+            entries: Vec::new(),
             extend_tokens: 0,
             cached_tokens: 0,
         };
-        for req in adder.can_run {
-            let extend = req.extend_len();
-            let new_slots = self
-                .alloc(extend)
-                .expect("admission reserved room for the prompt");
-            let mut kv_indices = req.prefix_indices.clone();
-            kv_indices.extend(new_slots);
-            batch.rids.push(req.rid);
-            batch.extend_tokens += extend;
-            batch.cached_tokens += req.prefix_len();
-            self.running.insert(
-                req.rid,
-                RunningRequest {
-                    req,
-                    kv_indices,
-                    output_ids: Vec::new(),
-                },
-            );
+
+        // The resumed chunked request goes first, so a long prompt is never
+        // starved by short ones.
+        if let Some(mut c) = self.chunked.take() {
+            let computed = c.kv_indices.len();
+            match adder.add_chunked_req(&c.req, computed) {
+                None => self.chunked = Some(c),
+                Some(chunk) => {
+                    let slots = self
+                        .alloc(chunk.len)
+                        .expect("admission reserved room for the chunk");
+                    c.kv_indices.extend(slots);
+                    batch.entries.push(PrefillEntry {
+                        rid: c.req.rid,
+                        start: computed,
+                        len: chunk.len,
+                        is_last_chunk: chunk.is_last,
+                    });
+                    batch.extend_tokens += chunk.len;
+                    batch.cached_tokens += computed;
+                    if chunk.is_last {
+                        self.running.insert(c.req.rid, c);
+                    } else {
+                        self.chunked = Some(c);
+                    }
+                }
+            }
         }
-        Some(batch)
+
+        if !adder.chunked_waits && !self.waiting.is_empty() {
+            self.admit_waiting(&mut adder);
+        }
+
+        for Admitted {
+            req,
+            extend_len,
+            is_chunked,
+        } in adder.can_run
+        {
+            let slots = self
+                .alloc(extend_len)
+                .expect("admission reserved room for the prompt");
+            let start = req.prefix_len();
+            let mut kv_indices = req.prefix_indices.clone();
+            kv_indices.extend(slots);
+            batch.entries.push(PrefillEntry {
+                rid: req.rid,
+                start,
+                len: extend_len,
+                is_last_chunk: !is_chunked,
+            });
+            batch.extend_tokens += extend_len;
+            batch.cached_tokens += start;
+            let r = RunningRequest {
+                req,
+                kv_indices,
+                output_ids: Vec::new(),
+            };
+            if is_chunked {
+                debug_assert!(self.chunked.is_none(), "one chunked request at a time");
+                self.chunked = Some(r);
+            } else {
+                self.running.insert(r.req.rid, r);
+            }
+        }
+        (!batch.entries.is_empty()).then_some(batch)
     }
 
     /// Records one generated token for `rid` and gives it a KV slot.
@@ -265,6 +280,61 @@ impl Scheduler {
             .free(r.kv_indices[aligned.max(dup_end)..].iter().copied());
         self.cache.dec_lock_ref(r.req.last_node);
         Ok(r)
+    }
+
+    fn admit_waiting(&mut self, adder: &mut PrefillAdder) {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        self.planner.calc_priority(&mut waiting, &mut self.cache);
+        // Policies that skip matching still need a current match to admit.
+        if self.planner.policy() != SchedulePolicy::Lpm
+            || waiting.len() > policy::PREFIX_MATCH_MAX_QUEUE
+        {
+            for r in waiting.iter_mut() {
+                r.set_match(self.cache.match_prefix(&r.input_ids));
+            }
+        }
+        let mut queue = waiting.into_iter();
+        for req in queue.by_ref() {
+            if let Err((req, _reason)) = adder.add_one_req(req, &mut self.cache) {
+                self.waiting.push(req);
+                break;
+            }
+        }
+        self.waiting.extend(queue);
+    }
+
+    /// Publishes the computed part of a chunked request to the cache and
+    /// moves its lock to the new prefix end (SGLang: `checkpoint_kv_cache`,
+    /// `RadixCache.checkpoint`). Later requests can then reuse those tokens
+    /// even before the chunked request finishes.
+    fn checkpoint(cache: &mut RadixCache, pool: &mut KvPool, c: &mut RunningRequest) {
+        let computed = c.kv_indices.len();
+        let page = cache.page_size();
+        let aligned = computed / page * page;
+        let protected = c.req.prefix_len();
+        if aligned <= protected {
+            return;
+        }
+        let tokens = &c.req.input_ids[..aligned];
+        let inserted = cache.insert(tokens, &c.kv_indices[..aligned]);
+        // Another request may have cached some of these tokens meanwhile;
+        // our copies of them are duplicates.
+        pool.free(
+            c.kv_indices[protected..inserted.prefix_len.max(protected)]
+                .iter()
+                .copied(),
+        );
+
+        let m = cache.match_prefix(tokens);
+        assert_eq!(
+            m.prefix_len(),
+            aligned,
+            "checkpointed prefix must be cached"
+        );
+        c.kv_indices[..aligned].copy_from_slice(&m.indices);
+        cache.inc_lock_ref(m.last_node);
+        cache.dec_lock_ref(c.req.last_node);
+        c.req.set_match(m);
     }
 
     /// Takes `n` slots, evicting from the cache if the pool runs short.

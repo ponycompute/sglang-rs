@@ -9,7 +9,7 @@ policy logic, where Rust's ownership model fits well and no GPU is needed:
 | Crate | Ports | Status |
 |---|---|---|
 | `sglang-radix-cache` | `srt/mem_cache/radix_cache.py` (RadixAttention prefix cache) | insert, longest-prefix match with node split, LRU eviction, ref-count locking, page size > 1 |
-| `sglang-scheduler` | `srt/managers/schedule_policies/`, `scheduler_components/prefill_admission.py` | LPM / FCFS / LOF ranking, in-queue prefix deprioritization, prefill admission with KV budgets, finish-time cache write-back |
+| `sglang-scheduler` | `srt/managers/schedule_policies/`, `scheduler_components/prefill_admission.py` | LPM / FCFS / LOF ranking, in-queue prefix deprioritization, prefill admission with KV budgets, chunked prefill, finish-time cache write-back |
 
 Model execution is out of scope for now. The plan is to reuse existing CUDA
 kernels (FlashInfer and friends) and Rust model runners (Candle, mistral.rs)

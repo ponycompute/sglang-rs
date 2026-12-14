@@ -1,12 +1,32 @@
 use super::*;
 
 fn sched(policy: SchedulePolicy, kv: usize, max_prefill: usize) -> Scheduler {
+    sched_chunked(policy, kv, max_prefill, None, 1)
+}
+
+fn sched_chunked(
+    policy: SchedulePolicy,
+    kv: usize,
+    max_prefill: usize,
+    chunk: Option<usize>,
+    page_size: usize,
+) -> Scheduler {
     Scheduler::new(SchedulerConfig {
         policy,
         kv_capacity: kv,
         max_prefill_tokens: max_prefill,
-        page_size: 1,
+        chunked_prefill_size: chunk,
+        page_size,
     })
+}
+
+fn entry(rid: u64, start: usize, len: usize, is_last_chunk: bool) -> PrefillEntry {
+    PrefillEntry {
+        rid,
+        start,
+        len,
+        is_last_chunk,
+    }
 }
 
 fn prompt(prefix: u32, shared: usize, unique: usize) -> Vec<Token> {
@@ -68,7 +88,7 @@ fn running_prefix_is_locked_against_eviction() {
     // A request needing the rest of the pool must not evict request 2's prefix.
     s.add_request(Request::new(3, prompt(2, 40, 0), 7, 2));
     let batch = s.get_next_batch().unwrap();
-    assert_eq!(batch.rids, vec![3]);
+    assert_eq!(batch.rids(), vec![3]);
     assert_eq!(s.cache.protected_size(), 60);
     run_to_end(&mut s, 2, 10);
     run_to_end(&mut s, 3, 7);
@@ -81,13 +101,13 @@ fn admission_stops_when_kv_budget_runs_out() {
     s.add_request(Request::new(1, prompt(1, 40, 0), 20, 0)); // needs 60
     s.add_request(Request::new(2, prompt(2, 30, 0), 20, 1)); // needs 50: no room
     let batch = s.get_next_batch().unwrap();
-    assert_eq!(batch.rids, vec![1]);
+    assert_eq!(batch.rids(), vec![1]);
     assert_eq!(s.num_waiting(), 1);
     assert!(s.get_next_batch().is_none());
 
     run_to_end(&mut s, 1, 20);
     // Request 1's cache is evictable, so request 2 now fits.
-    assert_eq!(s.get_next_batch().unwrap().rids, vec![2]);
+    assert_eq!(s.get_next_batch().unwrap().rids(), vec![2]);
     run_to_end(&mut s, 2, 20);
     assert_no_leaks(&s);
 }
@@ -98,9 +118,9 @@ fn prefill_token_limit_splits_batches() {
     for i in 0..3 {
         s.add_request(Request::new(i, prompt(i as u32 + 1, 60, 0), 1, i));
     }
-    assert_eq!(s.get_next_batch().unwrap().rids, vec![0]);
-    assert_eq!(s.get_next_batch().unwrap().rids, vec![1]);
-    assert_eq!(s.get_next_batch().unwrap().rids, vec![2]);
+    assert_eq!(s.get_next_batch().unwrap().rids(), vec![0]);
+    assert_eq!(s.get_next_batch().unwrap().rids(), vec![1]);
+    assert_eq!(s.get_next_batch().unwrap().rids(), vec![2]);
 }
 
 #[test]
@@ -113,7 +133,7 @@ fn lpm_prefers_longer_cached_prefixes() {
     s.add_request(Request::new(2, prompt(2, 10, 5), 1, 1)); // no cache hit
     s.add_request(Request::new(3, prompt(1, 100, 5), 1, 2)); // 100 cached
     let batch = s.get_next_batch().unwrap();
-    assert_eq!(batch.rids, vec![3, 2]);
+    assert_eq!(batch.rids(), vec![3, 2]);
     assert_eq!(batch.cached_tokens, 100);
 }
 
@@ -176,11 +196,190 @@ fn many_requests_with_shared_prefixes_do_not_leak() {
             rid += 1;
         }
         while let Some(batch) = s.get_next_batch() {
-            for r in batch.rids {
+            for r in batch.rids() {
                 run_to_end(&mut s, r, 5);
             }
         }
         assert_eq!(s.num_waiting(), 0);
         assert_no_leaks(&s);
+    }
+}
+
+// ---- chunked prefill ------------------------------------------------------
+
+#[test]
+fn long_prompt_is_split_into_chunks() {
+    let mut s = sched_chunked(SchedulePolicy::Fcfs, 10_000, 10_000, Some(100), 1);
+    s.add_request(Request::new(1, prompt(1, 250, 0), 5, 0));
+
+    let b = s.get_next_batch().unwrap();
+    assert_eq!(b.entries, vec![entry(1, 0, 100, false)]);
+    assert!(s.chunked().is_some());
+    assert!(s.on_decode_token(1, 7).is_err(), "no decoding mid-prefill");
+
+    let b = s.get_next_batch().unwrap();
+    assert_eq!(b.entries, vec![entry(1, 100, 100, false)]);
+    assert_eq!(b.cached_tokens, 100);
+
+    let b = s.get_next_batch().unwrap();
+    assert_eq!(b.entries, vec![entry(1, 200, 50, true)]);
+    assert!(s.chunked().is_none());
+    assert!(s.get_next_batch().is_none());
+
+    run_to_end(&mut s, 1, 5);
+    assert_no_leaks(&s);
+    assert_eq!(s.cache.match_prefix(&prompt(1, 250, 0)).prefix_len(), 250);
+}
+
+#[test]
+fn finished_chunks_are_cached_and_locked_between_batches() {
+    let mut s = sched_chunked(SchedulePolicy::Lpm, 10_000, 10_000, Some(100), 1);
+    let long = prompt(1, 300, 0);
+    s.add_request(Request::new(1, long.clone(), 1, 0));
+    s.get_next_batch().unwrap(); // chunk [0, 100)
+
+    // A second request with the same first 150 tokens arrives. The next pass
+    // first publishes chunk 1, so request 2 reuses its 100 tokens.
+    let mut other = long[..150].to_vec();
+    other.extend([1, 2, 3]);
+    s.add_request(Request::new(2, other, 1, 1));
+    let b = s.get_next_batch().unwrap(); // chunk [100, 200) spends the budget
+    assert_eq!(b.entries, vec![entry(1, 100, 100, false)]);
+    assert_eq!(s.cache.protected_size(), 100);
+    assert_eq!(s.cache.evictable_size(), 0, "chunk 1 must not be evictable");
+
+    // The last chunk spends the whole chunk budget; request 2 waits a pass.
+    let b = s.get_next_batch().unwrap();
+    assert_eq!(b.entries, vec![entry(1, 200, 100, true)]);
+    let b = s.get_next_batch().unwrap();
+    assert_eq!(
+        b.entries,
+        vec![entry(2, 150, 3, true)],
+        "request 2 reuses all 150 shared tokens"
+    );
+    run_to_end(&mut s, 1, 1);
+    run_to_end(&mut s, 2, 1);
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn only_one_request_is_chunked_at_a_time() {
+    let mut s = sched_chunked(SchedulePolicy::Fcfs, 10_000, 10_000, Some(100), 1);
+    s.add_request(Request::new(1, prompt(1, 150, 0), 1, 0));
+    s.add_request(Request::new(2, prompt(2, 150, 0), 1, 1));
+
+    assert_eq!(
+        s.get_next_batch().unwrap().entries,
+        vec![entry(1, 0, 100, false)]
+    );
+    // Request 1 finishes its prompt with 50 tokens; the 50 left over may not
+    // start a second chunked request in the same batch.
+    assert_eq!(
+        s.get_next_batch().unwrap().entries,
+        vec![entry(1, 100, 50, true)]
+    );
+    assert_eq!(
+        s.get_next_batch().unwrap().entries,
+        vec![entry(2, 0, 100, false)]
+    );
+    assert_eq!(
+        s.get_next_batch().unwrap().entries,
+        vec![entry(2, 100, 50, true)]
+    );
+    run_to_end(&mut s, 1, 1);
+    run_to_end(&mut s, 2, 1);
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn leftover_chunk_budget_goes_to_the_next_request() {
+    let mut s = sched_chunked(SchedulePolicy::Fcfs, 10_000, 10_000, Some(100), 1);
+    s.add_request(Request::new(1, prompt(1, 30, 0), 1, 0));
+    s.add_request(Request::new(2, prompt(2, 200, 0), 1, 1));
+    let b = s.get_next_batch().unwrap();
+    assert_eq!(
+        b.entries,
+        vec![entry(1, 0, 30, true), entry(2, 0, 70, false)]
+    );
+    assert_eq!(b.extend_tokens, 100);
+    assert_eq!(
+        s.get_next_batch().unwrap().entries,
+        vec![entry(2, 70, 100, false)]
+    );
+    assert_eq!(
+        s.get_next_batch().unwrap().entries,
+        vec![entry(2, 170, 30, true)]
+    );
+    run_to_end(&mut s, 1, 1);
+    run_to_end(&mut s, 2, 1);
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn chunk_boundaries_land_on_pages() {
+    let mut s = sched_chunked(SchedulePolicy::Fcfs, 10_000, 10_000, Some(10), 4);
+    s.add_request(Request::new(1, prompt(1, 25, 0), 2, 0));
+    let mut starts = Vec::new();
+    while let Some(b) = s.get_next_batch() {
+        let e = b.entries[0];
+        starts.push((e.start, e.len, e.is_last_chunk));
+    }
+    // 10-token chunks are cut to 8 so each chunk ends on a 4-token page.
+    assert_eq!(starts, vec![(0, 8, false), (8, 8, false), (16, 9, true)]);
+    run_to_end(&mut s, 1, 2);
+    assert_no_leaks(&s);
+}
+
+#[test]
+fn chunked_request_waits_when_kv_runs_out_and_blocks_others() {
+    let mut s = sched_chunked(SchedulePolicy::Fcfs, 120, 10_000, Some(100), 1);
+    s.add_request(Request::new(1, prompt(1, 200, 0), 1, 0));
+    assert_eq!(
+        s.get_next_batch().unwrap().entries,
+        vec![entry(1, 0, 100, false)]
+    );
+    assert_eq!(
+        s.get_next_batch().unwrap().entries,
+        vec![entry(1, 100, 20, false)]
+    );
+    // The pool is full and everything cached is locked by request 1. A short
+    // request must not jump ahead (SGLang would retract here; not ported yet).
+    s.add_request(Request::new(2, prompt(2, 1, 0), 1, 1));
+    assert!(s.get_next_batch().is_none());
+    assert_eq!(s.num_waiting(), 1);
+}
+
+#[test]
+fn without_chunking_long_prompts_run_whole() {
+    let mut s = sched_chunked(SchedulePolicy::Fcfs, 10_000, 100, None, 1);
+    s.add_request(Request::new(1, prompt(1, 250, 0), 1, 0));
+    assert_eq!(
+        s.get_next_batch().unwrap().entries,
+        vec![entry(1, 0, 250, true)]
+    );
+}
+
+#[test]
+fn many_chunked_requests_with_shared_prefixes_do_not_leak() {
+    for page_size in [1usize, 4] {
+        let mut s = sched_chunked(SchedulePolicy::Lpm, 2_000, 400, Some(64), page_size);
+        let mut rid = 0u64;
+        for round in 0..15u32 {
+            for j in 0..3u32 {
+                let mut p = prompt(round % 2, 90 + (j as usize) * 37, 0);
+                p.extend([round, j, 42]);
+                s.add_request(Request::new(rid, p, 6, rid));
+                rid += 1;
+            }
+            while let Some(batch) = s.get_next_batch() {
+                for e in batch.entries.iter().filter(|e| e.is_last_chunk) {
+                    run_to_end(&mut s, e.rid, 6);
+                }
+                s.cache.check_invariants();
+            }
+            assert_eq!(s.num_waiting(), 0);
+            assert!(s.chunked().is_none());
+            assert_no_leaks(&s);
+        }
     }
 }

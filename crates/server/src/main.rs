@@ -72,9 +72,14 @@ struct Args {
     /// priority or slru.
     #[arg(long, default_value = "lru", value_parser = clap::builder::PossibleValuesParser::new(sglang_scheduler::EvictionPolicy::NAMES))]
     radix_eviction_policy: String,
-    /// Only NGRAM runs here; EAGLE and draft models are not ported.
+    /// NGRAM (prompt lookup) or STANDALONE (a draft model, given by
+    /// --speculative-draft-model-path). EAGLE is not ported.
     #[arg(long)]
     speculative_algorithm: Option<String>,
+    /// The draft model for STANDALONE: a directory like --model-path, with
+    /// the same vocabulary.
+    #[arg(long)]
+    speculative_draft_model_path: Option<PathBuf>,
     #[arg(long, default_value_t = 4)]
     speculative_num_draft_tokens: usize,
     /// llguidance, outlines or none.
@@ -282,12 +287,28 @@ fn main() -> Result<(), String> {
             num_draft_tokens: a.speculative_num_draft_tokens,
             ..Default::default()
         }),
+        Some(s) if s.eq_ignore_ascii_case("standalone") => {
+            if a.speculative_draft_model_path.is_none() && !dummy {
+                return Err(
+                    "STANDALONE speculative decoding needs --speculative-draft-model-path".into(),
+                );
+            }
+            Some(NgramConfig {
+                num_draft_tokens: a.speculative_num_draft_tokens,
+                ..Default::default()
+            })
+        }
         Some(s) => {
             return Err(format!(
-                "speculative algorithm {s} is not ported (only NGRAM)"
+                "speculative algorithm {s} is not ported (NGRAM and STANDALONE are)"
             ))
         }
     };
+    let standalone = a
+        .speculative_algorithm
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("standalone"));
+    let draft_path = a.speculative_draft_model_path.clone();
     let grammar = match a.grammar_backend.as_str() {
         "none" => None,
         "outlines" | "xgrammar" => Some(GrammarConfig {
@@ -362,6 +383,8 @@ fn main() -> Result<(), String> {
         "schedule_policy": a.schedule_policy,
         "disable_overlap_schedule": !ec.overlap,
         "speculative_algorithm": a.speculative_algorithm,
+        "speculative_draft_model_path": a.speculative_draft_model_path.as_ref().map(|p| p.display().to_string()),
+        "speculative_num_draft_tokens": a.speculative_num_draft_tokens,
         "grammar_backend": a.grammar_backend,
         "tool_call_parser": a.tool_call_parser,
         "reasoning_parser": a.reasoning_parser,
@@ -411,7 +434,22 @@ fn main() -> Result<(), String> {
                     panic!("model load failed: {e}");
                 }
             };
-            match Engine::new(model, tok2, ec) {
+            let draft = if standalone {
+                let d = match (&draft_path, dummy) {
+                    (Some(dir), false) => Llama::from_dir(dir, &dev),
+                    _ => Llama::random(model.config(), 1, &dev),
+                };
+                match d {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("draft model: {e}")));
+                        panic!("draft model load failed: {e}");
+                    }
+                }
+            } else {
+                None
+            };
+            match Engine::with_draft_model(model, draft, tok2, ec) {
                 Ok(mut e) => {
                     for (name, path, pinned) in &lora_paths {
                         if let Err(err) = e.load_lora(name, path, *pinned) {

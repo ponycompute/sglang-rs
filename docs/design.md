@@ -513,6 +513,18 @@ so the output distribution is unchanged. The accepted drafts and the bonus
 token go to `on_verify`, which frees the rejected drafts' slots. It is not
 combined with overlap.
 
+Draft-model speculation (`Engine::with_draft_model`, SGLang's
+`STANDALONE`) swaps the n-gram lookup for a second, smaller model with the
+same vocabulary; verification and the accept rule are unchanged. The draft
+model lives in the runner with its own KV pool and a free list of slots.
+For each request it remembers which tokens its slots hold. Before a step it
+keeps the longest common prefix of those tokens and the request's history
+(prompt plus accepted outputs), feeds the rest as one extend row, then
+feeds its own greedy tokens one decode round at a time, all verify rows of
+the pass batched together. A request whose slots cannot grow gets no drafts
+that step and decodes normally. Slots return to the free list when the
+request is freed.
+
 Text: each token goes through `IncrementalDetokenizer::step`; stop strings
 are searched in the new text plus the longest stop's length before it, and
 streamed text holds back any tail that could begin a stop string, so a

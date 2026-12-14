@@ -109,6 +109,70 @@ fn ngram_speculation_gives_the_same_greedy_tokens() {
     eprintln!("ngram stats: {s:?}");
 }
 
+fn draft_engine(draft_seed: u64, kv: usize) -> Engine {
+    let tok = Arc::new(test_tokenizer());
+    let mcfg = ModelConfig::tiny(tok.vocab_size());
+    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let draft = Llama::random(&mcfg, draft_seed, &Device::Cpu).unwrap();
+    let mut c = EngineConfig::new(kv);
+    c.scheduler.new_token_ratio = None;
+    c.speculative = Some(NgramConfig::default());
+    Engine::with_draft_model(model, Some(draft), tok, c).unwrap()
+}
+
+#[test]
+fn draft_model_speculation_gives_the_same_greedy_tokens() {
+    let plain = run(|_| {}, greedy(24));
+    // The target as its own draft: every draft is accepted.
+    let mut e = draft_engine(11, 512);
+    let reqs = PROMPTS.iter().map(|p| req(&e, p, greedy(24))).collect();
+    let spec = e.generate(reqs).unwrap();
+    assert_eq!(ids(&plain), ids(&spec));
+    let s = e.stats();
+    assert!(s.spec_drafts > 0, "{s:?}");
+    // The last step of each request may propose past max_new_tokens.
+    assert!(
+        s.spec_accepted * 10 >= s.spec_drafts * 7,
+        "self-drafts should mostly be accepted: {s:?}"
+    );
+    // A different draft model: fewer acceptances, same tokens.
+    let mut e = draft_engine(5, 512);
+    let reqs = PROMPTS.iter().map(|p| req(&e, p, greedy(24))).collect();
+    let spec = e.generate(reqs).unwrap();
+    assert_eq!(ids(&plain), ids(&spec));
+    let s2 = e.stats();
+    assert!(s2.spec_accepted <= s2.spec_drafts);
+    assert!(s2.spec_accepted < s.spec_accepted, "{s2:?} vs {s:?}");
+}
+
+#[test]
+fn draft_model_speculation_keeps_seeded_sampling_valid() {
+    let params = SamplingParams {
+        temperature: 0.7,
+        max_new_tokens: Some(16),
+        ignore_eos: true,
+        sampling_seed: Some(3),
+        ..Default::default()
+    };
+    let mut e = draft_engine(5, 512);
+    let reqs = PROMPTS.iter().map(|p| req(&e, p, params.clone())).collect();
+    let out = e.generate(reqs).unwrap();
+    for c in &out {
+        assert_eq!(c.token_ids.len(), 16);
+    }
+}
+
+#[test]
+fn draft_model_with_another_vocabulary_is_refused() {
+    let tok = Arc::new(test_tokenizer());
+    let mcfg = ModelConfig::tiny(tok.vocab_size());
+    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let draft = Llama::random(&ModelConfig::tiny(tok.vocab_size() + 8), 1, &Device::Cpu).unwrap();
+    let mut c = EngineConfig::new(256);
+    c.speculative = Some(NgramConfig::default());
+    assert!(Engine::with_draft_model(model, Some(draft), tok, c).is_err());
+}
+
 #[test]
 fn seeded_sampling_is_reproducible_across_loops() {
     let params = SamplingParams {

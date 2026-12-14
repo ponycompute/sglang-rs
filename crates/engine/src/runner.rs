@@ -14,6 +14,7 @@ use sglang_sampling::{
     SplitMix64, Watermark, WatermarkSettings,
 };
 
+use crate::draft::DraftModel;
 use crate::ngram::{self, NgramConfig};
 
 /// What a new request brings to the runner.
@@ -137,11 +138,19 @@ pub(crate) struct Runner {
     /// before that token was known.
     last_token: HashMap<u64, u32>,
     ngram: NgramConfig,
+    /// Proposes drafts in place of n-gram lookup when set.
+    draft: Option<DraftModel>,
     mask_vocab: usize,
 }
 
 impl Runner {
-    pub fn new(model: Llama, kv_capacity: usize, ngram: NgramConfig, mask_vocab: usize) -> Self {
+    pub fn new(
+        model: Llama,
+        kv_capacity: usize,
+        ngram: NgramConfig,
+        draft: Option<DraftModel>,
+        mask_vocab: usize,
+    ) -> Self {
         let kv = model.new_kv_pool(kv_capacity);
         Runner {
             model,
@@ -149,6 +158,7 @@ impl Runner {
             samplers: HashMap::new(),
             last_token: HashMap::new(),
             ngram,
+            draft,
             mask_vocab,
         }
     }
@@ -205,6 +215,9 @@ impl Runner {
             RunnerMsg::Free(rid) => {
                 self.samplers.remove(&rid);
                 self.last_token.remove(&rid);
+                if let Some(d) = self.draft.as_mut() {
+                    d.free(rid);
+                }
                 None
             }
             RunnerMsg::SetLora(slot, adapter) => {
@@ -226,12 +239,41 @@ impl Runner {
                 r.tokens.push(t);
             }
             if let RowKind::Verify { max_drafts } = r.kind {
-                let s = &self.samplers[&r.rid];
-                let mut cfg = self.ngram;
-                cfg.num_draft_tokens = max_drafts;
-                let d = ngram::propose(&s.history, &cfg);
-                drafts[i] = d.len();
-                r.tokens.extend(d);
+                if self.draft.is_none() {
+                    let s = &self.samplers[&r.rid];
+                    let mut cfg = self.ngram;
+                    cfg.num_draft_tokens = max_drafts;
+                    let d = ngram::propose(&s.history, &cfg);
+                    drafts[i] = d.len();
+                    r.tokens.extend(d);
+                }
+            }
+        }
+        if let Some(dm) = self.draft.as_mut() {
+            // One batched draft run for every verify row.
+            let idx: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| matches!(r.kind, RowKind::Verify { .. }))
+                .map(|(i, _)| i)
+                .collect();
+            if !idx.is_empty() {
+                let reqs: Vec<(u64, &[u32], usize)> = idx
+                    .iter()
+                    .map(|&i| {
+                        let r = &rows[i];
+                        let RowKind::Verify { max_drafts } = r.kind else {
+                            unreachable!()
+                        };
+                        let h = self.samplers.get(&r.rid).map(|s| s.history.as_slice());
+                        (r.rid, h.unwrap_or(&[]), max_drafts)
+                    })
+                    .collect();
+                let proposed = dm.propose(&reqs)?;
+                for (i, d) in idx.into_iter().zip(proposed) {
+                    drafts[i] = d.len();
+                    rows[i].tokens.extend(d);
+                }
             }
         }
         let inputs: Vec<RowInput> = rows

@@ -8,6 +8,7 @@
 //! thread, or with overlap scheduling on its own thread, one pass ahead of
 //! the results being processed.
 
+mod draft;
 mod lora_registry;
 mod ngram;
 mod runner;
@@ -422,10 +423,27 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(
+        model: Llama,
+        tokenizer: Arc<Tokenizer>,
+        cfg: EngineConfig,
+    ) -> Result<Self, EngineError> {
+        Self::with_draft_model(model, None, tokenizer, cfg)
+    }
+
+    /// An engine whose speculative drafts come from `draft`, a smaller model
+    /// with the same vocabulary (SGLang's `STANDALONE` algorithm), instead
+    /// of n-gram lookup. Needs `cfg.speculative` for the draft count.
+    pub fn with_draft_model(
         mut model: Llama,
+        draft: Option<Llama>,
         tokenizer: Arc<Tokenizer>,
         mut cfg: EngineConfig,
     ) -> Result<Self, EngineError> {
+        if draft.is_some() && cfg.speculative.is_none() {
+            return Err(EngineError::InvalidRequest(
+                "a draft model needs speculative decoding settings".into(),
+            ));
+        }
         if cfg.deterministic_inference {
             model.set_deterministic(true);
         }
@@ -460,7 +478,23 @@ impl Engine {
         cfg.scheduler.speculative_num_draft_tokens =
             cfg.speculative.map(|s| s.num_draft_tokens).unwrap_or(0);
         let kv_capacity = cfg.scheduler.kv_capacity;
-        let runner = Runner::new(model, kv_capacity, ngram, mask_vocab);
+        let draft = match draft {
+            Some(d) => {
+                if d.config().vocab_size != mcfg.vocab_size {
+                    return Err(EngineError::InvalidRequest(format!(
+                        "the draft model's vocabulary ({}) differs from the target's ({})",
+                        d.config().vocab_size,
+                        mcfg.vocab_size
+                    )));
+                }
+                let mut dm = draft::DraftModel::new(d, kv_capacity);
+                dm.set_deterministic(cfg.deterministic_inference);
+                debug_assert_eq!(dm.vocab_size(), mcfg.vocab_size);
+                Some(dm)
+            }
+            None => None,
+        };
+        let runner = Runner::new(model, kv_capacity, ngram, draft, mask_vocab);
         let runner = if cfg.overlap {
             let (tx, worker_rx) = channel::<RunnerMsg>();
             let (worker_tx, rx) = channel();

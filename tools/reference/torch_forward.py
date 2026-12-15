@@ -1,0 +1,80 @@
+"""Runs the models sglang-rs's family tests use through Hugging Face
+`transformers` on PyTorch (CPU, float32, eager attention) and writes what
+they return: the logits of every prompt position, then a greedy
+continuation with the log-probability of each chosen token.
+
+Usage: python torch_forward.py MODEL_DIR OUT_JSON [STEPS]
+
+MODEL_DIR holds config.json, model.safetensors and tokens.json as
+`cargo test -p sglang-model dump_reference -- --ignored` writes them. The
+output is the fixture `crates/model/tests/data/torch/NAME.json`.
+"""
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+
+import torch
+import transformers
+from transformers import AutoModelForCausalLM
+
+# config.json as sglang-rs writes it names only the architecture.
+MODEL_TYPE = {
+    "LlamaForCausalLM": "llama",
+    "MistralForCausalLM": "mistral",
+    "Qwen2ForCausalLM": "qwen2",
+    "Qwen3ForCausalLM": "qwen3",
+    "GemmaForCausalLM": "gemma",
+    "Gemma2ForCausalLM": "gemma2",
+    "Gemma3ForCausalLM": "gemma3_text",
+    "Phi3ForCausalLM": "phi3",
+    "MixtralForCausalLM": "mixtral",
+    "Qwen2MoeForCausalLM": "qwen2_moe",
+    "Qwen3MoeForCausalLM": "qwen3_moe",
+}
+
+
+def main():
+    src, out = sys.argv[1], sys.argv[2]
+    steps = int(sys.argv[3]) if len(sys.argv) > 3 else 8
+    torch.manual_seed(0)
+    torch.use_deterministic_algorithms(True)
+    cfg = json.load(open(os.path.join(src, "config.json")))
+    cfg.setdefault("model_type", MODEL_TYPE[cfg["architectures"][0]])
+    # Phi-3's default pad id (32000) is outside the tiny vocabularies.
+    cfg.setdefault("pad_token_id", None)
+    tokens = json.load(open(os.path.join(src, "tokens.json")))
+    with tempfile.TemporaryDirectory() as d:
+        json.dump(cfg, open(os.path.join(d, "config.json"), "w"))
+        shutil.copy(os.path.join(src, "model.safetensors"), d)
+        model = AutoModelForCausalLM.from_pretrained(
+            d, dtype=torch.float32, attn_implementation="eager"
+        ).eval()
+    with torch.no_grad():
+        ids = torch.tensor([tokens])
+        logits = model(ids).logits[0]
+        greedy, logprobs = [], []
+        seq = list(tokens)
+        for _ in range(steps):
+            last = model(torch.tensor([seq])).logits[0, -1]
+            lp = torch.log_softmax(last.double(), -1)
+            t = int(torch.argmax(last))
+            greedy.append(t)
+            logprobs.append(float(lp[t]))
+            seq.append(t)
+    json.dump(
+        {
+            "torch": torch.__version__,
+            "transformers": transformers.__version__,
+            "tokens": tokens,
+            "logits": [[float(x) for x in row] for row in logits],
+            "greedy": greedy,
+            "greedy_logprobs": logprobs,
+        },
+        open(out, "w"),
+    )
+
+
+main()

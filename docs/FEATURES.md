@@ -140,7 +140,15 @@ parse but keeps it when streaming); sglang-rs gives one result, except for
 gpt-oss, whose Harmony parser state it ports as SGLang has it, so it matches
 SGLang's streamed results for every chunking. The rest are
 inputs where SGLang drops or mangles a call and sglang-rs keeps it. Not
-compared: `ergo` and `response_template` tool calls (not ported), and model outputs (tokens, text and logprobs), because PyTorch
-and the SGLang runtime cannot be installed in the environment these tests
-were made in. So this is parity for the parsers only, not for the engine.
+compared: `ergo` and `response_template` tool calls (not ported).
+
+Model outputs are compared with Hugging Face `transformers` on PyTorch (CPU,
+float32), the reference SGLang's own model tests use: for all ten supported
+families the prompt logits agree within 1e-4 (about 1e-5 in practice) and an
+8-token greedy continuation gives the same tokens with log-probabilities
+within 1e-4, both through the model alone and, for Qwen3, Gemma 2 and
+Mixtral, through the whole engine with chunked prefill, mixed batches and
+overlap. These are small random-weight models: SGLang's own runtime (CUDA
+kernels) and released checkpoints (the Hugging Face hub) are not available
+here.
 

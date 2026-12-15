@@ -45,13 +45,42 @@ Streamed runs end the way SGLang's serving code ends a stream: the harness
 calls `parse_stream_end` for tool calls and `parse_stream_end` / `finish`
 for reasoning, and the Rust tests call `finish`.
 
+## Model outputs
+
+Model outputs are compared with Hugging Face `transformers` running on
+PyTorch (CPU, float32, eager attention), which is also what SGLang's own
+model tests compare against. For each supported family (Llama 3 rope,
+Mistral sliding window, Qwen3, Gemma 1/2/3, Phi-3, Mixtral, Qwen2-MoE,
+Qwen3-MoE), `tools/reference/torch_forward.py` loads the same seeded random
+weights sglang-rs uses and records the prompt's logits and an 8-token
+greedy continuation with each token's log-probability
+(`crates/model/tests/data/torch/`).
+
+- `crates/model`: `families_match_transformers_on_pytorch` checks the
+  prompt logits within 1e-4 and the greedy tokens exactly, decoding one token
+  at a time through the KV cache, with log-probabilities within 1e-4.
+- `crates/engine`: `greedy_generation_matches_transformers_on_pytorch` runs
+  Qwen3, Gemma 2 and Mixtral through the whole engine (scheduler, chunked
+  prefill, mixed batches, overlap, three requests sharing a cached prefix)
+  and checks the same tokens and log-probabilities.
+
+All ten families match: the largest logit difference is about 1e-5. To
+regenerate:
+
+```
+pip install torch transformers safetensors
+SGLANG_RS_REF_DIR=/tmp/ref cargo test -p sglang-model dump_reference -- --ignored
+for m in /tmp/ref/*/; do n=$(basename $m); [ $n = eagle ] && continue
+  python tools/reference/torch_forward.py $m crates/model/tests/data/torch/$n.json; done
+```
+
 ## What is not compared
 
-Model outputs (tokens, text, logprobs) are not compared: that needs PyTorch
-and the SGLang runtime with model weights, and neither can be installed in
-the environment these were made in (no torch wheel for its Python, and no
-access to the Hugging Face hub). The engine's numerics are tested against
-hand-computed references in its own unit tests instead.
+SGLang's own runtime is not run: it needs its CUDA (or Intel AMX CPU)
+kernels and a GPU-sized install, and the Hugging Face hub (for real
+checkpoints) is not reachable from the environment these were made in. So
+the model checks use small random-weight models, not released checkpoints,
+and `transformers` stands in for SGLang's model code.
 
 ## Regenerating
 

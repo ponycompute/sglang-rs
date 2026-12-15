@@ -1217,3 +1217,87 @@ fn storage_tier_pages_survive_into_a_fresh_engine() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Greedy generation through the whole engine (scheduler, chunked prefill,
+/// mixed batches, overlap, several requests at once) gives the tokens and
+/// log-probabilities `transformers` on PyTorch gives for the same model
+/// (`crates/model/tests/data/torch`, from `tools/reference/torch_forward.py`).
+#[test]
+fn greedy_generation_matches_transformers_on_pytorch() {
+    let tokens: Vec<u32> = vec![3, 17, 42, 9, 9, 60, 1, 33, 17, 42, 5];
+    let base = serde_json::json!({
+        "vocab_size": 64, "hidden_size": 32, "intermediate_size": 48,
+        "num_hidden_layers": 3, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "max_position_embeddings": 64,
+        "tie_word_embeddings": false
+    });
+    let cases = [
+        (
+            "qwen3",
+            serde_json::json!({"architectures": ["Qwen3ForCausalLM"], "head_dim": 16,
+            "rope_theta": 1000000.0, "tie_word_embeddings": true}),
+        ),
+        (
+            "gemma2",
+            serde_json::json!({"architectures": ["Gemma2ForCausalLM"],
+            "num_hidden_layers": 4, "head_dim": 16, "hidden_activation": "gelu_pytorch_tanh",
+            "query_pre_attn_scalar": 24, "attn_logit_softcapping": 5.0,
+            "final_logit_softcapping": 3.0, "sliding_window": 3, "tie_word_embeddings": true}),
+        ),
+        (
+            "mixtral",
+            serde_json::json!({"architectures": ["MixtralForCausalLM"],
+            "num_local_experts": 4, "num_experts_per_tok": 2}),
+        ),
+    ];
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/tests/data/torch");
+    for (name, extra) in cases {
+        let mut cfg = base.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            cfg[k] = v.clone();
+        }
+        let mcfg: ModelConfig = serde_json::from_value(cfg).unwrap();
+        let fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(data.join(format!("{name}.json"))).unwrap())
+                .unwrap();
+        let want: Vec<u32> = serde_json::from_value(fixture["greedy"].clone()).unwrap();
+        let want_lp: Vec<f64> = serde_json::from_value(fixture["greedy_logprobs"].clone()).unwrap();
+        let setups: [fn(&mut EngineConfig); 3] = [
+            |_| {},
+            |c| {
+                c.scheduler.chunked_prefill_size = Some(4);
+                c.scheduler.enable_mixed_chunk = true;
+            },
+            |c| {
+                c.scheduler.chunked_prefill_size = Some(4);
+                c.overlap = true;
+            },
+        ];
+        for (i, setup) in setups.into_iter().enumerate() {
+            let model = Llama::random(&mcfg, 21, &Device::Cpu).unwrap();
+            let mut c = EngineConfig::new(512);
+            c.scheduler.new_token_ratio = None;
+            setup(&mut c);
+            let mut e = Engine::new(model, Arc::new(test_tokenizer()), c).unwrap();
+            let reqs = (0..3)
+                .map(|_| GenerateRequest {
+                    input_ids: tokens.clone(),
+                    sampling_params: greedy(want.len()),
+                    return_logprob: true,
+                    ..Default::default()
+                })
+                .collect();
+            for out in e.generate(reqs).unwrap() {
+                assert_eq!(out.token_ids, want, "{name} setup {i}");
+                for (step, (lp, w)) in out.logprobs.iter().zip(&want_lp).enumerate() {
+                    let d = (lp.logprob as f64 - w).abs();
+                    assert!(
+                        d < 1e-4,
+                        "{name} setup {i} step {step}: {} vs {w}",
+                        lp.logprob
+                    );
+                }
+            }
+        }
+    }
+}

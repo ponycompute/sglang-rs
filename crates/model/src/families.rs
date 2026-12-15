@@ -3,7 +3,9 @@
 //! code). The fixtures in `tests/data/` hold that script's logits for the
 //! seeded random weights `Llama::random` builds; regenerate them with
 //! `SGLANG_RS_REF_DIR=/tmp/ref cargo test -p sglang-model dump_reference -- --ignored`
-//! and `tools/reference/regen.sh /tmp/ref`.
+//! and `tools/reference/regen.sh /tmp/ref`. The fixtures in
+//! `tests/data/torch/` come from `transformers` on PyTorch
+//! (`tools/reference/torch_forward.py`).
 
 use super::*;
 use serde_json::{json, Value};
@@ -185,6 +187,87 @@ fn families_match_the_reference_forward() {
         let diff = max_diff(&chunked, &want);
         assert!(diff < 2e-3, "{name}: chunked differs by {diff}");
         assert_eq!(cfg.vocab_size * n, want.len());
+    }
+}
+
+/// Each family against Hugging Face `transformers` itself on PyTorch
+/// (`tools/reference/torch_forward.py`, CPU, float32, eager attention): the
+/// prompt's logits, then a greedy continuation decoded one token at a time
+/// through the KV cache, with each chosen token's log-probability.
+#[test]
+fn families_match_transformers_on_pytorch() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/torch");
+    for (name, cfg_json) in cases() {
+        let (m, cfg) = build(&cfg_json);
+        let fixture: Value =
+            serde_json::from_slice(&std::fs::read(data.join(format!("{name}.json"))).unwrap())
+                .unwrap();
+        let want: Vec<f32> = fixture["logits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| {
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_f64().unwrap() as f32)
+            })
+            .collect();
+        let greedy: Vec<u32> = serde_json::from_value(fixture["greedy"].clone()).unwrap();
+        let want_lp: Vec<f64> = serde_json::from_value(fixture["greedy_logprobs"].clone()).unwrap();
+
+        let slots: Vec<usize> = (10..10 + TOKENS.len() + greedy.len()).collect();
+        let mut kv = m.new_kv_pool(64);
+        let logits = m
+            .forward(
+                &[RowInput {
+                    tokens: &TOKENS,
+                    start: 0,
+                    kv_indices: &slots[..TOKENS.len()],
+                    logits: Logits::All,
+                }],
+                &mut kv,
+            )
+            .unwrap()
+            .remove(0);
+        let diff = max_diff(&logits, &want);
+        assert!(diff < 1e-4, "{name}: prompt logits differ by {diff}");
+
+        let v = cfg.vocab_size;
+        let mut last = logits[logits.len() - v..].to_vec();
+        let mut seq = TOKENS.to_vec();
+        for (step, (&want_tok, &want_lp)) in greedy.iter().zip(&want_lp).enumerate() {
+            let tok = (0..v)
+                .max_by(|&a, &b| last[a].total_cmp(&last[b]).then(b.cmp(&a)))
+                .unwrap() as u32;
+            assert_eq!(tok, want_tok, "{name}: greedy token {step}");
+            let max = last.iter().map(|&x| x as f64).fold(f64::MIN, f64::max);
+            let lse = max
+                + last
+                    .iter()
+                    .map(|&x| (x as f64 - max).exp())
+                    .sum::<f64>()
+                    .ln();
+            let lp = last[tok as usize] as f64 - lse;
+            assert!(
+                (lp - want_lp).abs() < 1e-4,
+                "{name}: step {step} logprob {lp} vs {want_lp}"
+            );
+            seq.push(tok);
+            let n = seq.len();
+            last = m
+                .forward(
+                    &[RowInput {
+                        tokens: &seq[n - 1..],
+                        start: n - 1,
+                        kv_indices: &slots[..n],
+                        logits: Logits::All,
+                    }],
+                    &mut kv,
+                )
+                .unwrap()
+                .remove(0);
+        }
     }
 }
 

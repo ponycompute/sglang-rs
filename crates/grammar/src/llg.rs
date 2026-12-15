@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use llguidance::api::TopLevelGrammar;
-use llguidance::toktrie::TokEnv;
+use llguidance::toktrie::{TokEnv, TokRxInfo, TokTrie, TokenizerEnv};
 use llguidance::{Matcher, ParserFactory};
 use serde_json::{json, Value};
 use sglang_tokenizer::Tokenizer;
@@ -22,13 +22,17 @@ fn invalid(e: impl std::fmt::Display) -> GrammarError {
 
 impl LlgFactory {
     pub(crate) fn new(tokenizer: &Tokenizer, vocab: &Vocab) -> Result<Self, GrammarError> {
-        let mut bt =
-            toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer(tokenizer.inner().clone())
-                .map_err(invalid)?;
-        if !vocab.eos.is_empty() {
-            bt.set_eos_tokens(&vocab.eos);
-        }
-        let env: TokEnv = bt.into_tok_env(Some(vocab.vocab_size)).map_err(invalid)?;
+        let env: TokEnv = match tokenizer.hf() {
+            Some(hf) => {
+                let mut bt = toktrie_hf_tokenizers::ByteTokenizer::from_tokenizer(hf.clone())
+                    .map_err(invalid)?;
+                if !vocab.eos.is_empty() {
+                    bt.set_eos_tokens(&vocab.eos);
+                }
+                bt.into_tok_env(Some(vocab.vocab_size)).map_err(invalid)?
+            }
+            None => Arc::new(PlainEnv::new(tokenizer, vocab)),
+        };
         let mut factory = ParserFactory::new_simple(&env).map_err(invalid)?;
         factory.set_stderr_log_level(0);
         Ok(LlgFactory {
@@ -78,6 +82,54 @@ impl LlgFactory {
             finished: false,
             eos_in_matcher: false,
         }))
+    }
+}
+
+/// A token environment from the vocabulary's bytes, for tokenizers that are
+/// not Hugging Face ones (Ergo's SentencePiece): special tokens get
+/// llguidance's `0xFF` marker, and text is tokenized by the tokenizer
+/// itself.
+struct PlainEnv {
+    trie: TokTrie,
+    tokenizer: Tokenizer,
+}
+
+impl PlainEnv {
+    fn new(tokenizer: &Tokenizer, vocab: &Vocab) -> Self {
+        let words: Vec<Vec<u8>> = vocab
+            .token_bytes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| match b {
+                Some(b) if !b.is_empty() => b.clone(),
+                _ => {
+                    let mut name = format!(".<[{i}]>").into_bytes();
+                    name[0] = TokTrie::SPECIAL_TOKEN_MARKER;
+                    name
+                }
+            })
+            .collect();
+        let eos = vocab.eos.first().copied().unwrap_or(0);
+        let info = TokRxInfo::new(words.len() as u32, eos);
+        let mut trie = TokTrie::from(&info, &words);
+        if vocab.eos.len() > 1 {
+            trie = trie.with_eos_tokens(&vocab.eos);
+        }
+        PlainEnv {
+            trie,
+            tokenizer: tokenizer.clone(),
+        }
+    }
+}
+
+impl TokenizerEnv for PlainEnv {
+    fn tok_trie(&self) -> &TokTrie {
+        &self.trie
+    }
+
+    fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId> {
+        self.trie
+            .tokenize_with_greedy_fallback(s, |s| self.tokenizer.encode_fragment(s))
     }
 }
 

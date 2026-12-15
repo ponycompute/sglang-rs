@@ -3,7 +3,7 @@
 //! embeddings, M-RoPE positions, prompt logits and a greedy continuation
 //! for seeded random models and two images from the image-processor
 //! fixtures. Regenerate with
-//! `SGLANG_RS_REF_DIR=/tmp/ref cargo test -p sglang-model dump_reference_vl -- --ignored`
+//! `SGLANG_RS_REF_DIR=/tmp/ref cargo test -p sglang-model dump_vl_reference -- --ignored`
 //! and, for each case NAME,
 //! `python tools/reference/qwen2_vl_forward.py /tmp/ref/NAME crates/model/tests/data/torch/NAME.json`.
 
@@ -77,7 +77,7 @@ fn images(files: &[&str]) -> Vec<(Vec<f32>, [usize; 3])> {
 
 #[test]
 #[ignore]
-fn dump_reference_vl() {
+fn dump_vl_reference() {
     for (name, cfg_json, files) in cases() {
         let dir = std::path::PathBuf::from(std::env::var("SGLANG_RS_REF_DIR").unwrap()).join(name);
         let cfg = ModelConfig::from_json(cfg_json.clone()).unwrap();

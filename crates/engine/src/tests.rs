@@ -1506,6 +1506,10 @@ fn image_requests_match_the_model_with_chunks_and_overlap() {
         let got = e.generate(vl_requests(&e)).unwrap();
         assert_eq!(ids(&plain), ids(&got), "{name}");
     }
+    // N-gram speculation: verify rows take positions after the prompt.
+    let mut e = vl_engine(|c| c.speculative = Some(NgramConfig::default()));
+    let got = e.generate(vl_requests(&e)).unwrap();
+    assert_eq!(ids(&plain), ids(&got), "n-gram speculation");
 }
 
 /// The prefix cache keys image tokens by the image (SGLang's pad values):

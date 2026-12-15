@@ -2922,6 +2922,29 @@ async fn chat_with_images_from_data_urls_and_files() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{m}");
+    // count_tokens counts the image's tokens.
+    let (st, c) = post(
+        &app,
+        "/v1/messages/count_tokens",
+        json!({"model": "tiny-vl", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is "},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+            {"type": "text", "text": " this?"}]}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    assert_eq!(c["input_tokens"], json!(k - 1 + 6));
+    // The Responses API's input_image parts.
+    let (st, r) = post(
+        &app,
+        "/v1/responses",
+        json!({"model": "tiny-vl", "max_output_tokens": 2, "input": [{"role": "user",
+            "content": [{"type": "input_text", "text": "what is "},
+                {"type": "input_image", "image_url": url}, {"type": "input_text", "text": " this?"}]}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!(r["usage"]["input_tokens"], json!(k - 1 + 6));
     // Errors: a bad image and a missing file are the client's fault.
     let (st, e) = post(
         &app,

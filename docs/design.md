@@ -570,6 +570,107 @@ The attention here is plain matmul on f32 and gathers KV on the host; it
 is the reference path, not a fast one. FlashInfer-style paged kernels and
 CUDA graphs need a GPU. The `cuda` feature only switches Candle's backend.
 
+## 6b. Vision-language models (`crates/multimodal`, `crates/model/src/vision.rs`)
+
+### What SGLang does
+
+For Qwen2-VL and Qwen2.5-VL, the tokenizer manager's multimodal processor
+(`multimodal/processors/qwen_vl.py`, wrapping the Hugging Face processor)
+loads each image, runs the image processor, expands every
+`<|vision_start|><|image_pad|><|vision_end|>` placeholder to the image's
+token count, records each item's token offsets, computes the M-RoPE
+positions (`get_rope_index`) and identifies each item by a hash of its
+features. The scheduler replaces the image tokens with pad values derived
+from that hash (`pad_input_ids`, `MultimodalDataItem.pad_values`), so the
+radix cache, which keys on token ids, never shares a prefix across
+different images. In the forward pass `general_mm_embed_routine` runs the
+vision encoder for the items the chunk covers (with an embedding cache),
+writes the embeddings over the placeholder positions, and the rotary
+embedding takes `[3, T]` positions (`MRotaryEmbedding`).
+
+### Rust mapping
+
+| SGLang | sglang-rs |
+|---|---|
+| `load_image` | `sglang_multimodal::load_image`: `data:` URLs, files, base64 (no HTTP client, so no http(s) URLs) |
+| `Qwen2VLImageProcessor` (`transformers`, slow path) | `Qwen2VlImageProcessor`, with Pillow's `convert("RGB")` and bicubic `resize` ported (`pil.rs`) |
+| `MultimodalDataItem` (`hash`, `pad_values`, `offsets`) | `ImageItem` (`identity`: SHA-256 of grid and pixel values; `pad_values()`) and `MultimodalInputs` (images and their token ranges) |
+| `pad_mm_tokens` / `build_padded_input_ids` | `MultimodalInputs::pad_input_ids`; the engine gives the scheduler the padded ids |
+| `media_kv_namespace_identities` | `MultimodalInputs::cache_namespace`, joined to the request's radix namespace |
+| `get_rope_index` (images) | `mrope_positions` |
+| `general_mm_embed_routine`, `embed_mm_inputs` | the runner's per-request `MmState` and `RowMm` runs; `Llama::forward_mm` writes them over the token embeddings |
+| `MRotaryEmbedding` | `Llama::mrope_cos_sin`: per section, the existing cos/sin table indexed by that axis's positions |
+| `Qwen2VisionTransformer`, `Qwen2_5_VisionTransformer` | `VisionTower` (`vision.rs`) |
+
+**Image processor.** Pillow resamples 8-bit images in fixed point: per
+axis, bicubic weights (a = -0.5, support scaled by the downscale factor)
+normalized and rounded to 22 fractional bits, a horizontal pass rounded and
+clipped to 8 bits, then a vertical pass over that. `pil.rs` follows
+`libImaging/Resample.c` step for step, and the rescale (float64 times
+1/255, then float32) and normalize (float32, the CLIP mean and std rounded
+from Python floats) are the same operations numpy runs, so `pixel_values`
+come out bit for bit. `smart_resize` uses Python's round-half-even. PNG
+decoding is exact; JPEG decoders differ (the `image` crate's zune-jpeg
+against Pillow's libjpeg-turbo), within 3 levels on the fixture.
+`transformers`' fast processor (torchvision, which SGLang can use) resizes
+in float and differs from the slow one by up to 0.015 in `pixel_values`;
+this port follows the slow one.
+
+**Pad values.** SGLang's token ids are int64 and each of the four sentinels
+per image keeps 62 bits of a SHA-256 of the image's identity. sglang-rs's
+token ids are `u32`, so each sentinel here is `1_000_000 + x mod (2^32 -
+1_000_000)` for 32 bits of the digest; four per image give about 128 bits
+once the image's span holds a whole cycle. Spans shorter than the cycle
+(possible with a small `min_pixels`) are not bound by their tokens; as in
+SGLang, the identities of the images up to the last such one go into the
+request's cache namespace, so requests with other images share nothing
+with it. Image tokens stay real ids everywhere else (the detokenizer,
+penalties, n-gram history, prompt logprobs); the runner swaps the pad
+values in a row back for the request's real ids before the embedding
+lookup.
+
+**Positions and chunking.** The engine expands the placeholders and
+computes each prompt token's `[t, h, w]` position and the delta (`max + 1 -
+len`) at admission. A row covering positions `s..e` gets
+`positions[p]` for prompt tokens and `p + delta` on all three axes for
+anything after the prompt (decode, verify, and output tokens re-prefilled
+after a retraction). Text-only rows of a vision-language model pass no
+positions: the same position on all three axes is the ordinary rotary
+embedding. Each image is encoded the first time a row reaches any of its
+tokens, and kept until the request is freed, so a row that starts inside an image (a
+chunk boundary, or a prefix-cache hit that ends there because part of the
+image's tokens were evicted) takes the embedding rows it needs. N-gram
+speculation works (its rows are ordinary rows); draft models and EAGLE
+heads would need the images too, and are refused with images.
+
+**Vision towers.** The checkpoint's Conv3d has kernel equal to stride, so it
+is a linear layer over the flattened `[3, 2, 14, 14]` patch. The 2-D rotary
+embedding gives each head's first half the patch row's frequencies and the
+second half its column's, which is Candle's non-interleaved `rope` with a
+`[n, head_dim / 2]` table. Qwen2-VL's blocks attend within each image
+(`cu_seqlens`); Qwen2.5-VL's reorder merge units into windows of
+`window_size` pixels (`get_window_index`; trailing empty windows vanish as
+`unique_consecutive` drops them) and attend per window except in
+`fullatt_block_indexes`, and the merger output is put back in order
+(`argsort(window_index)`).
+
+Checked against `transformers` (`tools/reference/qwen2_vl_processor.py`,
+`qwen2_vl_forward.py`): processor output bit for bit, positions exactly,
+image embeddings, logits and greedy log-probabilities within 1e-5; and,
+through the engine, the model's own greedy tokens with chunked prefill,
+mixed chunks and overlap, and the prefix cache with equal, different and
+one-token images. No released checkpoint was run.
+
+### Not ported
+
+Video (`pixel_values_videos`, frame sampling, Qwen2.5-VL's
+`second_per_grid_ts * tokens_per_second` temporal positions), other
+vision-language families (Qwen3-VL's deepstack and interleaved M-RoPE,
+LLaVA, Gemma 3 and Llama 4 vision, InternVL, ...), audio, http(s) image
+URLs, precomputed embeddings as input, the cross-request embedding cache,
+images in sessions, encoder disaggregation and the GPU vision kernels.
+Image decoding and preprocessing run on the HTTP handler's thread.
+
 ## 7. Engine loop (`crates/engine`)
 
 `Engine::step` is one turn of SGLang's event loop: `Scheduler::schedule`
@@ -926,7 +1027,16 @@ on disconnect.
   gauges are sums over replicas. `follow_bootstrap_room` needs PD
   disaggregation and is refused.
 
-Not ported: images, API keys and multiple tokenizer workers.
+* Images: chat `image_url` / `input_image` parts go to the template as
+  `{"type": "image"}` when it takes content lists (SGLang's
+  `detect_jinja_template_content_format`; here a keyword check and a scan of
+  `for ... in message['content']` tags instead of a syntax tree), so
+  Qwen2-VL's template writes its placeholder; the server loads and
+  preprocesses each image and the engine expands the placeholders.
+  `/generate` takes `image_data`, with `<image>` standing for the
+  placeholder. See section 6b.
+
+Not ported: API keys and multiple tokenizer workers.
 
 ## 9. Suggested next steps
 

@@ -11,7 +11,7 @@ Usage: python qwen2_vl_forward.py MODEL_DIR OUT_JSON [STEPS]
 
 MODEL_DIR holds config.json, model.safetensors and request.json (prompt ids
 with one `image_token_id` per image, image paths, image-processor settings),
-as `cargo test -p sglang-model dump_reference_vl -- --ignored` writes
+as `cargo test -p sglang-model dump_vl_reference -- --ignored` writes
 them. Images go through `Qwen2VLImageProcessor` (the slow, PIL path), and
 each placeholder is expanded to its image's token count, as
 `Qwen2VLProcessor` does to the text. The output is the fixture

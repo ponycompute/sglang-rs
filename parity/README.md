@@ -82,13 +82,59 @@ for m in /tmp/ref/*/; do n=$(basename $m); [ $n = eagle ] && continue
   python tools/reference/torch_forward.py $m crates/model/tests/data/torch/$n.json; done
 ```
 
+### Vision-language models
+
+Qwen2-VL and Qwen2.5-VL are compared the same way, with two images in the
+prompt (`tools/reference/qwen2_vl_forward.py`, fixtures
+`crates/model/tests/data/torch/qwen2_vl.json` and `qwen2_5_vl.json`): the
+images go through `transformers`' `Qwen2VLImageProcessor` (the slow,
+Pillow path), each placeholder is expanded as `Qwen2VLProcessor` does, and
+the script records the expanded ids, the M-RoPE positions and delta
+(`get_rope_index`), each image's embeddings from the vision tower and
+merger (`get_image_features`), the prompt logits, and an 8-token greedy
+continuation decoded through the KV cache with positions from
+`rope_deltas`, as generation does.
+
+- `crates/multimodal`: `processor_matches_transformers` runs seven fixture
+  images (RGB, RGBA, gray, gray with alpha, palette, JPEG; upscaled and
+  downscaled, `min_pixels` / `max_pixels` set) through the image processor
+  and requires the same grid, resized pixels and `pixel_values` (compared
+  by SHA-256, so bit for bit). The JPEG case starts from Pillow's decoded
+  pixels, which the `image` crate's decoder matches within 3 levels (0.37 on
+  average); `smart_resize_matches_transformers` checks the target sizes and
+  the aspect-ratio error (`tools/reference/qwen2_vl_processor.py`).
+- `crates/model`: `vision_language_models_match_transformers_on_pytorch`
+  checks the expansion and positions exactly, the image embeddings within
+  1e-4 (1.6e-6 in practice), the prompt logits within 1e-4 (4e-6), whole
+  and in chunks cut through the images, and the greedy tokens with
+  log-probabilities within 1e-4 (8e-7). Qwen2.5-VL's windows are exercised:
+  with full attention in every block its embeddings differ by 1.3.
+- `crates/engine`: `image_requests_match_the_model_with_chunks_and_overlap`
+  checks that the engine (placeholder expansion, pad values, per-row M-RoPE
+  positions and embedding runs, chunked prefill, mixed chunks, overlap)
+  gives the model's own greedy tokens; `different_images_do_not_share_cached_prefixes`
+  checks the prefix cache against SGLang's pad-value scheme.
+
+`transformers`' fast image processor (torchvision) differs from the slow
+one by up to 0.015 in `pixel_values` on these images; sglang-rs follows the
+slow one. To regenerate:
+
+```
+python tools/reference/qwen2_vl_processor.py crates/multimodal/tests/data
+SGLANG_RS_REF_DIR=/tmp/ref cargo test -p sglang-model dump_vl_reference -- --ignored
+for n in qwen2_vl qwen2_5_vl; do
+  python tools/reference/qwen2_vl_forward.py /tmp/ref/$n crates/model/tests/data/torch/$n.json; done
+```
+
 ## What is not compared
 
 SGLang's own runtime is not run: it needs its CUDA (or Intel AMX CPU)
 kernels and a GPU-sized install, and the Hugging Face hub (for real
 checkpoints) is not reachable from the environment these were made in. So
 the model checks use small random-weight models, not released checkpoints,
-and `transformers` stands in for SGLang's model code.
+and `transformers` stands in for SGLang's model code. For the
+vision-language models this also means `transformers`' image processor
+stands in for SGLang's (which wraps it, or on CUDA runs its own GPU path).
 
 ## Regenerating
 

@@ -2835,7 +2835,7 @@ fn vl_app_with(
         "num_attention_heads": 4, "num_key_value_heads": 2, "max_position_embeddings": 512,
         "use_sliding_window": false, "eos_token_id": id("<|im_end|>"),
         "vision_start_token_id": id("<|vision_start|>"), "vision_end_token_id": id("<|vision_end|>"),
-        "image_token_id": id("<|image_pad|>"),
+        "image_token_id": id("<|image_pad|>"), "video_token_id": id("<|video_pad|>"),
         "rope_scaling": {"type": "mrope", "mrope_section": [2, 3, 3]},
         "vision_config": {"depth": 1, "embed_dim": 32, "hidden_size": 64, "mlp_ratio": 2,
             "num_heads": 2, "patch_size": 14, "spatial_merge_size": 2, "temporal_patch_size": 2}
@@ -2859,6 +2859,13 @@ fn vl_app_with(
     .with_vision(Some(VisionSetup {
         processor: sglang_multimodal::Qwen2VlImageProcessor::default(),
         image_token_id: id("<|image_pad|>"),
+        // A released checkpoint's bounds (its preprocessor_config.json).
+        video_processor: sglang_multimodal::Qwen2VlVideoProcessor {
+            min_pixels: 3136,
+            max_pixels: 12845056,
+            ..Default::default()
+        },
+        video_token_id: Some(id("<|video_pad|>")),
         media,
     }));
     (router(Arc::new(state)), tok)
@@ -3078,6 +3085,100 @@ async fn generate_takes_image_data() {
         &app,
         "/generate",
         json!({"text": "look <image>", "image_data": [url, url], "sampling_params": greedy(1)}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+}
+
+/// Videos as frame lists or animated GIFs, in chat `video_url` parts and
+/// `/generate`'s `video_data`: each expands to its tokens (three 50x38
+/// frames, padded to two temporal patches of 2x3 merged patches), the
+/// prefix cache keys them by content, and bad videos are the client's
+/// errors.
+#[tokio::test]
+async fn chat_and_generate_take_videos() {
+    let (app, tok) = vl_app();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../multimodal/tests/data")
+        .canonicalize()
+        .unwrap();
+    let frame = |i: usize| {
+        data.join(format!("video_50x38_{i}.png"))
+            .display()
+            .to_string()
+    };
+    let frames = json!([frame(0), frame(1), frame(2)]);
+    let gif = data.join("anim_40x30.gif").display().to_string();
+    let chat = |url: Value| {
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what happens in "},
+            {"type": "video_url", "video_url": {"url": url}},
+            {"type": "text", "text": "?"}]}],
+            "max_tokens": 3, "temperature": 0, "ignore_eos": true})
+    };
+    let rendered = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nwhat happens in <|vision_start|><|video_pad|><|vision_end|>?<|im_end|>\n<|im_start|>assistant\n";
+    let k = tok.encode(rendered, false).unwrap().len();
+    let (st, a) = post(&app, "/v1/chat/completions", chat(frames.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    assert_eq!(a["usage"]["prompt_tokens"], json!(k - 1 + 12));
+    // The same video again: all but the last prompt token cached.
+    let (st, b) = post(&app, "/v1/chat/completions", chat(frames.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(
+        b["usage"]["prompt_tokens_details"]["cached_tokens"],
+        json!(k - 1 + 12 - 1)
+    );
+    assert_eq!(
+        a["choices"][0]["message"]["content"],
+        b["choices"][0]["message"]["content"]
+    );
+    // An animated GIF (three 40x30 frames, the same token count); another
+    // video shares only the text before it.
+    let (st, g) = post(&app, "/v1/chat/completions", chat(json!(gif))).await;
+    assert_eq!(st, StatusCode::OK, "{g}");
+    assert_eq!(g["usage"]["prompt_tokens"], json!(k - 1 + 12));
+    let before = tok
+        .encode(rendered.split("<|video_pad|>").next().unwrap(), false)
+        .unwrap()
+        .len();
+    assert_eq!(
+        g["usage"]["prompt_tokens_details"]["cached_tokens"],
+        json!(before)
+    );
+    // /generate: one video given as frames, with an image.
+    let (path, _) = fixture_image();
+    let (st, r) = post(
+        &app,
+        "/generate",
+        json!({"text": "a <image> and <|vision_start|><|video_pad|><|vision_end|> b",
+            "image_data": path, "video_data": [frames], "sampling_params": greedy(2)}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    let text = tok
+        .encode(
+            "a <|vision_start|><|image_pad|><|vision_end|> and <|vision_start|><|video_pad|><|vision_end|> b",
+            true,
+        )
+        .unwrap()
+        .len();
+    assert_eq!(r["meta_info"]["prompt_tokens"], json!(text - 2 + 6 + 12));
+    // Errors: frames of two sizes, a still image as a video file, two
+    // videos for one placeholder.
+    let mixed = json!([
+        frame(0),
+        data.join("video_90x64_0.png").display().to_string()
+    ]);
+    let (st, e) = post(&app, "/v1/chat/completions", chat(mixed)).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    let (st, e) = post(&app, "/v1/chat/completions", chat(json!(path))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    assert!(e.to_string().contains("GIF"), "{e}");
+    let (st, e) = post(
+        &app,
+        "/generate",
+        json!({"text": "<|vision_start|><|video_pad|><|vision_end|>",
+            "video_data": [gif.clone(), gif], "sampling_params": greedy(1)}),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");

@@ -234,6 +234,10 @@ pub struct GenerateBody {
     /// one entry (a source or a list) per prompt.
     #[serde(default)]
     pub image_data: Option<Value>,
+    /// Videos, normalized as `image_data`; a video is one source (an
+    /// animated GIF) or a list of frame sources.
+    #[serde(default)]
+    pub video_data: Option<Value>,
     /// A built-in custom logit processor: one name, or one per prompt.
     #[serde(default)]
     pub custom_logit_processor: Option<OneOrManyText>,

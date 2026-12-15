@@ -61,11 +61,12 @@ pub(crate) struct SamplerInit {
     pub mm: Option<MmInit>,
 }
 
-/// A request's images as the runner needs them (SGLang's
+/// A request's images and videos as the runner needs them (SGLang's
 /// `MultimodalInputs` on the scheduler side).
 pub(crate) struct MmInit {
-    pub images: Vec<MediaItem>,
-    /// The prompt positions of each image's tokens.
+    /// In prompt order.
+    pub items: Vec<MediaItem>,
+    /// The prompt positions of each item's tokens.
     pub spans: Vec<std::ops::Range<usize>>,
     /// M-RoPE position of each prompt token.
     pub positions: Vec<[u32; 3]>,
@@ -73,9 +74,9 @@ pub(crate) struct MmInit {
     pub delta: i64,
 }
 
-/// A request's images and their embeddings, each computed the first time
-/// a row reaches part of it (SGLang's `general_mm_embed_routine` runs the
-/// encoder for the items a chunk covers and caches the result).
+/// A request's images and videos and their embeddings, each computed the
+/// first time a row reaches part of it (SGLang's `general_mm_embed_routine`
+/// runs the encoder for the items a chunk covers and caches the result).
 struct MmState {
     init: MmInit,
     embeds: Vec<Option<Vec<f32>>>,
@@ -269,7 +270,7 @@ impl Runner {
             RunnerMsg::Add(rid, init) => {
                 let mut init = *init;
                 if let Some(mm) = init.mm.take() {
-                    let n = mm.images.len();
+                    let n = mm.items.len();
                     self.mm.insert(
                         rid,
                         MmState {
@@ -456,10 +457,10 @@ impl Runner {
             for k in 0..st.init.spans.len() {
                 let span = &st.init.spans[k];
                 if st.embeds[k].is_none() && span.start < e && s < span.end {
-                    let img = &st.init.images[k];
+                    let img = &st.init.items[k];
                     let emb = self
                         .model
-                        .encode_image(&img.pixel_values, img.grid_thw)
+                        .encode_media(&img.pixel_values, img.grid_thw)
                         .map_err(|e| e.to_string())?;
                     st.embeds[k] = Some(emb);
                 }

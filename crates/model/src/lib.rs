@@ -9,8 +9,9 @@
 //! LoRA adapters in PEFT's format can be loaded into slots and picked per
 //! row (`Llama::forward_lora`).
 //!
-//! Qwen2-VL adds a vision tower (`Llama::encode_image`) and M-RoPE; a row
-//! takes its 3-D positions and image embeddings through `Llama::forward_mm`.
+//! Qwen2-VL adds a vision tower (`Llama::encode_media`, for images and
+//! videos) and M-RoPE; a row takes its 3-D positions and image or video
+//! embeddings through `Llama::forward_mm`.
 //!
 //! CPU is the tested path. The `cuda` feature switches Candle to its CUDA
 //! backend; it is untested here.

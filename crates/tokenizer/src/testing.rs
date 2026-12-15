@@ -81,12 +81,13 @@ pub fn test_tokenizer_with_merges(extra: &[(&str, &str)]) -> Tokenizer {
 
 /// Qwen2-VL's chat and vision special tokens, as
 /// [`vision_test_tokenizer`] adds them.
-pub const VISION_TOKENS: [&str; 5] = [
+pub const VISION_TOKENS: [&str; 6] = [
     "<|im_start|>",
     "<|im_end|>",
     "<|vision_start|>",
     "<|vision_end|>",
     "<|image_pad|>",
+    "<|video_pad|>",
 ];
 
 /// [`test_tokenizer`] with [`VISION_TOKENS`] as special tokens (after

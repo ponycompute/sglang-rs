@@ -2003,11 +2003,12 @@ impl Llama {
         self.vision.is_some()
     }
 
-    /// One image's LLM embeddings (`get_image_features`): its pixel values
-    /// (`[t * h * w, patch_dim]`, as the image processor returns them)
-    /// through the vision tower and merger, `[t * h * w / merge^2,
-    /// hidden]` flattened.
-    pub fn encode_image(&self, pixel_values: &[f32], grid_thw: [usize; 3]) -> Result<Vec<f32>> {
+    /// One image's or video's LLM embeddings (`get_image_features`,
+    /// `get_video_features`): its pixel values (`[t * h * w, patch_dim]`,
+    /// as the image or video processor returns them) through the vision
+    /// tower and merger, `[t * h * w / merge^2, hidden]` flattened. A
+    /// video's frames (temporal patches) attend within themselves.
+    pub fn encode_media(&self, pixel_values: &[f32], grid_thw: [usize; 3]) -> Result<Vec<f32>> {
         let v = self
             .vision
             .as_ref()
@@ -2091,7 +2092,20 @@ impl Llama {
         adapters: &[Option<usize>],
         kv: &mut KvPool,
     ) -> Result<RowsAndHidden> {
-        let (out, h) = self.forward_core(rows, adapters, kv, None, &[])?;
+        self.forward_mm_with_hidden(rows, adapters, &[], kv)
+    }
+
+    /// [`forward_with_hidden`](Self::forward_with_hidden) with each row's
+    /// M-RoPE positions and image or video embeddings, as
+    /// [`forward_mm`](Self::forward_mm).
+    pub fn forward_mm_with_hidden(
+        &self,
+        rows: &[RowInput],
+        adapters: &[Option<usize>],
+        mm: &[RowMm],
+        kv: &mut KvPool,
+    ) -> Result<RowsAndHidden> {
+        let (out, h) = self.forward_core(rows, adapters, kv, None, mm)?;
         let width = self.cfg.hidden_size * self.capture.len().max(1);
         Ok((out, split_rows(rows, h, width)?))
     }
@@ -2106,11 +2120,31 @@ impl Llama {
         aux: &[f32],
         kv: &mut KvPool,
     ) -> Result<RowsAndHidden> {
+        self.forward_eagle_mm(rows, aux, &[], kv)
+    }
+
+    /// [`forward_eagle`](Self::forward_eagle) with input embeddings that
+    /// replace some token embeddings and M-RoPE positions per row (SGLang's
+    /// `forward_batch.mm_input_embeds` and `mrope_positions`, which an
+    /// EAGLE3 head reads for a request with images or videos).
+    pub fn forward_eagle_mm(
+        &self,
+        rows: &[RowInput],
+        aux: &[f32],
+        mm: &[RowMm],
+        kv: &mut KvPool,
+    ) -> Result<RowsAndHidden> {
         if self.eagle_fc.is_none() {
             return Err(candle_core::Error::Msg("not an EAGLE head".into()));
         }
-        let (out, h) = self.forward_core(rows, &[], kv, Some(aux), &[])?;
+        let (out, h) = self.forward_core(rows, &[], kv, Some(aux), mm)?;
         Ok((out, split_rows(rows, h, self.cfg.hidden_size)?))
+    }
+
+    /// Whether the model turns q and k by M-RoPE (its config has an
+    /// `mrope_section`).
+    pub fn uses_mrope(&self) -> bool {
+        self.mrope.is_some()
     }
 
     /// M-RoPE's cos and sin per token (`apply_multimodal_rotary_pos_emb`):

@@ -24,7 +24,10 @@ use lora_registry::{read_adapter, LoraRegistry};
 use sglang_grammar::{GrammarBackend, GrammarConfig, GrammarSpec};
 pub use sglang_model::KvDtype;
 use sglang_model::{Device, Llama, LoraAdapter, ModelConfig};
-use sglang_multimodal::{expand_image_tokens, mrope_positions, MediaItem, MultimodalInputs};
+use sglang_multimodal::{
+    expand_media_tokens, mrope_positions_media, MediaItem, Modality, MropeItem, MropeSpec,
+    MultimodalInputs,
+};
 use sglang_sampling::{
     check_finish, stop_tokens, CustomLogitProcessor, FinishReason, SamplingParams, SplitMix64,
     WatermarkSettings,
@@ -135,6 +138,9 @@ pub struct GenerateRequest {
     /// placeholder and is expanded to that image's token count (as
     /// SGLang's processor matches `<|vision_start|>(<|image_pad|>)+`).
     pub images: Vec<MediaItem>,
+    /// Preprocessed videos, in prompt order, for runs of the model's video
+    /// token (`<|video_pad|>`).
+    pub videos: Vec<MediaItem>,
 }
 
 /// The radix-cache namespace of `extra_key` and `cache_salt`.
@@ -144,8 +150,8 @@ fn cache_namespace(extra_key: &Option<String>, cache_salt: &Option<String>) -> O
     (k.is_some() || s.is_some()).then(|| format!("{}\u{0}{}", k.unwrap_or(""), s.unwrap_or("")))
 }
 
-/// A request's images, ready for the scheduler and the runner.
-struct PreparedImages {
+/// A request's images and videos, ready for the scheduler and the runner.
+struct PreparedMedia {
     inputs: MultimodalInputs,
     /// M-RoPE position of each prompt token.
     positions: Vec<[u32; 3]>,
@@ -689,10 +695,10 @@ impl Engine {
                 }
             }
         }
-        let mm = if req.images.is_empty() {
+        let mm = if req.images.is_empty() && req.videos.is_empty() {
             None
         } else {
-            let (ids, mm) = self.prepare_images(&req)?;
+            let (ids, mm) = self.prepare_media(&req)?;
             req.input_ids = ids;
             Some(mm)
         };
@@ -838,7 +844,7 @@ impl Engine {
             lora: lora.map(|l| l.slot),
             params: params.clone(),
             mm: mm.map(|m| MmInit {
-                images: m.inputs.items,
+                items: m.inputs.items,
                 spans: m.inputs.offsets,
                 positions: m.positions,
                 delta: m.delta,
@@ -878,44 +884,80 @@ impl Engine {
         Ok(rid)
     }
 
-    /// Expands a request's image placeholders and works out what its images
-    /// need from the scheduler and the runner (SGLang's processor output:
-    /// offsets, M-RoPE positions and their delta).
-    fn prepare_images(
+    /// Expands a request's image and video placeholders and works out what
+    /// its items need from the scheduler and the runner (SGLang's processor
+    /// output: offsets, M-RoPE positions and their delta).
+    fn prepare_media(
         &self,
         req: &GenerateRequest,
-    ) -> Result<(Vec<u32>, PreparedImages), EngineError> {
+    ) -> Result<(Vec<u32>, PreparedMedia), EngineError> {
         let bad = |m: &str| EngineError::InvalidRequest(m.to_string());
         let cfg = &self.model_cfg;
         let (Some(vc), Some(image_id), true) =
             (&cfg.vision_config, cfg.image_token_id, self.multimodal)
         else {
-            return Err(bad("this model does not take images"));
+            return Err(bad("this model does not take images or videos"));
         };
         if req.session_id.is_some() {
-            return Err(bad("images in sessions are not supported"));
+            return Err(bad("images and videos in sessions are not supported"));
         }
         if self.draft_model {
             return Err(bad(
-                "images are not supported with a draft model or an EAGLE head",
+                "images and videos are not supported with a draft model or an EAGLE head",
             ));
         }
+        if req.images.iter().any(|i| i.modality != Modality::Image)
+            || req.videos.iter().any(|v| v.modality != Modality::Video)
+        {
+            return Err(bad("a video was given as an image or an image as a video"));
+        }
         let merge = vc.spatial_merge_size;
-        let counts: Vec<usize> = req.images.iter().map(|i| i.num_tokens(merge)).collect();
-        let (ids, spans) = expand_image_tokens(&req.input_ids, image_id, &counts)
-            .map_err(EngineError::InvalidRequest)?;
-        let grids: Vec<[usize; 3]> = req.images.iter().map(|i| i.grid_thw).collect();
-        let start = cfg
-            .vision_start_token_id
-            .ok_or_else(|| bad("the model config has no vision_start_token_id"))?;
-        let (positions, delta) = mrope_positions(&ids, image_id, start, &grids, merge)
-            .map_err(EngineError::InvalidRequest)?;
+        let count = |items: &[MediaItem]| -> Vec<usize> {
+            items.iter().map(|i| i.num_tokens(merge)).collect()
+        };
+        let (ids, runs) = expand_media_tokens(
+            &req.input_ids,
+            image_id,
+            &count(&req.images),
+            cfg.video_token_id,
+            &count(&req.videos),
+        )
+        .map_err(EngineError::InvalidRequest)?;
+        let items: Vec<MediaItem> = runs
+            .iter()
+            .map(|r| match r.modality {
+                Modality::Image => req.images[r.index].clone(),
+                Modality::Video => req.videos[r.index].clone(),
+            })
+            .collect();
+        let mrope: Vec<MropeItem> = items
+            .iter()
+            .map(|i| MropeItem {
+                modality: i.modality,
+                grid_thw: i.grid_thw,
+                second_per_grid_t: i.second_per_grid_t,
+            })
+            .collect();
+        let spec = MropeSpec {
+            image_token_id: image_id,
+            video_token_id: cfg.video_token_id,
+            vision_start_token_id: cfg
+                .vision_start_token_id
+                .ok_or_else(|| bad("the model config has no vision_start_token_id"))?,
+            merge_size: merge,
+            // `Qwen2_5_VLVisionConfig`'s default is 4.
+            tokens_per_second: cfg
+                .is_qwen2_5_vl()
+                .then(|| vc.tokens_per_second.unwrap_or(4.0) as f32),
+        };
+        let (positions, delta) =
+            mrope_positions_media(&ids, &mrope, &spec).map_err(EngineError::InvalidRequest)?;
         Ok((
             ids,
-            PreparedImages {
+            PreparedMedia {
                 inputs: MultimodalInputs {
-                    items: req.images.clone(),
-                    offsets: spans,
+                    items,
+                    offsets: runs.into_iter().map(|r| r.span).collect(),
                 },
                 positions,
                 delta,

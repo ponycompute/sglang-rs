@@ -1,8 +1,8 @@
 //! Qwen2-VL and Qwen2.5-VL against `transformers` on PyTorch
-//! (`tools/reference/qwen2_vl_forward.py`): the vision tower's image
-//! embeddings, M-RoPE positions, prompt logits and a greedy continuation
-//! for seeded random models and two images from the image-processor
-//! fixtures. Regenerate with
+//! (`tools/reference/qwen2_vl_forward.py`): the vision tower's image and
+//! video embeddings, M-RoPE positions, prompt logits and a greedy
+//! continuation for seeded random models, with two images, or an image and
+//! a five-frame video, from the processor fixtures. Regenerate with
 //! `SGLANG_RS_REF_DIR=/tmp/ref cargo test -p sglang-model dump_vl_reference -- --ignored`
 //! and, for each case NAME,
 //! `python tools/reference/qwen2_vl_forward.py /tmp/ref/NAME crates/model/tests/data/torch/NAME.json`.
@@ -14,16 +14,35 @@ use candle_nn::VarBuilder;
 
 use super::*;
 use serde_json::{json, Value};
-use sglang_multimodal::{expand_image_tokens, load_image, mrope_positions, Qwen2VlImageProcessor};
+use sglang_multimodal::{
+    expand_media_tokens, load_image, mrope_positions_media, Modality, MropeItem, MropeSpec,
+    Qwen2VlImageProcessor, Qwen2VlVideoProcessor,
+};
 
 const SEED: u64 = 21;
 const START: u32 = 60;
 const END: u32 = 61;
 const IMAGE: u32 = 62;
+const VIDEO: u32 = 63;
 /// Text, an image, text, another image, text (one placeholder per image).
 const TOKENS: [u32; 13] = [
     3, 17, START, IMAGE, END, 42, 9, START, IMAGE, END, 33, 5, 21,
 ];
+/// Text, an image, text, a video, text.
+const VIDEO_TOKENS: [u32; 12] = [3, 17, START, IMAGE, END, 42, START, VIDEO, END, 9, 33, 5];
+/// The video's frames (odd: the last is repeated into the third temporal
+/// patch) and its processor settings, a released checkpoint's
+/// `preprocessor_config.json` bounds.
+const FRAMES: [&str; 5] = [
+    "video_50x38_0.png",
+    "video_50x38_1.png",
+    "video_50x38_2.png",
+    "video_50x38_3.png",
+    "video_50x38_4.png",
+];
+fn video_processor_config() -> Value {
+    json!({"min_pixels": 3136, "max_pixels": 12845056})
+}
 /// (fixture name, config, images) for each vision-language family.
 fn cases() -> Vec<(&'static str, Value, [&'static str; 2])> {
     // Qwen2.5-VL: windows of 2x2 merge units (56 pixels), full attention in
@@ -38,6 +57,19 @@ fn cases() -> Vec<(&'static str, Value, [&'static str; 2])> {
         ("qwen2_vl", config(), ["rgb_45x31.png", "rgba_60x50.png"]),
         ("qwen2_5_vl", v25, ["rgb_45x31.png", "gray_100x64.png"]),
     ]
+}
+
+/// (fixture name, config) of the video cases: the image `rgb_45x31.png`
+/// and the [`FRAMES`] video. Qwen2.5-VL's 2 tokens per second at the
+/// processor's 1 second per temporal patch put the patches 2 apart.
+fn video_cases() -> Vec<(&'static str, Value)> {
+    cases()
+        .into_iter()
+        .map(|(name, cfg, _)| match name {
+            "qwen2_vl" => ("qwen2_vl_video", cfg),
+            _ => ("qwen2_5_vl_video", cfg),
+        })
+        .collect()
 }
 
 fn config() -> Value {
@@ -62,6 +94,17 @@ fn image_path(name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
+/// The video's frames through the video processor: pixel values and grid.
+fn video(frames: &[&str]) -> (Vec<f32>, [usize; 3]) {
+    let p = Qwen2VlVideoProcessor::from_config(&video_processor_config());
+    let frames: Vec<_> = frames
+        .iter()
+        .map(|f| load_image(image_path(f).to_str().unwrap()).unwrap())
+        .collect();
+    let out = p.preprocess(&frames).unwrap();
+    (out.pixel_values, out.grid_thw)
+}
+
 /// The prompt's images through the image processor: pixel values and grid.
 fn images(files: &[&str]) -> Vec<(Vec<f32>, [usize; 3])> {
     let p = Qwen2VlImageProcessor::default();
@@ -78,22 +121,32 @@ fn images(files: &[&str]) -> Vec<(Vec<f32>, [usize; 3])> {
 #[test]
 #[ignore]
 fn dump_vl_reference() {
-    for (name, cfg_json, files) in cases() {
+    let path = |f: &&str| image_path(f).canonicalize().unwrap().display().to_string();
+    let mut all: Vec<(&str, Value, Value)> = cases()
+        .into_iter()
+        .map(|(name, cfg, files)| {
+            let paths: Vec<String> = files.iter().map(path).collect();
+            (
+                name,
+                cfg,
+                json!({"tokens": TOKENS, "images": paths, "processor": {}}),
+            )
+        })
+        .collect();
+    for (name, cfg) in video_cases() {
+        let frames: Vec<String> = FRAMES.iter().map(path).collect();
+        let req = json!({"tokens": VIDEO_TOKENS, "images": [path(&"rgb_45x31.png")],
+            "processor": {}, "videos": [frames], "video_processor": video_processor_config()});
+        all.push((name, cfg, req));
+    }
+    for (name, cfg_json, req) in all {
         let dir = std::path::PathBuf::from(std::env::var("SGLANG_RS_REF_DIR").unwrap()).join(name);
         let cfg = ModelConfig::from_value(cfg_json.clone()).unwrap();
         let w = Llama::random_weights(&cfg, SEED, &crate::test_device()).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), cfg_json.to_string()).unwrap();
         candle_core::safetensors::save(&w, dir.join("model.safetensors")).unwrap();
-        let paths: Vec<String> = files
-            .iter()
-            .map(|f| image_path(f).canonicalize().unwrap().display().to_string())
-            .collect();
-        std::fs::write(
-            dir.join("request.json"),
-            json!({"tokens": TOKENS, "images": paths, "processor": {}}).to_string(),
-        )
-        .unwrap();
+        std::fs::write(dir.join("request.json"), req.to_string()).unwrap();
     }
 }
 
@@ -147,11 +200,40 @@ fn vision_language_models_match_transformers_on_pytorch() {
     for (name, cfg, files) in cases() {
         let cfg = ModelConfig::from_value(cfg).unwrap();
         let m = Llama::random(&cfg, SEED, &crate::test_device()).unwrap();
-        check_against_fixture(name, &m, &images(&files));
+        check_against_fixture(name, &m, &TOKENS, &images(&files), &[]);
     }
 }
 
-fn check_against_fixture(name: &str, m: &Llama, imgs: &[(Vec<f32>, [usize; 3])]) {
+/// An image and a video in one prompt: the video processor's output
+/// through the tower (frames attend within themselves; Qwen2.5-VL's
+/// windows per frame), `<|video_pad|>` expansion, video M-RoPE positions
+/// (Qwen2.5-VL's time steps) and the logits.
+#[test]
+fn video_prompts_match_transformers_on_pytorch() {
+    for (name, cfg) in video_cases() {
+        let cfg = ModelConfig::from_value(cfg).unwrap();
+        let m = Llama::random(&cfg, SEED, &crate::test_device()).unwrap();
+        let (px, grid) = video(&FRAMES);
+        let fx = fixture(name);
+        let want: Vec<[usize; 3]> = serde_json::from_value(fx["video_grid_thw"].clone()).unwrap();
+        assert_eq!(vec![grid], want, "{name}");
+        check_against_fixture(
+            name,
+            &m,
+            &VIDEO_TOKENS,
+            &images(&["rgb_45x31.png"]),
+            &[(px, grid)],
+        );
+    }
+}
+
+fn check_against_fixture(
+    name: &str,
+    m: &Llama,
+    tokens: &[u32],
+    imgs: &[(Vec<f32>, [usize; 3])],
+    videos: &[(Vec<f32>, [usize; 3])],
+) {
     let fx = fixture(name);
     let hidden = m.config().hidden_size;
     let vocab = m.config().vocab_size;
@@ -160,14 +242,47 @@ fn check_against_fixture(name: &str, m: &Llama, imgs: &[(Vec<f32>, [usize; 3])])
     assert_eq!(grids, want_grid, "{name}");
 
     // Placeholder expansion and M-RoPE positions.
-    let counts: Vec<usize> = grids
-        .iter()
-        .map(|g| g.iter().product::<usize>() / 4)
-        .collect();
-    let (ids, spans) = expand_image_tokens(&TOKENS, IMAGE, &counts).unwrap();
+    let count = |g: &[usize; 3]| g.iter().product::<usize>() / 4;
+    let counts: Vec<usize> = grids.iter().map(count).collect();
+    let vcounts: Vec<usize> = videos.iter().map(|(_, g)| count(g)).collect();
+    let (ids, placeholders) =
+        expand_media_tokens(tokens, IMAGE, &counts, Some(VIDEO), &vcounts).unwrap();
     let want_ids: Vec<u32> = serde_json::from_value(fx["input_ids"].clone()).unwrap();
     assert_eq!(ids, want_ids, "{name}");
-    let (pos, delta) = mrope_positions(&ids, IMAGE, START, &grids, 2).unwrap();
+    // Qwen2.5-VL's processor: `temporal_patch_size / fps` at 2 fps.
+    let v25 = m.config().is_qwen2_5_vl();
+    let items: Vec<MropeItem> = placeholders
+        .iter()
+        .map(|r| match r.modality {
+            Modality::Image => MropeItem {
+                modality: Modality::Image,
+                grid_thw: imgs[r.index].1,
+                second_per_grid_t: 0.0,
+            },
+            Modality::Video => MropeItem {
+                modality: Modality::Video,
+                grid_thw: videos[r.index].1,
+                second_per_grid_t: 1.0,
+            },
+        })
+        .collect();
+    if let Some(spg) = fx.get("second_per_grid_ts") {
+        assert_eq!(spg, &json!([1.0]), "{name}");
+    }
+    let spec = MropeSpec {
+        image_token_id: IMAGE,
+        video_token_id: Some(VIDEO),
+        vision_start_token_id: START,
+        merge_size: 2,
+        tokens_per_second: v25.then(|| {
+            m.config()
+                .vision_config
+                .as_ref()
+                .and_then(|v| v.tokens_per_second)
+                .unwrap() as f32
+        }),
+    };
+    let (pos, delta) = mrope_positions_media(&ids, &items, &spec).unwrap();
     let want_pos: Vec<Vec<u32>> = serde_json::from_value(fx["positions"].clone()).unwrap();
     for (i, p) in pos.iter().enumerate() {
         assert_eq!(
@@ -178,14 +293,19 @@ fn check_against_fixture(name: &str, m: &Llama, imgs: &[(Vec<f32>, [usize; 3])])
     }
     assert_eq!(delta, fx["rope_delta"].as_i64().unwrap(), "{name}");
 
-    // The vision tower and merger.
-    let embeds: Vec<Vec<f32>> = imgs
-        .iter()
-        .map(|(px, g)| m.encode_image(px, *g).unwrap())
-        .collect();
-    for (i, e) in embeds.iter().enumerate() {
-        let d = max_diff(e, &rows_of(&fx["image_embeds"][i]));
-        assert!(d < 1e-4, "{name}: image {i} embeddings differ by {d}");
+    // The vision tower and merger, items in prompt order.
+    let mut embeds: Vec<Vec<f32>> = Vec::new();
+    let mut spans = Vec::new();
+    for r in &placeholders {
+        let ((px, g), key) = match r.modality {
+            Modality::Image => (&imgs[r.index], "image_embeds"),
+            Modality::Video => (&videos[r.index], "video_embeds"),
+        };
+        let e = m.encode_media(px, *g).unwrap();
+        let d = max_diff(&e, &rows_of(&fx[key][r.index]));
+        assert!(d < 1e-4, "{name}: {key} {} differ by {d}", r.index);
+        embeds.push(e);
+        spans.push(r.span.clone());
     }
 
     // Prompt logits, whole and in chunks that cut through the images.
@@ -225,7 +345,10 @@ fn check_against_fixture(name: &str, m: &Llama, imgs: &[(Vec<f32>, [usize; 3])])
     assert!(d < 1e-4, "{name}: prompt logits differ by {d}");
     let mut kv2 = m.new_kv_pool(64);
     let mut chunked = Vec::new();
-    for (s, e) in [(0, 4), (4, 9), (9, 15), (15, n)] {
+    let mut cuts: Vec<usize> = [0, 4, 9, 15, 22].into_iter().filter(|&c| c < n).collect();
+    cuts.push(n);
+    for w in cuts.windows(2) {
+        let (s, e) = (w[0], w[1]);
         chunked.extend(run(&mut kv2, s, e, &ids[s..e]));
     }
     let d = max_diff(&chunked, &want);
@@ -288,9 +411,9 @@ fn vision_language_models_load_either_weight_layout() {
         let c = Llama::from_dir(&dir, &dev).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         let (px, g) = images(&files).remove(1);
-        let e = a.encode_image(&px, g).unwrap();
-        assert_eq!(e, b.encode_image(&px, g).unwrap(), "{name}");
-        assert_eq!(e, c.encode_image(&px, g).unwrap(), "{name}");
+        let e = a.encode_media(&px, g).unwrap();
+        assert_eq!(e, b.encode_media(&px, g).unwrap(), "{name}");
+        assert_eq!(e, c.encode_media(&px, g).unwrap(), "{name}");
         let row = |m: &Llama| {
             let slots: Vec<usize> = (0..TOKENS.len()).collect();
             let mut kv = m.new_kv_pool(16);

@@ -272,7 +272,7 @@ pub(crate) async fn chat_completions(
         chat.ids.clone(),
         params,
         constraint,
-        Vec::new(),
+        Default::default(),
     )?;
     let n = reqs.len();
     let id = s.id("chatcmpl");

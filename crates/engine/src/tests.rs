@@ -1539,7 +1539,7 @@ fn vl_config(tok: &sglang_tokenizer::Tokenizer) -> ModelConfig {
         "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-6,
         "max_position_embeddings": 256, "use_sliding_window": false,
         "vision_start_token_id": id("<|vision_start|>"), "vision_end_token_id": id("<|vision_end|>"),
-        "image_token_id": id("<|image_pad|>"),
+        "image_token_id": id("<|image_pad|>"), "video_token_id": id("<|video_pad|>"),
         "rope_scaling": {"type": "mrope", "mrope_section": [2, 3, 3]},
         "vision_config": {"depth": 1, "embed_dim": 32, "hidden_size": 64, "mlp_ratio": 2,
             "num_heads": 2, "patch_size": 14, "spatial_merge_size": 2, "temporal_patch_size": 2}
@@ -1556,22 +1556,32 @@ fn vl_engine(cfg: impl FnOnce(&mut EngineConfig)) -> Engine {
     Engine::new(model, tok, c).unwrap()
 }
 
-/// A synthetic preprocessed image (1176 floats per patch).
-fn image(seed: u64, grid: [usize; 3]) -> MediaItem {
+/// Synthetic preprocessed pixels (1176 floats per patch).
+fn pixels(seed: u64, grid: [usize; 3]) -> Vec<f32> {
     let n = grid.iter().product::<usize>() * 1176;
     let mut x = seed;
-    let px = (0..n)
+    (0..n)
         .map(|_| {
             x = x
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
             ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
         })
-        .collect();
-    MediaItem::new(px, grid)
+        .collect()
+}
+
+/// A synthetic preprocessed image.
+fn image(seed: u64, grid: [usize; 3]) -> MediaItem {
+    MediaItem::new(pixels(seed, grid), grid)
+}
+
+/// A synthetic preprocessed video (one second per temporal patch).
+fn video(seed: u64, grid: [usize; 3]) -> MediaItem {
+    MediaItem::video(pixels(seed, grid), grid, 1.0)
 }
 
 const IMG: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+const VID: &str = "<|vision_start|><|video_pad|><|vision_end|>";
 
 fn vl_req(e: &Engine, prompt: &str, images: Vec<MediaItem>, max: usize) -> GenerateRequest {
     GenerateRequest {
@@ -1595,13 +1605,24 @@ fn vl_requests(e: &Engine) -> Vec<GenerateRequest> {
             8,
         ),
         vl_req(e, "hello world, the cat sat", Vec::new(), 8),
+        // A video (two temporal patches) between two images.
+        GenerateRequest {
+            videos: vec![video(4, [2, 4, 4])],
+            ..vl_req(
+                e,
+                &format!("{IMG} a clip {VID} and {IMG} done"),
+                vec![image(5, [1, 2, 4]), image(6, [1, 4, 2])],
+                8,
+            )
+        },
     ]
 }
 
-/// Image requests through the engine give the model's own greedy tokens
-/// (`Llama::forward_mm` with the image embeddings and M-RoPE positions,
-/// the path checked against `transformers`), whole, with chunked prefill
-/// cutting through the images, mixed chunks and overlap.
+/// Image and video requests through the engine give the model's own
+/// greedy tokens (`Llama::forward_mm` with the image and video embeddings
+/// and M-RoPE positions, the path checked against `transformers`), whole,
+/// with chunked prefill cutting through the images and videos, mixed
+/// chunks and overlap.
 #[test]
 fn image_requests_match_the_model_with_chunks_and_overlap() {
     let mut e = vl_engine(|_| {});
@@ -1611,20 +1632,44 @@ fn image_requests_match_the_model_with_chunks_and_overlap() {
     let tok = vision_test_tokenizer();
     let cfg = vl_config(&tok);
     let m = Llama::random(&cfg, 5, &sglang_model::test_device()).unwrap();
-    let img_id = cfg.image_token_id.unwrap();
-    let start_id = cfg.vision_start_token_id.unwrap();
+    let spec = sglang_multimodal::MropeSpec {
+        image_token_id: cfg.image_token_id.unwrap(),
+        video_token_id: cfg.video_token_id,
+        vision_start_token_id: cfg.vision_start_token_id.unwrap(),
+        merge_size: 2,
+        tokens_per_second: None,
+    };
     for (r, got) in vl_requests(&e).into_iter().zip(&plain) {
-        let counts: Vec<usize> = r.images.iter().map(|i| i.num_tokens(2)).collect();
-        let (ids, spans) =
-            sglang_multimodal::expand_image_tokens(&r.input_ids, img_id, &counts).unwrap();
+        let count = |v: &[MediaItem]| v.iter().map(|i| i.num_tokens(2)).collect::<Vec<_>>();
+        let (ids, runs) = sglang_multimodal::expand_media_tokens(
+            &r.input_ids,
+            spec.image_token_id,
+            &count(&r.images),
+            spec.video_token_id,
+            &count(&r.videos),
+        )
+        .unwrap();
         assert_eq!(got.prompt_tokens, ids.len());
-        let grids: Vec<[usize; 3]> = r.images.iter().map(|i| i.grid_thw).collect();
-        let (pos, delta) =
-            sglang_multimodal::mrope_positions(&ids, img_id, start_id, &grids, 2).unwrap();
-        let embeds: Vec<Vec<f32>> = r
-            .images
+        let items: Vec<&MediaItem> = runs
             .iter()
-            .map(|i| m.encode_image(&i.pixel_values, i.grid_thw).unwrap())
+            .map(|x| match x.modality {
+                sglang_multimodal::Modality::Image => &r.images[x.index],
+                sglang_multimodal::Modality::Video => &r.videos[x.index],
+            })
+            .collect();
+        let spans: Vec<std::ops::Range<usize>> = runs.iter().map(|x| x.span.clone()).collect();
+        let mrope: Vec<sglang_multimodal::MropeItem> = items
+            .iter()
+            .map(|i| sglang_multimodal::MropeItem {
+                modality: i.modality,
+                grid_thw: i.grid_thw,
+                second_per_grid_t: i.second_per_grid_t,
+            })
+            .collect();
+        let (pos, delta) = sglang_multimodal::mrope_positions_media(&ids, &mrope, &spec).unwrap();
+        let embeds: Vec<Vec<f32>> = items
+            .iter()
+            .map(|i| m.encode_media(&i.pixel_values, i.grid_thw).unwrap())
             .collect();
         let slots: Vec<usize> = (0..ids.len() + 8).collect();
         let mut kv = m.new_kv_pool(ids.len() + 8);
@@ -1767,7 +1812,8 @@ fn retracted_image_requests_keep_their_outputs() {
             })
             .collect()
     };
-    let alone: Vec<Vec<u32>> = (0..3)
+    let n = reqs(&vl_engine(|_| {})).len();
+    let alone: Vec<Vec<u32>> = (0..n)
         .map(|i| {
             let mut e = vl_engine(|_| {});
             let r = reqs(&e).remove(i);
@@ -1805,6 +1851,11 @@ fn bad_image_requests_are_refused() {
         .contains("placeholder"));
     let mut r = vl_req(&e, &format!("a {IMG}"), vec![image(1, [1, 2, 2])], 1);
     r.session_id = Some("s".into());
+    assert!(e.add_request(r).is_err());
+    // A video placeholder with no video, and a video given as an image.
+    let r = vl_req(&e, &format!("a {VID}"), vec![image(1, [1, 2, 2])], 1);
+    assert!(e.add_request(r).unwrap_err().to_string().contains("video"));
+    let r = vl_req(&e, &format!("a {IMG}"), vec![video(1, [2, 2, 2])], 1);
     assert!(e.add_request(r).is_err());
     // A text model takes no images.
     let mut t = engine_with(|_| {});

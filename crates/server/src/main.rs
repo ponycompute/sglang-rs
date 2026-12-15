@@ -714,20 +714,32 @@ fn main() -> Result<(), String> {
     }
     let lb_method = LoadBalanceMethod::parse(&a.load_balance_method)?;
     // A vision-language model takes images, processed with the
-    // checkpoint's `preprocessor_config.json` (defaults without one).
+    // checkpoint's `preprocessor_config.json` (defaults without one), and
+    // videos, processed with `video_preprocessor_config.json` or, as
+    // `transformers` falls back to it, `preprocessor_config.json`.
     let vision = match (&model_cfg, &a.model_path) {
         (Some(c), Some(dir)) if c.vision_config.is_some() => {
             let image_token_id = c
                 .image_token_id
                 .ok_or("a vision-language config needs image_token_id")?;
-            let processor = match std::fs::read(dir.join("preprocessor_config.json")) {
-                Ok(b) => {
-                    let v: serde_json::Value = serde_json::from_slice(&b)
-                        .map_err(|e| format!("preprocessor_config.json: {e}"))?;
-                    sglang_multimodal::Qwen2VlImageProcessor::from_config(&v)
+            let read = |name: &str| -> Result<Option<serde_json::Value>, String> {
+                match std::fs::read(dir.join(name)) {
+                    Ok(b) => serde_json::from_slice(&b)
+                        .map(Some)
+                        .map_err(|e| format!("{name}: {e}")),
+                    Err(_) => Ok(None),
                 }
-                Err(_) => Default::default(),
             };
+            let image_cfg = read("preprocessor_config.json")?;
+            let processor = image_cfg
+                .as_ref()
+                .map(sglang_multimodal::Qwen2VlImageProcessor::from_config)
+                .unwrap_or_default();
+            let video_processor = read("video_preprocessor_config.json")?
+                .or(image_cfg)
+                .as_ref()
+                .map(sglang_multimodal::Qwen2VlVideoProcessor::from_config)
+                .unwrap_or_default();
             if a.media_url_timeout
                 .is_some_and(|t| !(t > 0.0 && t.is_finite()))
             {
@@ -744,6 +756,8 @@ fn main() -> Result<(), String> {
             Some(sglang_server::VisionSetup {
                 processor,
                 image_token_id,
+                video_processor,
+                video_token_id: c.video_token_id,
                 media,
             })
         }

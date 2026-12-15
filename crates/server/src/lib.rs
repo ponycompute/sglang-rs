@@ -33,7 +33,8 @@ use sglang_engine::{GenerateRequest, Pooling, PromptLogprob, RequestOutput, Samp
 use sglang_function_call::{format_by_name, parse_complete, CallDelta, Tool, ToolCallParser};
 use sglang_grammar::GrammarSpec;
 use sglang_multimodal::{
-    expand_image_tokens, load_image_with, MediaItem, MediaPolicy, Qwen2VlImageProcessor,
+    expand_media_tokens, load_image_with, load_video_frames, MediaItem, MediaPolicy,
+    Qwen2VlImageProcessor, Qwen2VlVideoProcessor, VideoSource,
 };
 use sglang_reasoning::ReasoningParser;
 use sglang_sampling::{
@@ -94,50 +95,99 @@ pub struct ServerState {
     next_id: AtomicU64,
 }
 
-/// What the server needs to take images (a vision-language model).
+/// What the server needs to take images and videos (a vision-language
+/// model).
 #[derive(Debug, Clone)]
 pub struct VisionSetup {
     /// The checkpoint's `preprocessor_config.json` settings.
     pub processor: Qwen2VlImageProcessor,
     /// The model's image placeholder token (`<|image_pad|>`).
     pub image_token_id: u32,
+    /// `video_preprocessor_config.json` (else `preprocessor_config.json`)
+    /// settings.
+    pub video_processor: Qwen2VlVideoProcessor,
+    /// The model's video placeholder token (`<|video_pad|>`), if it takes
+    /// videos.
+    pub video_token_id: Option<u32>,
     /// The rules for client-supplied media sources (http(s) URLs, local
     /// files).
     pub media: MediaPolicy,
+}
+
+/// A prompt's media sources, in the order of their placeholders per kind.
+#[derive(Debug, Clone, Default)]
+struct MediaSources {
+    images: Vec<String>,
+    videos: Vec<VideoSource>,
+}
+
+impl MediaSources {
+    fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.videos.is_empty()
+    }
+}
+
+/// A prompt's preprocessed images and videos.
+#[derive(Debug, Clone, Default)]
+struct Media {
+    images: Vec<MediaItem>,
+    videos: Vec<MediaItem>,
 }
 
 /// The text Qwen2-VL's chat template writes for each image, which
 /// `/generate` also accepts as `<image>` (SGLang's legacy sentinel).
 pub const IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
-/// Loads and preprocesses a prompt's images (SGLang's `load_mm_data` and
-/// the image processor), on the calling thread.
-fn load_images_now(s: &ServerState, srcs: &[String]) -> Result<Vec<MediaItem>> {
+/// Loads and preprocesses a prompt's images and videos (SGLang's
+/// `load_mm_data` and the image and video processors), on the calling
+/// thread. A video's temporal patches span `temporal_patch_size / 2`
+/// seconds, the `second_per_grid_ts` Qwen2.5-VL's processor gives at its
+/// default 2 fps.
+fn load_media_now(s: &ServerState, srcs: &MediaSources) -> Result<Media> {
     if srcs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Media::default());
     }
     let v = s
         .vision
         .as_ref()
-        .ok_or_else(|| AppError::bad("this model does not take images"))?;
-    srcs.iter()
+        .ok_or_else(|| AppError::bad("this model does not take images or videos"))?;
+    if !srcs.videos.is_empty() && v.video_token_id.is_none() {
+        return Err(AppError::bad("this model does not take videos"));
+    }
+    let images = srcs
+        .images
+        .iter()
         .map(|src| {
             let img = load_image_with(src, &v.media).map_err(AppError::bad)?;
             let out = v.processor.preprocess(&img).map_err(AppError::bad)?;
             Ok(MediaItem::new(out.pixel_values, out.grid_thw))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    let spg = v.video_processor.temporal_patch_size as f32 / 2.0;
+    let videos = srcs
+        .videos
+        .iter()
+        .map(|src| {
+            let frames = load_video_frames(src, &v.media).map_err(AppError::bad)?;
+            let out = v
+                .video_processor
+                .preprocess(&frames)
+                .map_err(AppError::bad)?;
+            Ok(MediaItem::video(out.pixel_values, out.grid_thw, spg))
+        })
+        .collect::<Result<_>>()?;
+    Ok(Media { images, videos })
 }
 
-/// [`load_images_now`] for each prompt's sources, on a blocking thread:
+/// [`load_media_now`] for each prompt's sources, on a blocking thread:
 /// downloads, decoding and preprocessing stay off the async handlers (SGLang
 /// loads media on its I/O worker threads).
-async fn load_images(s: &Arc<ServerState>, lists: Vec<Vec<String>>) -> Result<Vec<Vec<MediaItem>>> {
-    if lists.iter().all(Vec::is_empty) {
-        return Ok(lists.iter().map(|_| Vec::new()).collect());
+async fn load_media(s: &Arc<ServerState>, lists: Vec<MediaSources>) -> Result<Vec<Media>> {
+    if lists.iter().all(MediaSources::is_empty) {
+        return Ok(lists.iter().map(|_| Media::default()).collect());
     }
     let s = s.clone();
-    tokio::task::spawn_blocking(move || lists.iter().map(|l| load_images_now(&s, l)).collect())
+    tokio::task::spawn_blocking(move || lists.iter().map(|l| load_media_now(&s, l)).collect())
         .await
         .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
@@ -813,10 +863,18 @@ async fn generate_inner(
         (None, None) => return Err(AppError::bad("either text or input_ids should be provided")),
     };
     let image_srcs = image_lists(&body.image_data, inputs.len(), batch)?;
-    if image_srcs.iter().any(|l| !l.is_empty()) && body.session_params.is_some() {
-        return Err(AppError::bad("images in sessions are not supported"));
+    let video_srcs = video_lists(&body.video_data, inputs.len(), batch)?;
+    let srcs: Vec<MediaSources> = image_srcs
+        .into_iter()
+        .zip(video_srcs)
+        .map(|(images, videos)| MediaSources { images, videos })
+        .collect();
+    if srcs.iter().any(|l| !l.is_empty()) && body.session_params.is_some() {
+        return Err(AppError::bad(
+            "images and videos in sessions are not supported",
+        ));
     }
-    let images = load_images(&s, image_srcs).await?;
+    let media = load_media(&s, srcs).await?;
     let params = body.sampling_params.clone().unwrap_or_default();
     let n = params.n.max(1);
     if body.session_id.is_some() && body.session_params.is_some() {
@@ -906,7 +964,8 @@ async fn generate_inner(
                 lora_path: lora_path.clone(),
                 session_id: radix_session.clone(),
                 routed_dp_rank: body.routed_dp_rank,
-                images: images.get(i).cloned().unwrap_or_default(),
+                images: media[i].images.clone(),
+                videos: media[i].videos.clone(),
             });
         }
     }
@@ -1038,6 +1097,48 @@ fn image_lists(v: &Option<Value>, prompts: usize, batch: bool) -> Result<Vec<Vec
         Some(Value::Array(a)) if a.len() == prompts => a.iter().map(list).collect(),
         Some(_) => Err(AppError::bad(format!(
             "image_data needs one entry per prompt ({prompts})"
+        ))),
+    }
+}
+
+/// `/generate`'s `video_data` as one list of videos per prompt, normalized
+/// as `image_data` is: for one prompt a video or a list of videos; for a
+/// batch one entry (a video, a list of them, or null) per prompt. A video
+/// is one source (an animated GIF) or a list of frame sources (SGLang hands
+/// such a list to the processor as the video's frames).
+fn video_lists(v: &Option<Value>, prompts: usize, batch: bool) -> Result<Vec<Vec<VideoSource>>> {
+    let bad = || {
+        AppError::bad(
+            "video_data must be a video (a source or a list of frame sources), a list of videos, or one entry per prompt",
+        )
+    };
+    let frames = |a: &[Value]| -> Result<VideoSource> {
+        a.iter()
+            .map(|x| x.as_str().map(str::to_string).ok_or_else(bad))
+            .collect::<Result<_>>()
+            .map(VideoSource::Frames)
+    };
+    let one = |v: &Value| -> Result<VideoSource> {
+        match v {
+            Value::String(s) => Ok(VideoSource::File(s.clone())),
+            Value::Array(a) => frames(a),
+            _ => Err(bad()),
+        }
+    };
+    let list = |v: &Value| -> Result<Vec<VideoSource>> {
+        match v {
+            Value::Null => Ok(Vec::new()),
+            Value::String(_) => Ok(vec![one(v)?]),
+            Value::Array(a) => a.iter().map(one).collect(),
+            _ => Err(bad()),
+        }
+    };
+    match v {
+        None | Some(Value::Null) => Ok(vec![Vec::new(); prompts]),
+        Some(v) if !batch => Ok(vec![list(v)?]),
+        Some(Value::Array(a)) if a.len() == prompts => a.iter().map(list).collect(),
+        Some(_) => Err(AppError::bad(format!(
+            "video_data needs one entry per prompt ({prompts})"
         ))),
     }
 }
@@ -1380,6 +1481,7 @@ async fn completions(
                 session_id: None,
                 routed_dp_rank,
                 images: Vec::new(),
+                videos: Vec::new(),
             });
         }
     }
@@ -1494,13 +1596,15 @@ fn total_usage(per_choice: &[(usize, usize, usize)], n: usize) -> Usage {
 
 /// The messages as the chat template reads them. With `as_parts` (an
 /// "openai"-format template), list content stays a list, with each image
-/// part reduced to `{"type": "image"}` and its URL appended to `images`, as
-/// SGLang's `process_content_for_template_format` does; otherwise text parts
-/// are joined into a string.
+/// part reduced to `{"type": "image"}` and each `video_url` part to
+/// `{"type": "video"}`, their URLs appended to `media`, as SGLang's
+/// `process_content_for_template_format` does; otherwise text parts are
+/// joined into a string. A `video_url` URL is one source (an animated GIF)
+/// or a list of frame sources.
 fn chat_messages_json(
     msgs: &[ChatMessageIn],
     as_parts: bool,
-    images: &mut Vec<String>,
+    media: &mut MediaSources,
 ) -> Result<Value> {
     let mut out = Vec::new();
     for m in msgs {
@@ -1523,20 +1627,34 @@ fn chat_messages_json(
                                 v => v["url"].as_str(),
                             }
                             .ok_or_else(|| AppError::bad("an image_url part needs a url"))?;
-                            images.push(url.to_string());
+                            media.images.push(url.to_string());
                             list.push(json!({"type": "image"}));
                         }
-                        Some("image_url") | Some("input_image") => {
+                        Some("video_url") if as_parts => {
+                            let bad = || {
+                                AppError::bad("a video_url part needs a url (a source or a list of frame sources)")
+                            };
+                            let video = match &p["video_url"]["url"] {
+                                Value::String(u) => VideoSource::File(u.clone()),
+                                Value::Array(a) => VideoSource::Frames(
+                                    a.iter()
+                                        .map(|x| x.as_str().map(str::to_string).ok_or_else(bad))
+                                        .collect::<Result<_>>()?,
+                                ),
+                                _ => return Err(bad()),
+                            };
+                            media.videos.push(video);
+                            list.push(json!({"type": "video"}));
+                        }
+                        Some("image_url") | Some("input_image") | Some("video_url") => {
                             return Err(AppError::bad(
-                                "this model's chat template does not take images",
+                                "this model's chat template does not take images or videos",
                             ))
                         }
-                        other => {
-                            return Err(AppError::bad(format!(
-                                "content part type {} is not supported (text and images only)",
-                                other.unwrap_or("?")
-                            )))
-                        }
+                        other => return Err(AppError::bad(format!(
+                            "content part type {} is not supported (text, images and videos only)",
+                            other.unwrap_or("?")
+                        ))),
                     }
                 }
                 if as_parts {
@@ -1840,17 +1958,18 @@ fn reasoning_keeps_special_tokens(name: &str, req: &ChatRequest) -> bool {
     }
 }
 
-/// The rendered prompt and the sources of the images it holds, in order.
+/// The rendered prompt and the sources of the images and videos it holds,
+/// in order.
 fn render_chat(
     template: &ChatTemplate,
     req: &ChatRequest,
     tools: &ToolSetup,
-) -> Result<(String, Vec<String>)> {
-    let mut images = Vec::new();
+) -> Result<(String, MediaSources)> {
+    let mut media = MediaSources::default();
     let msgs = chat_messages_json(
         &req.messages,
         template_takes_parts(template.source()),
-        &mut images,
+        &mut media,
     )?;
     let prompt = template
         .render_with_kwargs(
@@ -1860,7 +1979,7 @@ fn render_chat(
             req.chat_template_kwargs.as_ref(),
         )
         .map_err(|e| AppError::bad(e.to_string()))?;
-    Ok((prompt, images))
+    Ok((prompt, media))
 }
 
 /// The prompt ids a chat body would run with (for token counting).
@@ -1888,15 +2007,23 @@ pub(crate) fn chat_prompt_ids(
         return Ok(ids);
     }
     // Count each image as the tokens it expands to.
-    let images = load_images_now(s, &srcs).map_err(err)?;
-    let v = s.vision.as_ref().expect("load_images_now checked");
-    let counts: Vec<usize> = images
-        .iter()
-        .map(|i| v.processor.num_tokens(i.grid_thw))
-        .collect();
-    expand_image_tokens(&ids, v.image_token_id, &counts)
-        .map(|(ids, _)| ids)
-        .map_err(compat::ChatError::bad)
+    let media = load_media_now(s, &srcs).map_err(err)?;
+    let v = s.vision.as_ref().expect("load_media_now checked");
+    let counts = |items: &[MediaItem]| -> Vec<usize> {
+        items
+            .iter()
+            .map(|i| v.processor.num_tokens(i.grid_thw))
+            .collect()
+    };
+    expand_media_tokens(
+        &ids,
+        v.image_token_id,
+        &counts(&media.images),
+        v.video_token_id,
+        &counts(&media.videos),
+    )
+    .map(|(ids, _)| ids)
+    .map_err(compat::ChatError::bad)
 }
 
 /// A chat body's sampling parameters: the request's values, then the
@@ -1928,7 +2055,7 @@ fn chat_engine_requests(
     ids: Vec<u32>,
     params: SamplingParams,
     constraint: Option<GrammarSpec>,
-    images: Vec<MediaItem>,
+    media: Media,
 ) -> Result<Vec<GenerateRequest>> {
     let routing_key = routing_key_header(headers);
     let routed_dp_rank = dp_rank_header(headers)?.or(req.extras.routed_dp_rank);
@@ -1959,7 +2086,8 @@ fn chat_engine_requests(
             lora_path: lora_path.clone(),
             session_id: None,
             routed_dp_rank,
-            images: images.clone(),
+            images: media.images.clone(),
+            videos: media.videos.clone(),
         })
         .collect())
 }
@@ -1980,8 +2108,8 @@ async fn chat_completions(
         return Err(AppError::bad("messages is empty"));
     }
     let tools = Arc::new(tool_setup(&s, &req)?);
-    let (prompt, image_srcs) = render_chat(template, &req, &tools)?;
-    let images = load_images(&s, vec![image_srcs]).await?.remove(0);
+    let (prompt, srcs) = render_chat(template, &req, &tools)?;
+    let media = load_media(&s, vec![srcs]).await?.remove(0);
     let reasoning = reasoning_setup(&s, &req, &prompt).map(Arc::new);
     let ids = encode(&s, &prompt, false)?;
     let constraint = match &tools.constraint {
@@ -2001,7 +2129,7 @@ async fn chat_completions(
     {
         params.skip_special_tokens = false;
     }
-    let reqs = chat_engine_requests(&s, &req, &headers, ids, params, constraint, images)?;
+    let reqs = chat_engine_requests(&s, &req, &headers, ids, params, constraint, media)?;
     let id = s.id("chatcmpl");
     let model = req.model.clone().unwrap_or_else(|| s.model_name.clone());
     let created = now();

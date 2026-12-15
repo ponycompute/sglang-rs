@@ -687,8 +687,14 @@ pub(crate) async fn count_tokens(
         Ok(b) => b,
         Err(e) => return error_response(e),
     };
-    match crate::chat_prompt_ids(&s, body) {
-        Ok(ids) => Json(json!({"input_tokens": ids.len()})).into_response(),
-        Err(e) => error_response(e),
+    // Images may be downloaded: off the async thread.
+    let ids = tokio::task::spawn_blocking(move || crate::chat_prompt_ids(&s, body)).await;
+    match ids {
+        Ok(Ok(ids)) => Json(json!({"input_tokens": ids.len()})).into_response(),
+        Ok(Err(e)) => error_response(e),
+        Err(e) => error_response(ChatError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e.to_string(),
+        }),
     }
 }

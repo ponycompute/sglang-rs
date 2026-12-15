@@ -2821,6 +2821,12 @@ async fn data_parallel_rank_header_and_bad_ranks() {
 const QWEN2_VL_TEMPLATE: &str = "{% set image_count = namespace(value=0) %}{% set video_count = namespace(value=0) %}{% for message in messages %}{% if loop.first and message['role'] != 'system' %}<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n{% endif %}<|im_start|>{{ message['role'] }}\n{% if message['content'] is string %}{{ message['content'] }}<|im_end|>\n{% else %}{% for content in message['content'] %}{% if content['type'] == 'image' or 'image' in content or 'image_url' in content %}{% set image_count.value = image_count.value + 1 %}{% if add_vision_id %}Picture {{ image_count.value }}: {% endif %}<|vision_start|><|image_pad|><|vision_end|>{% elif content['type'] == 'video' or 'video' in content %}{% set video_count.value = video_count.value + 1 %}{% if add_vision_id %}Video {{ video_count.value }}: {% endif %}<|vision_start|><|video_pad|><|vision_end|>{% elif 'text' in content %}{{ content['text'] }}{% endif %}{% endfor %}<|im_end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
 
 fn vl_app() -> (Router, Arc<sglang_tokenizer::Tokenizer>) {
+    vl_app_with(sglang_multimodal::MediaPolicy::default())
+}
+
+fn vl_app_with(
+    media: sglang_multimodal::MediaPolicy,
+) -> (Router, Arc<sglang_tokenizer::Tokenizer>) {
     let tok = Arc::new(sglang_tokenizer::testing::vision_test_tokenizer());
     let id = |t: &str| tok.token_to_id(t).unwrap();
     let cfg = json!({
@@ -2853,6 +2859,7 @@ fn vl_app() -> (Router, Arc<sglang_tokenizer::Tokenizer>) {
     .with_vision(Some(VisionSetup {
         processor: sglang_multimodal::Qwen2VlImageProcessor::default(),
         image_token_id: id("<|image_pad|>"),
+        media,
     }));
     (router(Arc::new(state)), tok)
 }
@@ -2955,13 +2962,76 @@ async fn chat_with_images_from_data_urls_and_files() {
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
-    let (st, _) = post(
+    let (st, _) = post(&app, "/v1/chat/completions", body("/no/such/file.png")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+/// http(s) image URLs, fetched as SGLang's `load_image` does, from a
+/// server on 127.0.0.1 (tests never reach the internet): the same answer
+/// as the image from a file; a missing image, a body that is not an image,
+/// a server too slow for the deadline, and (by default) a private host are
+/// the client's errors.
+#[tokio::test]
+async fn images_from_http_urls() {
+    use sglang_multimodal::testing::{serve, Reply};
+    let (path, _) = fixture_image();
+    let png = std::fs::read(&path).unwrap();
+    let addr = serve(vec![
+        ("/cat.png".into(), Reply::Body("image/png", png.clone())),
+        ("/moved".into(), Reply::Redirect("/cat.png".into())),
+        (
+            "/page".into(),
+            Reply::Body("text/html", b"<html></html>".to_vec()),
+        ),
+        (
+            "/slow.png".into(),
+            Reply::Slow(
+                std::time::Duration::from_secs(3),
+                Box::new(Reply::Body("image/png", png)),
+            ),
+        ),
+    ]);
+    let url = |p: &str| format!("http://{addr}{p}");
+    let (app, _) = vl_app_with(sglang_multimodal::MediaPolicy {
+        allow_private_hosts: true,
+        timeout: Some(std::time::Duration::from_millis(500)),
+        ..Default::default()
+    });
+    let chat = |src: String| {
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is "},
+            {"type": "image_url", "image_url": {"url": src}}]}],
+            "max_tokens": 3, "temperature": 0})
+    };
+    let (st, a) = post(&app, "/v1/chat/completions", chat(url("/cat.png"))).await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    let (st, b) = post(&app, "/v1/chat/completions", chat(path.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(
+        a["choices"][0]["message"]["content"],
+        b["choices"][0]["message"]["content"]
+    );
+    let (st, g) = post(
         &app,
-        "/v1/chat/completions",
-        body("https://example.com/x.png"),
+        "/generate",
+        json!({"text": "look <image>", "image_data": url("/moved"), "sampling_params": greedy(2)}),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(st, StatusCode::OK, "{g}");
+    for (p, why) in [
+        ("/missing.png", "404"),
+        ("/page", "decoding"),
+        ("/slow.png", "Timed out"),
+    ] {
+        let (st, e) = post(&app, "/v1/chat/completions", chat(url(p))).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{p}: {e}");
+        assert!(e.to_string().contains(why), "{p}: {e}");
+    }
+    // SGLang's default refuses private hosts.
+    let (strict, _) = vl_app();
+    let (st, e) = post(&strict, "/v1/chat/completions", chat(url("/cat.png"))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    assert!(e.to_string().contains("non-public"), "{e}");
 }
 
 #[tokio::test]

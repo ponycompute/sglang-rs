@@ -32,7 +32,9 @@ use serde_json::{json, Value};
 use sglang_engine::{GenerateRequest, Pooling, PromptLogprob, RequestOutput, SampledToken};
 use sglang_function_call::{format_by_name, parse_complete, CallDelta, Tool, ToolCallParser};
 use sglang_grammar::GrammarSpec;
-use sglang_multimodal::{expand_image_tokens, load_image, MediaItem, Qwen2VlImageProcessor};
+use sglang_multimodal::{
+    expand_image_tokens, load_image_with, MediaItem, MediaPolicy, Qwen2VlImageProcessor,
+};
 use sglang_reasoning::ReasoningParser;
 use sglang_sampling::{
     CustomLogitProcessor, FinishReason, SamplingParams, WatermarkRequest, WatermarkServerConfig,
@@ -99,6 +101,9 @@ pub struct VisionSetup {
     pub processor: Qwen2VlImageProcessor,
     /// The model's image placeholder token (`<|image_pad|>`).
     pub image_token_id: u32,
+    /// The rules for client-supplied media sources (http(s) URLs, local
+    /// files).
+    pub media: MediaPolicy,
 }
 
 /// The text Qwen2-VL's chat template writes for each image, which
@@ -106,8 +111,8 @@ pub struct VisionSetup {
 pub const IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// Loads and preprocesses a prompt's images (SGLang's `load_mm_data` and
-/// the image processor).
-fn load_images(s: &ServerState, srcs: &[String]) -> Result<Vec<MediaItem>> {
+/// the image processor), on the calling thread.
+fn load_images_now(s: &ServerState, srcs: &[String]) -> Result<Vec<MediaItem>> {
     if srcs.is_empty() {
         return Ok(Vec::new());
     }
@@ -117,11 +122,24 @@ fn load_images(s: &ServerState, srcs: &[String]) -> Result<Vec<MediaItem>> {
         .ok_or_else(|| AppError::bad("this model does not take images"))?;
     srcs.iter()
         .map(|src| {
-            let img = load_image(src).map_err(AppError::bad)?;
+            let img = load_image_with(src, &v.media).map_err(AppError::bad)?;
             let out = v.processor.preprocess(&img).map_err(AppError::bad)?;
             Ok(MediaItem::new(out.pixel_values, out.grid_thw))
         })
         .collect()
+}
+
+/// [`load_images_now`] for each prompt's sources, on a blocking thread:
+/// downloads, decoding and preprocessing stay off the async handlers (SGLang
+/// loads media on its I/O worker threads).
+async fn load_images(s: &Arc<ServerState>, lists: Vec<Vec<String>>) -> Result<Vec<Vec<MediaItem>>> {
+    if lists.iter().all(Vec::is_empty) {
+        return Ok(lists.iter().map(|_| Vec::new()).collect());
+    }
+    let s = s.clone();
+    tokio::task::spawn_blocking(move || lists.iter().map(|l| load_images_now(&s, l)).collect())
+        .await
+        .map_err(|e| AppError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
 }
 
 /// SGLang's `detect_jinja_template_content_format`: a template that
@@ -798,10 +816,7 @@ async fn generate_inner(
     if image_srcs.iter().any(|l| !l.is_empty()) && body.session_params.is_some() {
         return Err(AppError::bad("images in sessions are not supported"));
     }
-    let images: Vec<Vec<MediaItem>> = image_srcs
-        .iter()
-        .map(|l| load_images(&s, l))
-        .collect::<Result<_>>()?;
+    let images = load_images(&s, image_srcs).await?;
     let params = body.sampling_params.clone().unwrap_or_default();
     let n = params.n.max(1);
     if body.session_id.is_some() && body.session_params.is_some() {
@@ -1873,8 +1888,8 @@ pub(crate) fn chat_prompt_ids(
         return Ok(ids);
     }
     // Count each image as the tokens it expands to.
-    let images = load_images(s, &srcs).map_err(err)?;
-    let v = s.vision.as_ref().expect("load_images checked");
+    let images = load_images_now(s, &srcs).map_err(err)?;
+    let v = s.vision.as_ref().expect("load_images_now checked");
     let counts: Vec<usize> = images
         .iter()
         .map(|i| v.processor.num_tokens(i.grid_thw))
@@ -1966,7 +1981,7 @@ async fn chat_completions(
     }
     let tools = Arc::new(tool_setup(&s, &req)?);
     let (prompt, image_srcs) = render_chat(template, &req, &tools)?;
-    let images = load_images(&s, &image_srcs)?;
+    let images = load_images(&s, vec![image_srcs]).await?.remove(0);
     let reasoning = reasoning_setup(&s, &req, &prompt).map(Arc::new);
     let ids = encode(&s, &prompt, false)?;
     let constraint = match &tools.constraint {

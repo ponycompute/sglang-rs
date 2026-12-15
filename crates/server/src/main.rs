@@ -218,6 +218,26 @@ struct Args {
     /// round_robin, total_requests or total_tokens.
     #[arg(long, default_value = "auto")]
     load_balance_method: String,
+    /// Restrict client-supplied http(s) image and video URLs to these
+    /// hostnames (redirect targets too). An allowlisted host may resolve
+    /// to a private address; local media files are then refused.
+    #[arg(long, num_args = 1..)]
+    allowed_media_domains: Vec<String>,
+    /// Allow http(s) media URLs that resolve to private, loopback or
+    /// link-local addresses (refused by default).
+    #[arg(long)]
+    allow_private_media_hosts: bool,
+    /// Maximum MiB of one client-supplied media download or local media
+    /// file; 0 for no cap.
+    #[arg(long, default_value_t = 64)]
+    media_url_max_file_size_mb: u64,
+    /// Seconds for one media download, redirects and body included
+    /// (default: REQUEST_TIMEOUT, else 3 for an image, 10 for a video).
+    #[arg(long)]
+    media_url_timeout: Option<f64>,
+    /// Refuse client media that names local files (paths or file:// URLs).
+    #[arg(long)]
+    no_allow_local_media_files: bool,
 }
 
 fn device(name: &str) -> Result<Device, String> {
@@ -668,6 +688,11 @@ fn main() -> Result<(), String> {
     args_json["hicache_storage_prefetch_policy"] = json!(a.hicache_storage_prefetch_policy);
     args_json["kv_cache_dtype"] = json!(a.kv_cache_dtype);
     args_json["load_balance_method"] = json!(a.load_balance_method);
+    args_json["allowed_media_domains"] = json!(a.allowed_media_domains);
+    args_json["allow_private_media_hosts"] = json!(a.allow_private_media_hosts);
+    args_json["media_url_max_file_size_mb"] = json!(a.media_url_max_file_size_mb);
+    args_json["media_url_timeout"] = json!(a.media_url_timeout);
+    args_json["allow_local_media_files"] = json!(!a.no_allow_local_media_files);
 
     let name = a.served_model_name.clone().unwrap_or(model_name);
     let metrics = a
@@ -703,9 +728,23 @@ fn main() -> Result<(), String> {
                 }
                 Err(_) => Default::default(),
             };
+            if a.media_url_timeout
+                .is_some_and(|t| !(t > 0.0 && t.is_finite()))
+            {
+                return Err("--media-url-timeout must be positive".into());
+            }
+            let media = sglang_multimodal::MediaPolicy {
+                allow_private_hosts: a.allow_private_media_hosts,
+                max_file_size: a.media_url_max_file_size_mb * 1024 * 1024,
+                timeout: a.media_url_timeout.map(std::time::Duration::from_secs_f64),
+                allow_local_files: !a.no_allow_local_media_files,
+                ..Default::default()
+            }
+            .with_allowed_domains(&a.allowed_media_domains)?;
             Some(sglang_server::VisionSetup {
                 processor,
                 image_token_id,
+                media,
             })
         }
         _ => None,

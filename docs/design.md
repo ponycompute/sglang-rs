@@ -391,6 +391,24 @@ disaggregated prefill/decode, overlap scheduling, speculative decoding.
 - `ChatTemplate` renders Hugging Face Jinja chat templates with `minijinja`
   plus Python string methods, `raise_exception` and `strftime_now`, and reads
   `chat_template`, `bos_token` and `eos_token` from `tokenizer_config.json`.
+- Ergo's tokenizer is a SentencePiece `tokenizer.model`, which the
+  `tokenizers` crate cannot load faithfully (its added-token matching would
+  turn the text `<ctrl0>` into the CONTROL id, and its normalizer handles
+  the precompiled character map by grapheme, not by SentencePiece's longest
+  byte match). `sentencepiece.rs` ports SentencePiece 0.2.1 (the version
+  SGLang pins) instead: a small protobuf reader for `ModelProto`, the
+  normalizer (Darts double-array lookups in the precompiled map, user-defined
+  symbols left alone, dummy prefix, collapsed whitespace), the optimized
+  unigram Viterbi with its float/double score arithmetic and its user-defined
+  bonus, BPE's merge agenda (highest score, then leftmost; frozen user-defined
+  symbols; unused pieces re-segmented), byte fallback or merged unknown runs,
+  and the decoder (invisible CONTROL pieces, the unknown surface, one leading
+  `▁` dropped, each invalid byte of a byte run one U+FFFD). `Tokenizer` is an
+  enum over the two; `ergo::ErgoTokenizer` adds SGLang's CONTROL protocol,
+  special-id sets and no-BOS default. `ergo::chat` and `ergo::output` port
+  `serving_ergo.py`'s encoder and token-id parser, with `ergo::pyjson`
+  writing JSON as Python's `json.dumps` does (the payloads the model sees
+  and the arguments it returns are compared as text).
 - `testing::test_tokenizer` builds a small byte-level BPE in code, because
   this environment cannot download real tokenizers. Tests stream Korean,
   Chinese and accented text one byte token at a time and check that no delta
@@ -565,6 +583,19 @@ rows of several adapters share one batch (SGLang does the same with
 segmented GEMM kernels). A test checks every family against weights with
 `W + scale * B A` merged in, alone and in mixed batches. MoE expert layers
 take no MLP LoRA; such an adapter is refused.
+
+Ergo (`ergo.rs`, a child module of `llama.rs` so it can build the same
+`Layer`s) fits the shared decoder with a few per-layer fields: no rotary on
+global layers, a per-layer score scale, and `blend`, the two per-channel
+coefficient pairs that replace `h + branch` with `bc * branch + rc * h`
+(SGLang computes them once at load from each `ErgoResidual.scale`, and so
+does this port). Its MLPs carry their own activation (gated SiLU, or ReLU²
+for the dense blocks of MoE models and every expert), and its MoE block
+RMS-norms each expert's output with that expert's scale before the
+weighted sum (`ExpertNorms`). Weights are not under Hugging Face names, so
+`load_ergo` reads SGLang's checkpoint names and layouts directly, with its
+loader's errors, and `random` builds a seeded checkpoint in that same form,
+which is what the PyTorch reference reads.
 
 The attention here is plain matmul on f32 and gathers KV on the host; it
 is the reference path, not a fast one. FlashInfer-style paged kernels and
@@ -895,8 +926,9 @@ Hermes'). Content around the calls is the text before the first marker;
 SGLang's per-model clean-ups of that text (GigaChat's `<|message_sep|>`,
 Trinity's `<think>` tags, Step 3's text after the section) are not ported.
 Not ported at all: `gpt-oss`, `muse` and `beam` (Harmony-style channels),
-`ergo` (parsed from token ids), `inkling` / `inkling2` (control-token
-headers) and `response_template` (a template-driven engine).
+`inkling` / `inkling2` (control-token headers) and `response_template` (a
+template-driven engine). `ergo` is not a text format: an Ergo model's calls
+are read from token ids by the server's Ergo path (section 8).
 
 The chat endpoint follows `serving_chat.py`: `tool_choice` `"none"` keeps
 the tools out of the template; `"auto"` (the default when tools are given)
@@ -1075,6 +1107,18 @@ on disconnect.
   preprocesses each image and the engine expands the placeholders.
   `/generate` takes `image_data`, with `<image>` standing for the
   placeholder. See section 6b.
+
+An Ergo model (`ServerState::ergo`) takes another chat path
+(`ergo.rs`), as SGLang's `ErgoChatEncodingAdapter` does: the prompt comes
+from Ergo's encoder (no chat template), each choice's output ids run
+through an `ErgoOutputParser` (fed per engine output when streaming,
+finished with the finish reason's matched stop), and each reasoning,
+content or tool-call segment becomes one chunk. Because the Anthropic,
+Ollama and Responses endpoints translate into chat bodies, they go through
+it too. Token-triggered structural tags for `tool_choice` `required` or a
+named function are not ported (such requests are refused), nor is the
+strict-thinking filter of SGLang's reasoner grammar backend.
+
 
 Not ported: API keys and multiple tokenizer workers.
 

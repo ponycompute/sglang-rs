@@ -155,6 +155,9 @@ pub struct ChatRequest {
     /// piece when the block closes.
     pub stream_reasoning: Option<bool>,
     pub reasoning_effort: Option<String>,
+    /// Continue the final assistant message instead of starting a new
+    /// one (read by Ergo's chat encoding).
+    pub continue_final_message: Option<bool>,
     #[serde(flatten)]
     pub extras: Extras,
 }

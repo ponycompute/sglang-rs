@@ -1398,7 +1398,8 @@ fn storage_tier_pages_survive_into_a_fresh_engine() {
 /// Greedy generation through the whole engine (scheduler, chunked prefill,
 /// mixed batches, overlap, several requests at once) gives the tokens and
 /// log-probabilities `transformers` on PyTorch gives for the same model
-/// (`crates/model/tests/data/torch`, from `tools/reference/torch_forward.py`).
+/// (`crates/model/tests/data/torch`, from `tools/reference/torch_forward.py`;
+/// Ergo from `tools/reference/ergo_forward.py`).
 #[test]
 fn greedy_generation_matches_transformers_on_pytorch() {
     let tokens: Vec<u32> = vec![3, 17, 42, 9, 9, 60, 1, 33, 17, 42, 5];
@@ -1452,6 +1453,23 @@ fn greedy_generation_matches_transformers_on_pytorch() {
             "rope_scaling": {"rope_type": "yarn", "factor": 4.0,
                 "original_max_position_embeddings": 16, "beta_fast": 8.0,
                 "beta_slow": 0.5, "truncate": false}}),
+        ),
+        // Ergo (against `tools/reference/ergo_forward.py`): local and
+        // global layers, a window shorter than the prompt.
+        (
+            "ergo_dense",
+            serde_json::json!({"architectures": ["ErgoForCausalLM"], "model_type": "ergo",
+            "num_hidden_layers": 4, "head_dim": 8, "global_attention_every_n_layers": 2,
+            "local_attention_window": 4, "global_attention_scale": 1.5, "num_experts": 0}),
+        ),
+        (
+            "ergo_moe",
+            serde_json::json!({"architectures": ["ErgoForCausalLM"], "model_type": "ergo",
+            "num_hidden_layers": 4, "head_dim": 8, "global_attention_every_n_layers": 2,
+            "local_attention_window": 4, "global_attention_scale": 1.5, "num_experts": 6,
+            "num_experts_per_tok": 2, "num_dense_blocks": 1,
+            "first_dense_intermediate_size": 40, "moe_intermediate_size": 12,
+            "shared_intermediate_size": 20, "moe_routed_scaling_factor": 2.5}),
         ),
     ];
     let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/tests/data/torch");
@@ -1515,7 +1533,7 @@ use sglang_tokenizer::testing::vision_test_tokenizer;
 
 fn vl_config(tok: &sglang_tokenizer::Tokenizer) -> ModelConfig {
     let id = |t: &str| tok.token_to_id(t).unwrap();
-    ModelConfig::from_json(serde_json::json!({
+    ModelConfig::from_value(serde_json::json!({
         "architectures": ["Qwen2VLForConditionalGeneration"], "vocab_size": tok.vocab_size(),
         "hidden_size": 64, "intermediate_size": 96, "num_hidden_layers": 2,
         "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-6,

@@ -100,6 +100,9 @@ struct Ffn {
     /// * g * sigmoid(alpha * g)` with `g = min(gate, limit)`, in place of
     /// `act(gate) * up`.
     clamp: Option<(f64, f64)>,
+    /// This block's activation, when not the model's (Ergo mixes SiLU and
+    /// ReLU² blocks).
+    act: Option<Act>,
 }
 
 /// An RMSNorm (`bias` is `None`) or a LayerNorm (`bias` holds zeros when
@@ -175,6 +178,16 @@ struct Moe {
     /// A shared expert every token goes through: Qwen2-MoE's, with its
     /// sigmoid gate, or DeepSeek's `shared_experts`, ungated.
     shared: Option<(Ffn, Option<Linear>)>,
+    /// Ergo: an RMSNorm on each expert's output (with that expert's scale)
+    /// and on the shared expert's, before they are summed.
+    out_norms: Option<ExpertNorms>,
+}
+
+/// Ergo's `expert_output_norm` and `shared_expert_output_norm`.
+struct ExpertNorms {
+    experts: Vec<Tensor>,
+    shared: Tensor,
+    eps: f32,
 }
 
 enum Mlp {
@@ -231,6 +244,14 @@ struct Layer {
     /// gpt-oss: a learned logit per head that joins each query's softmax
     /// and is then dropped (an attention sink).
     sinks: Option<Tensor>,
+    /// Whether q and k are turned (not on Ergo's global layers).
+    rope: bool,
+    /// This layer's attention score scale, when not the model's.
+    scale: Option<f64>,
+    /// Ergo: the attention and MLP branches join the residual stream as
+    /// `branch_coefficient * branch + residual_coefficient * h` (each a
+    /// `[hidden]` vector) instead of `h + branch`.
+    blend: Option<[(Tensor, Tensor); 2]>,
 }
 
 /// A sequence-classification or reward head.
@@ -331,6 +352,7 @@ fn ffn(vb: &VarBuilder, names: [&str; 3], h: usize, inter: usize, bias: bool) ->
         up: linear(vb, names[1], h, inter, bias)?,
         down: linear(vb, names[2], inter, h, bias)?,
         clamp: None,
+        act: None,
     })
 }
 
@@ -434,6 +456,7 @@ fn load_deepseek_moe(b: &VarBuilder, cfg: &ModelConfig) -> Result<Moe> {
         routing,
         scale: cfg.routed_scaling_factor.unwrap_or(1.0) as f32,
         shared,
+        out_norms: None,
     })
 }
 
@@ -473,6 +496,7 @@ fn load_gpt_oss_moe(b: &VarBuilder, cfg: &ModelConfig) -> Result<Moe> {
                 up: half(1)?,
                 down: Linear::new(down.get(j)?.t()?.contiguous()?, Some(down_b.get(j)?)),
                 clamp,
+                act: None,
             })
         })
         .collect::<Result<_>>()?;
@@ -483,6 +507,7 @@ fn load_gpt_oss_moe(b: &VarBuilder, cfg: &ModelConfig) -> Result<Moe> {
         routing: Routing::TopKSoftmax,
         scale: 1.0,
         shared: None,
+        out_norms: None,
     })
 }
 
@@ -498,6 +523,7 @@ fn dense_mlp(vb: &VarBuilder, cfg: &ModelConfig) -> Result<Ffn> {
             up: linear(vb, names[1], h, inter, bias)?,
             down: linear(vb, names[2], inter, h, bias)?,
             clamp: None,
+            act: None,
         })
     }
 }
@@ -536,12 +562,43 @@ fn rows_of(w: &Tensor, from: usize, n: usize) -> Result<Linear> {
     Ok(Linear::new(w.narrow(0, from, n)?.contiguous()?, None))
 }
 
+/// The seeded host-side generator random weights come from (SplitMix64,
+/// Box-Muller), so a model is the same on every device.
+pub(crate) struct HostRng(pub u64);
+
+impl HostRng {
+    /// `n` normal samples times `scale`.
+    pub fn normal(&mut self, n: usize, scale: f32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                let mut u = || {
+                    self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut z = self.0;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+                };
+                let (a, b) = (u().max(1e-12), u());
+                ((-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()) as f32 * scale
+            })
+            .collect()
+    }
+}
+
+#[path = "ergo.rs"]
+mod ergo;
+
 impl Llama {
     /// Loads Hugging Face weight names (`model.layers.N.self_attn.q_proj`...).
     pub fn load(vb: VarBuilder, cfg: &ModelConfig) -> Result<Self> {
         let (h, d) = (cfg.hidden_size, cfg.head_dim());
         let (nh, nkv) = (cfg.num_attention_heads, cfg.num_kv_heads());
         let fam = cfg.try_family().map_err(candle_core::Error::Msg)?;
+        if fam == Family::Ergo {
+            return Err(msg(
+                "Ergo checkpoints do not use Hugging Face weight names; load them with Llama::from_dir",
+            ));
+        }
         if let Some(q) = &cfg.quantization_config {
             let method = q
                 .get("quant_method")
@@ -632,6 +689,7 @@ impl Llama {
                         },
                         scale: 1.0,
                         shared: None,
+                        out_norms: None,
                     })
                 } else {
                     let b = l.pp("mlp");
@@ -656,6 +714,7 @@ impl Llama {
                         },
                         scale: 1.0,
                         shared,
+                        out_norms: None,
                     })
                 }
             } else if fam == Family::Phi3 {
@@ -667,6 +726,7 @@ impl Llama {
                     up: rows_of(&w, inter, inter)?,
                     down: linear(&mlp, "down_proj", inter, h, false)?,
                     clamp: None,
+                    act: None,
                 })
             } else {
                 Mlp::Dense(dense_mlp(&l.pp("mlp"), cfg)?)
@@ -712,6 +772,9 @@ impl Llama {
                 window: cfg.layer_window(i),
                 local_rope: cfg.local_rope(i),
                 sinks,
+                rope: true,
+                scale: None,
+                blend: None,
             });
         }
         let norm_w = load_norm(&m, cfg.final_norm_name(), h, cfg)?;
@@ -1286,10 +1349,12 @@ impl Llama {
             Some((li, spans)) => self.proj(l, x, li, m, spans),
             None => self.lin(l, x),
         };
+        let act = f.act.unwrap_or(act);
         let act = |t: Tensor| match act {
             Act::Silu => candle_nn::ops::silu(&t),
             Act::GeluTanh => t.gelu(),
             Act::GeluErf => t.gelu_erf(),
+            Act::Relu2 => t.relu()?.sqr(),
         };
         let inner = match (&f.gate, f.clamp) {
             (Some(gate), Some((alpha, limit))) => {
@@ -1404,7 +1469,10 @@ impl Llama {
             }
             let n = toks.len();
             let idx = Tensor::from_vec(toks, n, &self.device)?;
-            let y = self.ffn(&moe.experts[ei], &x.index_select(&idx, 0)?, act)?;
+            let mut y = self.ffn(&moe.experts[ei], &x.index_select(&idx, 0)?, act)?;
+            if let Some(norms) = &moe.out_norms {
+                y = candle_nn::ops::rms_norm(&y, &norms.experts[ei], norms.eps)?;
+            }
             let w = Tensor::from_vec(ws, (n, 1), &self.device)?;
             out = out.index_add(&idx, &y.broadcast_mul(&w)?, 0)?;
         }
@@ -1413,7 +1481,14 @@ impl Llama {
                 let g = candle_nn::ops::sigmoid(&self.lin(gate, x)?)?;
                 out = (out + self.ffn(shared, x, act)?.broadcast_mul(&g)?)?;
             }
-            Some((shared, None)) => out = (out + self.ffn(shared, x, act)?)?,
+            Some((shared, None)) => {
+                let y = self.ffn(shared, x, act)?;
+                let y = match &moe.out_norms {
+                    Some(n) => candle_nn::ops::rms_norm(&y, &n.shared, n.eps)?,
+                    None => y,
+                };
+                out = (out + y)?;
+            }
             None => {}
         }
         Ok(out)
@@ -1579,7 +1654,7 @@ impl Llama {
     pub fn from_dir(dir: &Path, device: &Device) -> Result<Self> {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)
             .map_err(|e| candle_core::Error::Msg(format!("config.json: {e}")))?;
-        let cfg = ModelConfig::from_json(v)
+        let cfg = ModelConfig::from_value(v)
             .map_err(|e| candle_core::Error::Msg(format!("config.json: {e}")))?;
         if !cfg.is_supported() {
             return Err(candle_core::Error::Msg(format!(
@@ -1592,6 +1667,9 @@ impl Llama {
             .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
             .collect();
         files.sort();
+        if cfg.is_ergo() {
+            return Self::load_ergo_files(&files, &cfg, device);
+        }
         // SAFETY: the files are memory-mapped read-only and not modified
         // while the model is alive.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&files, DType::F32, device)? };
@@ -1605,22 +1683,8 @@ impl Llama {
         seed: u64,
         device: &Device,
     ) -> Result<HashMap<String, Tensor>> {
-        let mut rng = seed;
-        let mut normal = |n: usize, scale: f32| -> Vec<f32> {
-            (0..n)
-                .map(|_| {
-                    let mut u = || {
-                        rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                        let mut z = rng;
-                        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-                        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
-                    };
-                    let (a, b) = (u().max(1e-12), u());
-                    ((-2.0 * a.ln()).sqrt() * (2.0 * std::f64::consts::PI * b).cos()) as f32 * scale
-                })
-                .collect()
-        };
+        let mut rng = HostRng(seed);
+        let mut normal = |n: usize, scale: f32| rng.normal(n, scale);
         let (h, d) = (cfg.hidden_size, cfg.head_dim());
         let (nh, nkv, inter) = (
             cfg.num_attention_heads,
@@ -1914,6 +1978,13 @@ impl Llama {
 
     /// A randomly initialised model (see [`Llama::random_weights`]).
     pub fn random(cfg: &ModelConfig, seed: u64, device: &Device) -> Result<Self> {
+        if cfg.is_ergo() {
+            return Self::load_ergo(
+                Self::random_ergo_checkpoint(cfg, seed, device)?,
+                cfg,
+                device,
+            );
+        }
         let w = Self::random_weights(cfg, seed, device)?;
         Self::load(VarBuilder::from_tensors(w, DType::F32, device), cfg)
     }
@@ -2283,6 +2354,7 @@ impl Llama {
         }
         let mut captured = Vec::with_capacity(self.capture.len());
         for (li, layer) in self.layers.iter().enumerate() {
+            let scale = layer.scale.unwrap_or(scale);
             for &c in &self.capture {
                 if c == li {
                     captured.push(h.clone());
@@ -2310,6 +2382,9 @@ impl Llama {
                     }
                     Some(QkW::HeadLayer(w)) => t = layer_norm(&t, ln_eps)?.broadcast_mul(w)?,
                     _ => {}
+                }
+                if !layer.rope {
+                    return t.reshape((total, heads * d));
                 }
                 let t = t.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
                 let turn = |t: &Tensor| {
@@ -2469,7 +2544,10 @@ impl Llama {
                 h = ((h + res(attn)?)? + res(y)?)?;
                 continue;
             }
-            h = (h + res(attn)?)?;
+            h = match &layer.blend {
+                Some([(bc, rc), _]) => (attn.broadcast_mul(bc)? + h.broadcast_mul(rc)?)?,
+                None => (h + res(attn)?)?,
+            };
             let x = match &layer.pre_mlp_norm {
                 Some(n) => n.forward(&h, eps)?,
                 None => h.clone(),
@@ -2479,7 +2557,10 @@ impl Llama {
                 Some(n) => n.forward(&y, eps)?,
                 None => y,
             };
-            h = (h + res(y)?)?;
+            h = match &layer.blend {
+                Some([_, (bc, rc)]) => (y.broadcast_mul(bc)? + h.broadcast_mul(rc)?)?,
+                None => (h + res(y)?)?,
+            };
         }
         // `h` feeds the LM head; `out_h` is what goes back to the caller
         // (a draft head's next input, or a target's states for its head).

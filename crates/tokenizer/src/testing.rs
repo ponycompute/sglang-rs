@@ -92,7 +92,10 @@ pub const VISION_TOKENS: [&str; 5] = [
 /// [`test_tokenizer`] with [`VISION_TOKENS`] as special tokens (after
 /// `<|eos|>`), for vision-language tests.
 pub fn vision_test_tokenizer() -> Tokenizer {
-    let mut tok = test_tokenizer().inner().clone();
+    let mut tok = test_tokenizer()
+        .hf()
+        .expect("a Hugging Face tokenizer")
+        .clone();
     let added: Vec<AddedToken> = VISION_TOKENS
         .iter()
         .map(|t| AddedToken::from(*t, true))

@@ -2836,7 +2836,7 @@ fn vl_app() -> (Router, Arc<sglang_tokenizer::Tokenizer>) {
     });
     let t2 = tok.clone();
     let engine = EngineHandle::spawn(move || {
-        let cfg = ModelConfig::from_json(cfg).unwrap();
+        let cfg = ModelConfig::from_value(cfg).unwrap();
         let model = Llama::random(&cfg, 5, &sglang_model::test_device()).unwrap();
         Engine::new(model, t2, EngineConfig::new(1024)).unwrap()
     })
@@ -3037,4 +3037,238 @@ async fn text_models_refuse_images() {
         "{%- for part in message.content %}{{ part.text }}{% endfor %}"
     ));
     assert!(!template_takes_parts(PLAIN_CHAT_TEMPLATE));
+}
+
+// Ergo: chat through Ergo's encoder and token-id output parser.
+
+fn ergo_tok(model: &str) -> sglang_tokenizer::Tokenizer {
+    let path = format!(
+        "{}/../tokenizer/tests/data/sentencepiece/{model}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    sglang_tokenizer::Tokenizer::from_ergo(
+        sglang_tokenizer::ErgoTokenizer::from_file(path, None).unwrap(),
+    )
+}
+
+/// A tiny random model behind the test Ergo tokenizer (`ergo_bpe.model`:
+/// `<ctrl0>` 4, `<ctrl100>` 5, `<ctrl1>` 6, `<ctrl2>` 7, `<ctrl3>` 8,
+/// `<ctrl4>` 9).
+fn ergo_state(model: &str) -> ServerState {
+    let tok = Arc::new(ergo_tok(model));
+    let t2 = tok.clone();
+    let engine = EngineHandle::spawn(move || {
+        let mcfg = ModelConfig::tiny(t2.vocab_size());
+        let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
+        Engine::new(model, t2, EngineConfig::new(512)).unwrap()
+    })
+    .unwrap();
+    ServerState::new(
+        engine,
+        tok,
+        None,
+        "ergo-tiny".into(),
+        "dummy".into(),
+        2048,
+        json!({"load_format": "dummy"}),
+    )
+    .with_ergo(true)
+    .unwrap()
+}
+
+/// A Lark grammar (through the `ebnf` extra) that makes the model write
+/// reasoning, a reply, a tool call and the closing CONTROL id.
+fn ergo_forced(thinking: bool) -> String {
+    let call = r#""{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}""#;
+    if thinking {
+        format!(r#"start: "Plan" <[7]> "Sunny" <[8]> {call} <[9]> <[5]>"#)
+    } else {
+        r#"start: "Sunny" <[5]>"#.to_string()
+    }
+}
+
+fn ergo_tools() -> Value {
+    json!([{"type": "function", "function": {"name": "get_weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}])
+}
+
+#[cfg(feature = "llguidance")]
+#[tokio::test]
+async fn ergo_chat_parses_reasoning_and_tool_calls_by_token_id() {
+    let state = ergo_state("ergo_bpe.model");
+    let msgs = json!([{"role": "user", "content": "Weather in Paris?"}]);
+    let want_prompt = sglang_tokenizer::ergo::encode_messages(
+        state.tokenizer.ergo().unwrap(),
+        msgs.as_array().unwrap(),
+        &sglang_tokenizer::ergo::ChatOptions {
+            tools: Some(ergo_tools().as_array().unwrap().clone()),
+            thinking: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let app = router(Arc::new(state));
+    let body = json!({"messages": msgs, "tools": ergo_tools(), "max_tokens": 60,
+                      "temperature": 0.0, "ebnf": ergo_forced(true)});
+    let (s, v) = post(&app, "/v1/chat/completions", body.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let c = &v["choices"][0];
+    assert_eq!(c["message"]["reasoning_content"], "Plan", "{v}");
+    assert_eq!(c["message"]["content"], "Sunny");
+    let tc = &c["message"]["tool_calls"][0];
+    assert_eq!(tc["function"]["name"], "get_weather");
+    assert_eq!(tc["function"]["arguments"], r#"{"city": "Paris"}"#);
+    assert!(tc["id"].as_str().unwrap().starts_with("call_"));
+    assert_eq!(c["finish_reason"], "tool_calls");
+    assert!(c["matched_stop"].is_null());
+    // The prompt is Ergo's encoding, tools included.
+    assert_eq!(v["usage"]["prompt_tokens"], want_prompt.len());
+
+    // Streamed: the same split, one chunk per segment.
+    let mut sb = body.clone();
+    sb["stream"] = json!(true);
+    let (s, text) = call(&app, "POST", "/v1/chat/completions", Some(sb)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(joined_delta(&text, "reasoning_content"), "Plan");
+    assert_eq!(joined_delta(&text, "content"), "Sunny");
+    let chunks: Vec<Value> = sse_events(&text)
+        .iter()
+        .filter(|e| *e != "[DONE]")
+        .map(|e| serde_json::from_str(e).unwrap())
+        .collect();
+    let calls: Vec<&Value> = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["tool_calls"].as_array())
+        .flatten()
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["function"]["arguments"], r#"{"city": "Paris"}"#);
+    let last = &chunks.last().unwrap()["choices"][0];
+    assert_eq!(last["finish_reason"], "tool_calls");
+
+    // Thinking off: the prompt closes reasoning, so all of it is content.
+    let mut nb = json!({"messages": msgs, "max_tokens": 20, "temperature": 0.0,
+                        "ebnf": ergo_forced(false), "chat_template_kwargs": {"thinking": false}});
+    let (_, v) = post(&app, "/v1/chat/completions", nb.clone()).await;
+    let c = &v["choices"][0];
+    assert_eq!(c["message"]["content"], "Sunny", "{v}");
+    assert!(c["message"]["reasoning_content"].is_null());
+    assert!(c["message"].get("tool_calls").is_none());
+    assert_eq!(c["finish_reason"], "stop");
+    assert_eq!(c["matched_stop"], 5);
+
+    // tool_choice "none": the tools are not shown and a payload is text.
+    nb = body.clone();
+    nb["tool_choice"] = json!("none");
+    let (_, v) = post(&app, "/v1/chat/completions", nb).await;
+    let c = &v["choices"][0];
+    assert!(c["message"].get("tool_calls").is_none(), "{v}");
+    assert_eq!(
+        c["message"]["content"],
+        r#"Sunny{"name":"get_weather","arguments":{"city":"Paris"}}"#
+    );
+    assert_eq!(c["finish_reason"], "stop");
+}
+
+#[tokio::test]
+async fn ergo_chat_errors_follow_sglang() {
+    let app = router(Arc::new(ergo_state("ergo_bpe.model")));
+    let user = json!({"role": "user", "content": "hi"});
+    for (body, needle) in [
+        (
+            json!({"messages": [user], "tools": ergo_tools(), "tool_choice": "required"}),
+            "structural tag",
+        ),
+        (
+            json!({"messages": [user], "tool_choice": "required"}),
+            "Tools cannot be empty if tool choice is set to required.",
+        ),
+        (
+            json!({"messages": [user], "tools": ergo_tools(),
+                   "tool_choice": {"type": "function", "function": {"name": "nope"}}}),
+            "Tool 'nope' not found in tools list.",
+        ),
+        (
+            json!({"messages": [{"role": "tool", "content": "x"}, user]}),
+            "Ergo tool results must follow assistant tool calls",
+        ),
+        (
+            json!({"messages": [user, {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "f", "arguments": "{bad"}}]}]}),
+            "Assistant tool call function.arguments must be valid JSON.",
+        ),
+        (
+            json!({"messages": [{"role": "narrator", "content": "x"}]}),
+            "Unsupported Ergo chat role: 'narrator'",
+        ),
+    ] {
+        let (s, v) = post(&app, "/v1/chat/completions", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["message"].as_str().unwrap().contains(needle), "{v}");
+    }
+
+    // An Ergo tokenizer without the CONTROL pieces serves completions
+    // only: text is encoded without a BOS.
+    let app = router(Arc::new(ergo_state("ergo_plain.model")));
+    let (s, v) = post(&app, "/v1/chat/completions", json!({"messages": [user]})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        v["message"],
+        "Ergo tokenizer has no CONTROL pieces; serves /generate and /v1/completions only."
+    );
+    let tok = ergo_tok("ergo_plain.model");
+    let want = tok.encode("hello world", false).unwrap().len();
+    let (s, v) = post(
+        &app,
+        "/generate",
+        json!({"text": "hello world", "sampling_params": greedy(4)}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["meta_info"]["prompt_tokens"], want);
+    let ids: Vec<u32> = v["output_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_u64().unwrap() as u32)
+        .collect();
+    // Decoded after the prompt's last tokens, so a leading word boundary
+    // keeps its space.
+    assert_eq!(
+        v["text"].as_str().unwrap().trim_start(),
+        tok.decode(&ids, true).unwrap()
+    );
+    let (s, v) = post(
+        &app,
+        "/v1/completions",
+        json!({"prompt": "hello world", "max_tokens": 3, "temperature": 0.0, "ignore_eos": true}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["usage"]["prompt_tokens"], want);
+
+    // Ergo's parsers are ergo or unset.
+    let st = ergo_state("ergo_bpe.model");
+    assert_eq!(st.tool_call_parser.as_deref(), Some("ergo"));
+    assert_eq!(st.reasoning_parser.as_deref(), Some("ergo"));
+    let err = check_ergo_parsers(Some("qwen3"), None).unwrap_err();
+    assert_eq!(
+        err,
+        "Ergo requires ergo parsers; got --reasoning-parser 'qwen3' and --tool-call-parser \
+         'ergo'. Leave both unset."
+    );
+
+    // --tool-call-parser ergo on another model never parses text.
+    let app = app_with(Some("ergo"));
+    let (s, v) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({"messages": [user], "tools": ergo_tools(), "max_tokens": 2}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        v["message"],
+        "Ergo tokenizer has no CONTROL pieces; completion only."
+    );
 }

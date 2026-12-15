@@ -80,7 +80,7 @@ fn images(files: &[&str]) -> Vec<(Vec<f32>, [usize; 3])> {
 fn dump_vl_reference() {
     for (name, cfg_json, files) in cases() {
         let dir = std::path::PathBuf::from(std::env::var("SGLANG_RS_REF_DIR").unwrap()).join(name);
-        let cfg = ModelConfig::from_json(cfg_json.clone()).unwrap();
+        let cfg = ModelConfig::from_value(cfg_json.clone()).unwrap();
         let w = Llama::random_weights(&cfg, SEED, &crate::test_device()).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), cfg_json.to_string()).unwrap();
@@ -145,7 +145,7 @@ fn runs<'a>(
 #[test]
 fn vision_language_models_match_transformers_on_pytorch() {
     for (name, cfg, files) in cases() {
-        let cfg = ModelConfig::from_json(cfg).unwrap();
+        let cfg = ModelConfig::from_value(cfg).unwrap();
         let m = Llama::random(&cfg, SEED, &crate::test_device()).unwrap();
         check_against_fixture(name, &m, &images(&files));
     }
@@ -263,7 +263,7 @@ fn check_against_fixture(name: &str, m: &Llama, imgs: &[(Vec<f32>, [usize; 3])])
 #[test]
 fn vision_language_models_load_either_weight_layout() {
     for (name, cfg_json, files) in cases() {
-        let cfg = ModelConfig::from_json(cfg_json.clone()).unwrap();
+        let cfg = ModelConfig::from_value(cfg_json.clone()).unwrap();
         let dev = crate::test_device();
         let w = Llama::random_weights(&cfg, SEED, &dev).unwrap();
         let renamed: HashMap<String, Tensor> = w
@@ -319,7 +319,7 @@ fn mrope_text_rows_are_plain_rope() {
     let text = json!({"num_hidden_layers": 2, "rms_norm_eps": 1e-6});
     v.as_object_mut().unwrap().remove("num_hidden_layers");
     v["text_config"] = text;
-    let cfg = ModelConfig::from_json(v).unwrap();
+    let cfg = ModelConfig::from_value(v).unwrap();
     assert_eq!(cfg.num_hidden_layers, 2);
     assert_eq!(cfg.mrope_section(), Some([2, 3, 3]));
     assert_eq!(cfg.layer_window(1), None);

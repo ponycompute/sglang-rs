@@ -499,6 +499,13 @@ impl Engine {
         if eos.is_empty() {
             eos = tokenizer.eos_token_ids();
         }
+        // Tokens the tokenizer says end generation too (SGLang's
+        // `additional_stop_token_ids`: Ergo's message-closing id).
+        for id in tokenizer.additional_stop_token_ids() {
+            if !eos.contains(&id) {
+                eos.push(id);
+            }
+        }
         let grammar = match cfg.grammar.take() {
             Some(mut g) => {
                 g.vocab_size = Some(mcfg.vocab_size.max(tokenizer.vocab_size()));

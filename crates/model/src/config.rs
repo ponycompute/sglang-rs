@@ -201,6 +201,33 @@ pub struct ModelConfig {
     #[serde(default)]
     pub quantization_config: Option<serde_json::Value>,
 
+    /// `model_type` (Ergo configs may name no architecture).
+    #[serde(default)]
+    pub model_type: Option<String>,
+    /// Ergo: every n-th layer is global (full attention, no rotary
+    /// embedding), the others local (default 4).
+    #[serde(default)]
+    pub global_attention_every_n_layers: Option<usize>,
+    /// Ergo: the local layers' sliding window, current token included
+    /// (default 512).
+    #[serde(default)]
+    pub local_attention_window: Option<usize>,
+    /// Ergo: the global layers' extra attention-score factor.
+    #[serde(default)]
+    pub global_attention_scale: Option<f64>,
+    /// Ergo MoE: layers before this one are dense (default 1).
+    #[serde(default)]
+    pub num_dense_blocks: Option<usize>,
+    /// Ergo MoE: the width of the dense layers' non-gated ReLU² MLP.
+    #[serde(default)]
+    pub first_dense_intermediate_size: Option<usize>,
+    /// Ergo MoE: the shared expert's width.
+    #[serde(default)]
+    pub shared_intermediate_size: Option<usize>,
+    /// Ergo MoE: the routed experts' weights are multiplied by this.
+    #[serde(default)]
+    pub moe_routed_scaling_factor: Option<f64>,
+
     /// Sequence classification and reward models: the number of scores.
     #[serde(default)]
     pub num_labels: Option<usize>,
@@ -380,6 +407,14 @@ impl Default for ModelConfig {
             swiglu_alpha: None,
             swiglu_limit: None,
             quantization_config: None,
+            model_type: None,
+            global_attention_every_n_layers: None,
+            local_attention_window: None,
+            global_attention_scale: None,
+            num_dense_blocks: None,
+            first_dense_intermediate_size: None,
+            shared_intermediate_size: None,
+            moe_routed_scaling_factor: None,
             num_labels: None,
             id2label: None,
             problem_type: None,
@@ -442,6 +477,12 @@ pub enum Family {
     /// Qwen2-VL and Qwen2.5-VL: the Qwen2 decoder with M-RoPE under a
     /// vision tower.
     Qwen2Vl,
+    /// Ergo (SGLang's `models/ergo.py`): sandwich norms whose residual adds
+    /// are per-channel sigmoid blends, fused `wqkv` with per-head q/k
+    /// norms, local (sliding, interleaved rotary) and global (no rotary)
+    /// layers, and MoE layers with sigmoid routing, ReLU² experts and an
+    /// RMSNorm on every expert's output.
+    Ergo,
 }
 
 /// How each layer arranges its norms around attention and the MLP.
@@ -487,6 +528,8 @@ pub enum Act {
     GeluTanh,
     /// `gelu`: the exact (erf) GeLU.
     GeluErf,
+    /// `relu2`: `relu(x)^2` (Ergo's non-gated MLPs and experts).
+    Relu2,
 }
 
 fn default_eps() -> f64 {
@@ -522,6 +565,7 @@ pub const SUPPORTED_ARCHITECTURES: &[&str] = &[
     "GptOssForCausalLM",
     "Qwen2VLForConditionalGeneration",
     "Qwen2_5_VLForConditionalGeneration",
+    "ErgoForCausalLM",
 ];
 
 /// The family of a causal-LM architecture name.
@@ -545,6 +589,7 @@ fn family_of(arch: &str) -> Option<Family> {
         "DeepseekV3ForCausalLM" => Family::DeepseekV3,
         "GptOssForCausalLM" => Family::GptOss,
         "Qwen2VLForConditionalGeneration" | "Qwen2_5_VLForConditionalGeneration" => Family::Qwen2Vl,
+        "ErgoForCausalLM" => Family::Ergo,
         _ => return None,
     })
 }
@@ -578,6 +623,9 @@ impl ModelConfig {
     /// architectures is an error naming them.
     pub fn try_family(&self) -> Result<Family, String> {
         if self.architectures.is_empty() {
+            if self.model_type.as_deref() == Some("ergo") {
+                return Ok(Family::Ergo);
+            }
             return Ok(Family::Llama);
         }
         self.architectures
@@ -610,7 +658,7 @@ impl ModelConfig {
     /// How q and k are normalized before the rotary embedding.
     pub fn qk_norm(&self) -> QkNorm {
         match self.family() {
-            Family::Qwen3 | Family::Qwen3Moe | Family::Gemma3 => QkNorm::RmsPerHead,
+            Family::Qwen3 | Family::Qwen3Moe | Family::Gemma3 | Family::Ergo => QkNorm::RmsPerHead,
             Family::Olmo2 => QkNorm::RmsFull,
             Family::Cohere if self.use_qk_norm == Some(true) => QkNorm::LayerPerHead,
             _ => QkNorm::None,
@@ -625,7 +673,7 @@ impl ModelConfig {
     /// The arrangement of norms, attention and MLP in a layer.
     pub fn block(&self) -> Block {
         match self.family() {
-            Family::Gemma2 | Family::Gemma3 => Block::Sandwich,
+            Family::Gemma2 | Family::Gemma3 | Family::Ergo => Block::Sandwich,
             Family::Olmo2 => Block::PostNorm,
             Family::Cohere | Family::Phi => Block::Parallel,
             _ => Block::PreNorm,
@@ -775,7 +823,8 @@ impl ModelConfig {
     /// halves of the head.
     pub fn rope_interleaved(&self) -> bool {
         match self.family() {
-            Family::Cohere | Family::DeepseekV2 => true,
+            // Ergo's `get_rope(..., is_neox_style=False)`.
+            Family::Cohere | Family::DeepseekV2 | Family::Ergo => true,
             Family::DeepseekV3 => self.rope_interleave != Some(false),
             _ => false,
         }
@@ -832,6 +881,12 @@ impl ModelConfig {
 
     /// The sliding window of layer `i`, if it has one.
     pub fn layer_window(&self, i: usize) -> Option<usize> {
+        if self.family() == Family::Ergo {
+            // SGLang's `sliding_window_size` is `local_attention_window - 1`
+            // keys before the current one.
+            return (!self.ergo_global_layer(i))
+                .then(|| self.local_attention_window.unwrap_or(512));
+        }
         let w = self.sliding_window?;
         if let Some(types) = &self.layer_types {
             return (types.get(i).map(String::as_str) == Some("sliding_attention")).then_some(w);
@@ -884,8 +939,32 @@ impl ModelConfig {
             }
             Family::DeepseekV2 | Family::DeepseekV3 => i >= self.first_k_dense_replace.unwrap_or(0),
             Family::GptOss => true,
+            Family::Ergo => i >= self.num_dense_blocks.unwrap_or(1),
             _ => false,
         }
+    }
+
+    /// Ergo: whether layer `i` is a global layer (full attention, no
+    /// rotary embedding).
+    pub fn ergo_global_layer(&self, i: usize) -> bool {
+        (i + 1) % self.global_attention_every_n_layers.unwrap_or(4).max(1) == 0
+    }
+
+    /// The attention score scale of layer `i` ([`attn_scale`](Self::attn_scale)
+    /// times Ergo's `global_attention_scale` on its global layers).
+    pub fn layer_attn_scale(&self, i: usize) -> f64 {
+        match self.global_attention_scale {
+            Some(g) if self.family() == Family::Ergo && self.ergo_global_layer(i) => {
+                self.attn_scale() * g
+            }
+            _ => self.attn_scale(),
+        }
+    }
+
+    /// Whether layer `i` turns q and k with the rotary embedding (not
+    /// Ergo's global layers).
+    pub fn layer_rope(&self, i: usize) -> bool {
+        !(self.family() == Family::Ergo && self.ergo_global_layer(i))
     }
 
     /// Attention score scale.
@@ -992,6 +1071,51 @@ impl ModelConfig {
             .collect()
     }
 
+    /// Parses a `config.json` (see [`ModelConfig::from_value`]).
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        Self::from_value(serde_json::from_str(text).map_err(|e| e.to_string())?)
+    }
+
+    /// Reads a parsed `config.json`, filling the keys an Ergo config leaves
+    /// out with `ErgoConfig`'s defaults (`configs/ergo.py`). A config with
+    /// a nested `text_config` (as newer `transformers` writes
+    /// vision-language models) also reads the text model's keys from it
+    /// where the top level lacks them.
+    pub fn from_value(mut v: serde_json::Value) -> Result<Self, String> {
+        if let Some(serde_json::Value::Object(text)) = v.get("text_config").cloned() {
+            if let Some(top) = v.as_object_mut() {
+                for (k, x) in text {
+                    top.entry(k).or_insert(x);
+                }
+            }
+        }
+        let ergo = match v.get("architectures").and_then(|a| a.as_array()) {
+            Some(a) if !a.is_empty() => a.iter().any(|x| x == "ErgoForCausalLM"),
+            _ => v.get("model_type").and_then(|t| t.as_str()) == Some("ergo"),
+        };
+        if let (true, Some(obj)) = (ergo, v.as_object_mut()) {
+            let defaults = serde_json::json!({
+                "vocab_size": 262144, "hidden_size": 2048, "num_hidden_layers": 16,
+                "num_attention_heads": 16, "num_key_value_heads": 16, "head_dim": 128,
+                "max_position_embeddings": 16384, "rope_theta": 1e6, "rms_norm_eps": 1e-12,
+                "global_attention_every_n_layers": 4, "local_attention_window": 512,
+                "intermediate_size": 5504, "num_experts": 0, "num_experts_per_tok": 8,
+                "num_dense_blocks": 1,
+            });
+            for (k, d) in defaults.as_object().unwrap() {
+                if obj.get(k).is_none_or(|x| x.is_null()) {
+                    obj.insert(k.clone(), d.clone());
+                }
+            }
+        }
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+
+    /// An Ergo model (`ErgoForCausalLM`).
+    pub fn is_ergo(&self) -> bool {
+        self.family() == Family::Ergo
+    }
+
     /// The architecture names `from_dir` accepts: the supported causal LMs
     /// and their sequence-classification and reward variants.
     pub fn is_supported(&self) -> bool {
@@ -1092,20 +1216,6 @@ impl ModelConfig {
             .map(|x| x as usize)
             .collect();
         (v.len() == 3).then(|| [v[0], v[1], v[2]])
-    }
-
-    /// Parses `config.json`. A config with a nested `text_config` (as newer
-    /// `transformers` writes vision-language models) also reads the text
-    /// model's keys from it where the top level lacks them.
-    pub fn from_json(mut v: serde_json::Value) -> Result<Self, String> {
-        if let Some(serde_json::Value::Object(text)) = v.get("text_config").cloned() {
-            if let Some(top) = v.as_object_mut() {
-                for (k, x) in text {
-                    top.entry(k).or_insert(x);
-                }
-            }
-        }
-        serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
     /// `eos_token_id` as a list (it may be a number or a list).

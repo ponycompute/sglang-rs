@@ -98,8 +98,9 @@ struct Args {
     #[arg(long)]
     context_length: Option<usize>,
     /// The model's tool-call markup: deepseekv3, deepseekv31, glm, hermes,
-    /// kimi_k2, llama3, mistral, pythonic, qwen (qwen25), qwen3_coder.
-    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(sglang_function_call::PARSER_NAMES))]
+    /// kimi_k2, llama3, mistral, pythonic, qwen (qwen25), qwen3_coder, and
+    /// ergo (parsed from token ids; the default for an Ergo model).
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(tool_call_parser_names()))]
     tool_call_parser: Option<String>,
     /// Splits chat output into reasoning_content and the answer: deepseek-r1,
     /// qwen3, glm45, kimi_k2, mistral, gemma4 and the other names SGLang
@@ -308,6 +309,14 @@ fn storage_dir(extra: Option<&str>) -> Result<PathBuf, String> {
     Ok("/tmp/hicache".into())
 }
 
+/// `--tool-call-parser` names: the text parsers, and `ergo`, which the Ergo
+/// chat path parses by token id.
+fn tool_call_parser_names() -> Vec<&'static str> {
+    let mut v = sglang_function_call::PARSER_NAMES.to_vec();
+    v.push("ergo");
+    v
+}
+
 fn main() -> Result<(), String> {
     let a = Args::parse();
     // Checked here so a bad --device fails before anything loads; each
@@ -334,6 +343,7 @@ fn main() -> Result<(), String> {
     let device_name = a.device.clone();
     let dummy = a.load_format == "dummy";
 
+    let mut ergo = false;
     let (tokenizer, model_cfg, model_name, template): (
         Arc<Tokenizer>,
         Option<ModelConfig>,
@@ -341,18 +351,28 @@ fn main() -> Result<(), String> {
         _,
     ) = match (&a.model_path, dummy) {
         (Some(dir), _) => {
-            let tok =
-                Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
+            let tok = Tokenizer::from_dir(dir).map_err(|e| e.to_string())?;
             let cfg_json =
                 std::fs::read_to_string(dir.join("config.json")).map_err(|e| e.to_string())?;
-            let cfg = ModelConfig::from_json(
-                serde_json::from_str(&cfg_json).map_err(|e| e.to_string())?,
-            )?;
+            let cfg = ModelConfig::from_json(&cfg_json)?;
+            // SGLang picks Ergo's chat encoding by the architecture.
+            ergo = cfg.is_ergo();
+            if ergo {
+                sglang_server::check_ergo_parsers(
+                    a.reasoning_parser.as_deref(),
+                    a.tool_call_parser.as_deref(),
+                )?;
+            }
             let name = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "model".into());
-            let t = load_chat_template(&a.chat_template, Some(dir))?;
+            // Ergo's chat prompts come from its own encoder, not a template.
+            let t = if ergo {
+                None
+            } else {
+                load_chat_template(&a.chat_template, Some(dir))?
+            };
             (Arc::new(tok), Some(cfg), name, t)
         }
         (None, true) => {
@@ -630,6 +650,10 @@ fn main() -> Result<(), String> {
         "hicache_write_policy": a.hicache_write_policy,
         "device": a.device,
     });
+    if ergo {
+        args_json["tool_call_parser"] = json!("ergo");
+        args_json["reasoning_parser"] = json!("ergo");
+    }
     args_json["dp_size"] = json!(a.dp_size);
     args_json["hicache_storage_backend"] = json!(a.hicache_storage_backend);
     args_json["hicache_storage_prefetch_policy"] = json!(a.hicache_storage_prefetch_policy);
@@ -788,6 +812,7 @@ fn main() -> Result<(), String> {
     )
     .with_tool_call_parser(a.tool_call_parser.clone())
     .with_reasoning_parser(a.reasoning_parser.clone())
+    .with_ergo(ergo)?
     .with_custom_logit_processor(a.enable_custom_logit_processor)
     .with_watermark(watermark)
     .with_metrics(metrics)

@@ -12,9 +12,14 @@
 //! ([`Format::parse`]). The parser diffs snapshots, so a format never keeps
 //! streaming state of its own; that is the main difference from SGLang,
 //! whose detectors each carry a hand-written incremental state machine.
+//!
+//! A few markups also frame the content text (channel headers, control
+//! tokens, text between and after the calls); their formats read the whole
+//! output instead ([`Format::parse_output`]) and return the content too.
 
 mod extra;
 mod formats;
+mod framed;
 pub mod json;
 mod pythonic;
 
@@ -96,6 +101,29 @@ pub enum Start {
     No,
 }
 
+/// How much of the output a [`Format::parse_output`] call sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// The output so far, while it streams: text that may still turn into
+    /// markup is held back.
+    Streaming,
+    /// The whole output, at the end of a stream.
+    StreamEnd,
+    /// The whole output, parsed in one go (SGLang's `detect_and_parse`,
+    /// which for some models reads the text differently from streaming).
+    Whole,
+}
+
+/// What a format that reads the whole output has seen: the content text
+/// and the calls.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Output {
+    /// The content so far. While streaming, successive outputs must extend
+    /// it (each is a prefix of the next).
+    pub content: String,
+    pub calls: Vec<Snap>,
+}
+
 /// One model's tool-call markup.
 pub trait Format: Send + Sync {
     /// Where the tool-call section starts in `text` (the output so far).
@@ -103,6 +131,18 @@ pub trait Format: Send + Sync {
     /// The calls in `section` (the text from the start on). `tools` gives
     /// argument types to formats whose arguments are not JSON.
     fn parse(&self, section: &str, tools: &[Tool]) -> Vec<Snap>;
+    /// The content and calls of the whole output `text`, for formats whose
+    /// markup frames the content too. `None` (the default) means the
+    /// content is the text before [`Format::find_start`] and the calls come
+    /// from [`Format::parse`]; such formats leave `parse` empty.
+    fn parse_output(&self, _text: &str, _tools: &[Tool], _seen: Seen) -> Option<Output> {
+        None
+    }
+    /// Whether calls to tools the request did not declare are kept (SGLang
+    /// drops them, except for the models whose detector surfaces them).
+    fn keeps_unknown_tools(&self) -> bool {
+        false
+    }
 }
 
 /// [`Start`] for formats that begin at any of `markers`.
@@ -178,6 +218,8 @@ pub struct ToolCallParser {
     emitted: usize,
     sent: Vec<Sent>,
     next_index: usize,
+    /// The content sent so far, for formats with [`Format::parse_output`].
+    content: String,
 }
 
 impl ToolCallParser {
@@ -190,6 +232,7 @@ impl ToolCallParser {
             emitted: 0,
             sent: Vec::new(),
             next_index: 0,
+            content: String::new(),
         }
     }
 
@@ -199,12 +242,18 @@ impl ToolCallParser {
     }
 
     fn known(&self, name: &str) -> bool {
-        self.tools.iter().any(|t| t.name == name)
+        self.format.keeps_unknown_tools() || self.tools.iter().any(|t| t.name == name)
     }
 
     /// Feeds new output text.
     pub fn push(&mut self, new_text: &str) -> Delta {
         self.text.push_str(new_text);
+        if let Some(o) = self
+            .format
+            .parse_output(&self.text, &self.tools, Seen::Streaming)
+        {
+            return self.apply_output(o);
+        }
         let mut out = Delta::default();
         if self.section.is_none() {
             let upto = match self.format.find_start(&self.text) {
@@ -224,6 +273,23 @@ impl ToolCallParser {
             return out;
         };
         let snaps = self.format.parse(&self.text[sec..], &self.tools);
+        self.send_calls(&snaps, &mut out);
+        out
+    }
+
+    /// The new content and call deltas of a whole-output parse.
+    fn apply_output(&mut self, o: Output) -> Delta {
+        let mut out = Delta::default();
+        if o.content.len() > self.content.len() && o.content.starts_with(&self.content) {
+            out.normal_text = o.content[self.content.len()..].to_string();
+            self.content = o.content;
+        }
+        self.send_calls(&o.calls, &mut out);
+        out
+    }
+
+    /// Adds the deltas of `snaps` (the calls seen so far) to `out`.
+    fn send_calls(&mut self, snaps: &[Snap], out: &mut Delta) {
         for (i, snap) in snaps.iter().enumerate() {
             if i == self.sent.len() {
                 self.sent.push(Sent::default());
@@ -256,11 +322,16 @@ impl ToolCallParser {
                 });
             }
         }
-        out
     }
 
     /// Ends the stream: text held back as a possible marker is content.
     pub fn finish(&mut self) -> Delta {
+        if let Some(o) = self
+            .format
+            .parse_output(&self.text, &self.tools, Seen::StreamEnd)
+        {
+            return self.apply_output(o);
+        }
         let mut out = Delta::default();
         if self.section.is_none() && self.emitted < self.text.len() {
             out.normal_text = self.text[self.emitted..].to_string();
@@ -271,21 +342,37 @@ impl ToolCallParser {
 }
 
 /// Parses a whole output: the content before the first call (trimmed, as
-/// SGLang does, when there are calls) and the complete calls to declared
-/// tools. An output with a marker but no complete call keeps only the text
+/// SGLang does, when there are calls; the whole content for formats with
+/// [`Format::parse_output`]) and the complete calls to declared tools. An output with a marker but no complete call keeps only the text
 /// before the marker, as in SGLang.
 pub fn parse_complete(format: &dyn Format, tools: &[Tool], text: &str) -> (String, Vec<ToolCall>) {
     let pos = match format.find_start(text) {
         Start::At(p) => p,
         _ => return (text.to_string(), Vec::new()),
     };
+    let known = |name: &str| format.keeps_unknown_tools() || tools.iter().any(|t| t.name == name);
+    if let Some(o) = format.parse_output(text, tools, Seen::Whole) {
+        let calls = o
+            .calls
+            .into_iter()
+            .filter(|s| s.complete)
+            .filter_map(|s| {
+                let name = s.name?;
+                known(&name).then_some(ToolCall {
+                    name,
+                    arguments: s.args,
+                })
+            })
+            .collect();
+        return (o.content.trim().to_string(), calls);
+    }
     let calls: Vec<ToolCall> = format
         .parse(&text[pos..], tools)
         .into_iter()
         .filter(|s| s.complete)
         .filter_map(|s| {
             let name = s.name?;
-            tools.iter().any(|t| t.name == name).then_some(ToolCall {
+            known(&name).then_some(ToolCall {
                 name,
                 arguments: s.args,
             })

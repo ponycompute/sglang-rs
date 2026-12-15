@@ -9,6 +9,7 @@ use crate::{find_leading, find_markers, Format, Snap, Start, Tool};
 /// The `--tool-call-parser` names this port knows (a subset of SGLang's).
 pub const PARSER_NAMES: &[&str] = &[
     "apertus2509",
+    "beam",
     "cohere_command4",
     "deepseekv3",
     "deepseekv31",
@@ -27,6 +28,8 @@ pub const PARSER_NAMES: &[&str] = &[
     "granite_toolcall_parser",
     "hermes",
     "hunyuan",
+    "inkling",
+    "inkling2",
     "interns1",
     "iquest_q1",
     "k2_horizon",
@@ -40,6 +43,7 @@ pub const PARSER_NAMES: &[&str] = &[
     "minimax-m2",
     "minimax-m3",
     "mistral",
+    "muse",
     "nanbeige",
     "poolside_v1",
     "pythonic",
@@ -77,7 +81,10 @@ pub fn format_by_name(name: &str) -> Option<Box<dyn Format>> {
         "mimo" => Box::new(MiMo),
         "pythonic" => Box::new(Pythonic),
         "json_array" => Box::new(JsonArray),
-        other => return crate::extra::extra_format(other),
+        other => {
+            return crate::extra::extra_format(other)
+                .or_else(|| crate::framed::framed_format(other))
+        }
     })
 }
 

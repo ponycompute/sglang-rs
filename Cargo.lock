@@ -1950,6 +1950,8 @@ version = "0.1.0"
 name = "sglang-reasoning"
 version = "0.1.0"
 dependencies = [
+ "regex",
+ "regex-automata",
  "serde_json",
 ]
 

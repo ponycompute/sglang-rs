@@ -53,8 +53,10 @@ def chunks(text, step):
 def streamed(name, pieces):
     p = parser(name)
     normal, calls = "", {}
-    for ch in pieces:
-        n, items = p.parse_stream_chunk(ch)
+    # SGLang's serving code ends every stream with parse_stream_end, so the
+    # harness does too.
+    for ch in [*pieces, None]:
+        n, items = p.parse_stream_chunk(ch) if ch is not None else p.parse_stream_end()
         normal += n or ""
         for it in items:
             c = calls.setdefault(it.tool_index, {"name": "", "arguments": ""})

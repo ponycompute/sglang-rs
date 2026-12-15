@@ -13,8 +13,15 @@
 
 use serde_json::{Map, Value};
 
+mod apertus;
+mod inkling;
+mod kimi_k3;
+mod muse;
+mod template;
 #[cfg(test)]
 mod tests;
+
+pub use template::ResponseTemplate;
 
 /// Text split into reasoning and answer.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -119,6 +126,22 @@ pub enum Kind {
     /// number of times, and a stray `[/THINK]` is dropped; markers inside a
     /// `[TOOL_CALLS]` JSON payload are argument text.
     Mistral,
+    /// K2 Horizon: the common detector, with markers chosen by the
+    /// request's `reasoning_effort` (see [`Spec::for_effort`]).
+    K2Horizon,
+    /// Apertus 2509: `<|inner_prefix|>` blocks open and close anywhere, and a
+    /// `<|tools_prefix|>[ … <|tools_suffix|>` call inside one is answer text.
+    Apertus,
+    /// Kimi K3: XTML channels; the answer is unwrapped from its `response`
+    /// and `message` markers and a `tools` channel passes through.
+    KimiK3,
+    /// Inkling: typed content blocks, each opened by a control token.
+    Inkling,
+    /// Muse Glimmer: recipient channels (`to=self` is the reasoning).
+    Muse,
+    /// A `response_template` grammar (Beam's built-in one, or one given to
+    /// [`ReasoningParser::with_response_template`]).
+    ResponseTemplate,
 }
 
 /// One reasoning format.
@@ -165,8 +188,19 @@ const QWEN3: Spec = Spec {
     ..THINK
 };
 
+/// SGLang's `K2V3Detector`: the template opens the block, so the parser is
+/// always forced; the markers follow `reasoning_effort` (`high` by default).
+const K2_HORIZON: Spec = Spec {
+    tool_start: Some("<ifm|tool_call"),
+    force: Force::Always,
+    kind: Kind::K2Horizon,
+    ..base("<ifm|think>", "</ifm|think>")
+};
+
 /// The reasoning parser names (`--reasoning-parser`) this port knows.
 pub const REASONING_PARSER_NAMES: &[&str] = &[
+    "apertus2509",
+    "beam",
     "cohere_command4",
     "deepseek-r1",
     "deepseek-v3",
@@ -183,15 +217,19 @@ pub const REASONING_PARSER_NAMES: &[&str] = &[
     "granite_thinking_parser",
     "hunyuan",
     "interns1",
+    "inkling",
     "iquest_q1",
+    "k2_horizon",
     "kimi",
     "kimi_k2",
+    "kimi_k3",
     "ling3",
     "mimo",
     "minimax",
     "minimax-append-think",
     "minimax-m3",
     "mistral",
+    "muse",
     "nanbeige",
     "nemotron_3",
     "poolside_v1",
@@ -310,12 +348,52 @@ pub fn spec(name: &str) -> Option<Spec> {
             kind: Kind::Cohere,
             ..base("<|START_THINKING|>", "<|END_THINKING|>")
         },
+        "k2_horizon" => K2_HORIZON,
+        "apertus2509" => Spec {
+            force: Force::Never,
+            kind: Kind::Apertus,
+            ..base("<|inner_prefix|>", "<|inner_suffix|>")
+        },
+        "kimi_k3" => Spec {
+            tool_start: Some(kimi_k3::TOOLS_OPEN),
+            default: Toggle("thinking"),
+            kind: Kind::KimiK3,
+            ..base(kimi_k3::THINK_OPEN, kimi_k3::THINK_CLOSE)
+        },
+        "inkling" => Spec {
+            force: Force::Never,
+            kind: Kind::Inkling,
+            ..base(inkling::CONTENT_THINKING, inkling::END_MESSAGE)
+        },
+        "muse" => Spec {
+            force: Force::Never,
+            kind: Kind::Muse,
+            ..base(muse::REASONING_START, muse::EOM)
+        },
+        "beam" => template::BEAM_SPEC,
         _ => return None,
     };
     Some(s)
 }
 
 impl Spec {
+    /// The format for a request's `reasoning_effort`: K2 Horizon has one
+    /// marker pair per level (an unsupported level gets the `medium` pair, as
+    /// the template's fallback does); other formats are unchanged. SGLang
+    /// reads `chat_template_kwargs.reasoning_effort` first, then the request's
+    /// `reasoning_effort`.
+    pub fn for_effort(self, effort: Option<&str>) -> Spec {
+        if self.kind != Kind::K2Horizon {
+            return self;
+        }
+        let (start, end) = match effort {
+            None | Some("high") => ("<ifm|think>", "</ifm|think>"),
+            Some("low") => ("<ifm|think_faster>", "</ifm|think_faster>"),
+            Some(_) => ("<ifm|think_fast>", "</ifm|think_fast>"),
+        };
+        Spec { start, end, ..self }
+    }
+
     /// Whether a request thinks by the model's default mode, given its
     /// `chat_template_kwargs` and `reasoning_effort` (SGLang's
     /// `_get_reasoning_from_request` when the template gives no toggle).
@@ -446,6 +524,11 @@ pub struct ReasoningParser {
     saw_text_end: bool,
     action_mode: bool,
     mistral: MistralState,
+    apertus: apertus::State,
+    k3: kimi_k3::State,
+    inkling: inkling::State,
+    muse: muse::State,
+    template: Option<Box<template::State>>,
 }
 
 /// Where a Mistral parser is in a `[TOOL_CALLS]` call (SGLang's
@@ -507,6 +590,11 @@ impl ReasoningParser {
             saw_text_end: false,
             action_mode: false,
             mistral: MistralState::default(),
+            apertus: Default::default(),
+            k3: Default::default(),
+            inkling: Default::default(),
+            muse: Default::default(),
+            template: template::State::for_spec(&spec),
         }
     }
 
@@ -518,6 +606,9 @@ impl ReasoningParser {
     pub fn in_reasoning(&self) -> bool {
         match self.spec.kind {
             Kind::Cohere => !self.reasoning_done,
+            Kind::Inkling => self.inkling_in_reasoning(),
+            Kind::Muse => self.muse_in_reasoning(),
+            Kind::ResponseTemplate => self.template_in_reasoning(),
             _ => self.in_reasoning,
         }
     }
@@ -597,7 +688,15 @@ impl ReasoningParser {
                 let r = self.mistral_split(text, false);
                 self.swap_if_empty(r)
             }
-            Kind::Base | Kind::Prefilled => {
+            Kind::Apertus => {
+                let r = self.apertus_complete(text);
+                self.swap_if_empty(r)
+            }
+            Kind::KimiK3 => self.kimi_k3_complete(text),
+            Kind::Inkling => self.inkling_complete(text),
+            Kind::Muse => self.muse_complete(text),
+            Kind::ResponseTemplate => self.template_complete(text),
+            Kind::Base | Kind::Prefilled | Kind::K2Horizon => {
                 let r = if self.spec.kind == Kind::Prefilled && !self.in_reasoning {
                     Parsed::normal(text)
                 } else {
@@ -699,6 +798,11 @@ impl ReasoningParser {
                 r
             }
             Kind::Cohere => self.cohere_push(chunk),
+            Kind::Apertus => self.apertus_push(chunk),
+            Kind::KimiK3 => self.kimi_k3_push(chunk),
+            Kind::Inkling => self.inkling_push(chunk),
+            Kind::Muse => self.muse_push(chunk),
+            Kind::ResponseTemplate => self.template_push(chunk),
             _ => self.push_tracked(chunk),
         }
     }
@@ -1003,6 +1107,10 @@ impl ReasoningParser {
                 self.buffer.insert_str(0, &pending);
                 self.base_finish()
             }
+            Kind::KimiK3 => self.kimi_k3_finish(),
+            Kind::Inkling => self.inkling_finish(),
+            Kind::Muse => self.muse_finish(),
+            Kind::ResponseTemplate => self.template_finish(),
             _ => self.base_finish(),
         }
     }

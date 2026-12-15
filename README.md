@@ -49,6 +49,11 @@ crate uses `tokenizers` and `minijinja`. The grammar crate uses
 [docs/FEATURES.md](docs/FEATURES.md) lists SGLang's features and where each
 one stands here.
 
+The tool-call and reasoning parsers are also checked against SGLang's own
+Python parsers on the same inputs, whole and streamed; see
+[parity/README.md](parity/README.md) for what is compared, the tolerances
+and the differences that remain.
+
 ## Design
 
 See [docs/design.md](docs/design.md) for how the Python structures map to Rust

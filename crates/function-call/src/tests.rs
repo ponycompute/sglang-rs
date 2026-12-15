@@ -591,6 +591,153 @@ fn qwen3_coder_aliases_and_zyphra() {
     check("zyphra_xml", &text, "Ok", &[("get_weather", weather())]);
 }
 
+/// One Beam call: its opener and parameter tags (`(key, value)`).
+fn beam_call(name: &str, params: &[(&str, &str)]) -> String {
+    let tags: Vec<String> = params
+        .iter()
+        .map(|(k, v)| format!("<rfl:parameter name=\"{k}\">\n{v}\n</rfl:parameter>"))
+        .collect();
+    format!(
+        " to={name}<|channel|>analysis <|constrain|>xml<|message|>{}",
+        tags.join("\n")
+    )
+}
+
+#[test]
+fn beam_response_template() {
+    // Reasoning, then two calls; a string value may hold markup, even the
+    // closing tag (only a newline before it ends the value).
+    let text = format!(
+        "<|channel|>analysis<|message|>Let me check.<|end|><|start|>assistant{}<|end|><|start|>assistant{}<|call|>",
+        beam_call(
+            "get_weather",
+            &[("city", "Paris"), ("days", "3"), ("tags", "[\"a\", {\"b\": [1, 2]}]")]
+        ),
+        beam_call("search", &[("q", "a <b>\"x\"</b> </rfl:parameter>")]),
+    );
+    check(
+        "beam",
+        &text,
+        "<|channel|>analysis<|message|>Let me check.<|end|><|start|>assistant",
+        &[
+            (
+                "get_weather",
+                json!({"city": "Paris", "days": 3, "tags": ["a", {"b": [1, 2]}]}),
+            ),
+            ("search", json!({"q": "a <b>\"x\"</b> </rfl:parameter>"})),
+        ],
+    );
+    // A call to an unknown tool is dropped; a tag without its closing tag
+    // ends at the next one; values are cast by the schema; the answer after
+    // the calls is content.
+    let text = format!(
+        "Hi{}<|end|><|start|>assistant to=get_weather<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name=\"metric\">\ntrue\n<rfl:parameter name=\"days\">\n4.0\n</rfl:parameter><|call|><|start|>assistant<|channel|>final<|message|>Done.<|return|>",
+        beam_call("rm", &[("path", "/")]),
+    );
+    check(
+        "beam",
+        &text,
+        "Hi<|start|>assistant<|channel|>final<|message|>Done.<|return|>",
+        &[("get_weather", json!({"metric": true, "days": 4}))],
+    );
+    // An output that stops after `<|end|>` still closes its call.
+    let text = format!("Calling.{}<|end|>", beam_call("search", &[("q", "42")]));
+    check("beam", &text, "Calling.", &[("search", json!({"q": "42"}))]);
+    // Casts as Python's `int`, `float` and `json.loads`; string arguments
+    // keep their spaces, and text that does not cast stays text.
+    let text = format!(
+        "{}<|call|>",
+        beam_call(
+            "get_weather",
+            &[
+                ("city", "  Paris "),
+                ("days", "+7"),
+                ("metric", "0"),
+                ("tags", "not json")
+            ]
+        )
+    );
+    check(
+        "beam",
+        &text,
+        "",
+        &[(
+            "get_weather",
+            json!({"city": "  Paris ", "days": 7, "metric": false, "tags": "not json"}),
+        )],
+    );
+    let plain = "Use the to= syntax, to=me later.";
+    check("beam", plain, plain, &[]);
+}
+
+#[test]
+fn muse_channels() {
+    let text = "to=self<|message|>I should look this up.<|eom|>\n<|start|>assistant to=functions.get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n<atem:invoke name=\"search\">\n<atem:parameter name=\"q\">a <b>\"x\"</b> {\"k\": [1]}</atem:parameter>\n</atem:invoke>\n<atem:invoke name=\"rm_rf\"><atem:parameter name=\"p\">/</atem:parameter></atem:invoke>\n<atem:invoke name=\"get_weather\"><atem:parameter name=\"tags\">[\"a\", {\"b\": null}]</atem:parameter><atem:parameter name=\"metric\">true</atem:parameter></atem:invoke>\n</atem:function_calls><|eom|>";
+    check(
+        "muse",
+        text,
+        "I should look this up.",
+        &[
+            ("get_weather", weather()),
+            ("search", json!({"q": "a <b>\"x\"</b> {\"k\": [1]}"})),
+            (
+                "get_weather",
+                json!({"tags": ["a", {"b": null}], "metric": true}),
+            ),
+        ],
+    );
+    // Prose and commentary are content; a namespaced name is resolved; a
+    // value that is JSON is sent as JSON.
+    let text = "Sure.<|eom|><|start|>assistant to=commentary<|message|> Checking now.<|eom|><|start|>assistant to=functions.search<|message|><atem:function_calls><atem:invoke name=\"functions.search\"><atem:parameter name=\"q\">{\"a\": [1, {\"b\": \"<x>\"}]}</atem:parameter></atem:invoke></atem:function_calls><|eom|>";
+    check(
+        "muse",
+        text,
+        "Sure. Checking now.",
+        &[("search", json!({"q": {"a": [1, {"b": "<x>"}]}}))],
+    );
+    // A header without a recipient is the answer's.
+    let text = "<|start|>assistant<|message|>Hi.<|eom|><|start|>assistant to=search<|message|><atem:invoke name=\"search\"><atem:parameter name=\"q\">\"quoted\"</atem:parameter></atem:invoke><|eom|>";
+    check("muse", text, "Hi.", &[("search", json!({"q": "quoted"}))]);
+    check("muse", "The weather is fine.", "The weather is fine.", &[]);
+}
+
+#[test]
+fn inkling_control_tokens() {
+    let text = "Let me check.<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\": \"get_weather\", \"args\": {\"city\": \"Paris\", \"days\": 3}}<|end_message|><|message_model|>search<|content_invoke_tool_json|>{\"name\":\"search\",\"args\":{\"q\":\"a <|end|> \\\"b\\\" {x}\"}}<|end_message|><|message_model|>rm_rf<|content_invoke_tool_json|>{\"name\":\"rm_rf\",\"args\":{}}<|end_message|>";
+    // Inkling sends calls to undeclared tools too.
+    for name in ["inkling", "inkling2"] {
+        check(
+            name,
+            text,
+            "Let me check.",
+            &[
+                ("get_weather", weather()),
+                ("search", json!({"q": "a <|end|> \"b\" {x}"})),
+                ("rm_rf", json!({})),
+            ],
+        );
+    }
+    // A raw-text call has no name; control tokens leave the content.
+    let text = "<|message_model|><|content_text|>Hello there.<|end_message|><|message_model|><|content_invoke_tool_text|>look up the weather<|end_message|>";
+    check(
+        "inkling",
+        text,
+        "Hello there.",
+        &[("", json!({"text": "look up the weather"}))],
+    );
+    // Text after a call is content.
+    let text = "Plan:<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\": \"get_weather\", \"args\": {\"tags\": [\"a\", {\"b\": [1, 2]}]}}<|end_message|> after";
+    check(
+        "inkling2",
+        text,
+        "Plan: after",
+        &[("get_weather", json!({"tags": ["a", {"b": [1, 2]}]}))],
+    );
+    // A payload with a stray control token is recovered.
+    let text = "<|message_model|>search<|content_invoke_tool_json|>{\"name\": \"search\",<|content_text|> \"args\": {\"q\": \"x\"}}<|end_message|>";
+    check("inkling", text, "", &[("search", json!({"q": "x"}))]);
+}
+
 #[test]
 fn every_listed_parser_has_a_format() {
     for name in PARSER_NAMES {

@@ -7,7 +7,7 @@ are in `expected/`; the Rust tests read them, so `cargo test` needs no Python.
 | Area | SGLang code | Rust test | Inputs |
 |---|---|---|---|
 | Tool-call parsers | `FunctionCallParser` | `crates/function-call/tests/parity.rs` | every input of the crate's unit tests, plus a plain-text reply per parser |
-| Reasoning parsers | `ReasoningParser` | `crates/reasoning/tests/parity.rs` | inputs built from each detector's own markers, plus format-specific ones (`EXTRA` in `reasoning.py`) |
+| Reasoning parsers | `ReasoningParser` | `crates/reasoning/tests/parity.rs` | inputs built from each detector's own markers, plus format-specific ones (`EXTRA` in `reasoning.py`), each K2 Horizon effort level and two sample `response_template`s (`OPTIONS`) |
 
 Each input is parsed four ways: whole (`parse_non_stream` / `parse_complete`)
 and streamed in chunks of 1, 3 and 7 characters. A special token is never
@@ -27,11 +27,18 @@ expected results, so both sides see exactly the same pieces.
 
 `known_differences.json` lists every input where the two disagree, with the
 reason. The tests fail on any difference not listed there, and also on a
-listed one that has started to match, so the list stays true. Each listed
-case is SGLang being inconsistent with itself (whole and streamed results
-differ, or a docstring says one thing and the code does another); sglang-rs
-follows the consistent behavior. `reasoning_not_ported` lists SGLang
-reasoning parsers that sglang-rs does not have.
+listed one that has started to match, so the list stays true. Most listed
+cases are SGLang being inconsistent with itself (its whole and streamed
+results differ, or a streamed result depends on where the chunks split);
+sglang-rs follows the behavior that does not depend on chunking. The rest
+are inputs where SGLang drops or mangles a call (a GLM call with the name on
+its own line, a Hermes argument string containing `</tool_call>`, spaces
+around a MiniMax-M3 value) and sglang-rs keeps it. `reasoning_not_ported`
+lists SGLang reasoning parsers that sglang-rs does not have.
+
+Streamed runs end the way SGLang's serving code ends a stream: the harness
+calls `parse_stream_end` for tool calls and `parse_stream_end` / `finish`
+for reasoning, and the Rust tests call `finish`.
 
 ## What is not compared
 

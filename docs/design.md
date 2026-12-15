@@ -780,7 +780,20 @@ needs on top: Step5 and GigaChat 4 never reopen a prefilled block, Qwen4
 treats only `</think>` as markup, MiniMax-M3 drops a stray leading end
 marker, Granite trims the newlines before the answer, Cohere unwraps its
 `<|START_TEXT|>` block and passes `<|START_ACTION|>` through to the
-tool-call parser. The streaming code follows the base class line by line:
+tool-call parser. The channel formats have their own modules with their
+own streaming state: Apertus (`<|inner_prefix|>` blocks with tool calls
+inside), Kimi K3 (XTML `think`/`response`/`tools` channels, with the
+skipped-think replay), Inkling (typed content blocks) and Muse
+(`to=self`/`to=user` recipient channels). K2 Horizon picks its markers by
+`reasoning_effort` (`Spec::for_effort`). `response_template` grammars
+(`template.rs`, also Beam's built-in one) port the HuggingFace
+`ResponseParser`'s region scan; the `regex` module's partial matching,
+which holds back a delimiter that may still be growing, is an anchored
+`regex-automata` DFA with every match kept, walked until it dies. Only the
+reasoning split is ported, not region values (tool calls are parsed by the
+tool-call parser), and patterns use Rust regex syntax, so look-around is
+refused. `gpt-oss` (Harmony) is not ported. The streaming code follows the
+base class line by line:
 a chunk that could still become a marker is held, the start marker is
 stripped once, the reasoning tail that could be the start of the end or
 tool marker is held back, and `finish` flushes what is left (as the answer

@@ -336,3 +336,253 @@ fn partial_tail_respects_char_boundaries() {
     assert_eq!(partial_tail("x◁/thi", "◁/think▷"), "◁/thi".len());
     assert_eq!(partial_tail("ab", ""), 0);
 }
+
+/// Streams `text` one character at a time.
+fn by_char(p: &mut ReasoningParser, text: &str) -> Parsed {
+    let mut out = Parsed::default();
+    let mut buf = [0u8; 4];
+    for c in text.chars() {
+        out.extend(p.push(c.encode_utf8(&mut buf)));
+    }
+    out.extend(p.finish());
+    out
+}
+
+#[test]
+fn k2_horizon_markers_follow_the_reasoning_effort() {
+    let s = spec("k2_horizon").unwrap();
+    assert!(s.starts_inside(false));
+    assert_eq!(s.for_effort(None).end, "</ifm|think>");
+    assert_eq!(s.for_effort(Some("low")).end, "</ifm|think_faster>");
+    // An unsupported level gets the medium pair, as the template does.
+    assert_eq!(s.for_effort(Some("max")).end, "</ifm|think_fast>");
+    assert_eq!(
+        spec("qwen3").unwrap().for_effort(Some("low")).end,
+        "</think>"
+    );
+    let mut p = ReasoningParser::from_spec(s.for_effort(Some("low")), true, true, None);
+    assert_eq!(
+        p.parse_complete("r</ifm|think>x</ifm|think_faster>a"),
+        Parsed::both("r</ifm|think>x", "a")
+    );
+    // The tool-call prefix covers both the singular and plural tags.
+    assert_eq!(
+        one_shot("k2_horizon", true, "plan<ifm|tool_calls>[]"),
+        Parsed::both("plan", "<ifm|tool_calls>[]")
+    );
+}
+
+#[test]
+fn apertus_blocks_reopen_and_tool_calls_inside_them_are_answer_text() {
+    let text = "Hi<|inner_prefix|>plan<|tools_prefix|>[{\"f\": {}}]<|tools_suffix|>more\
+                <|inner_suffix|>a<|inner_prefix|>r2<|inner_suffix|>b";
+    let want = Parsed::both(
+        "planmorer2",
+        "Hi<|tools_prefix|>[{\"f\": {}}]<|tools_suffix|>ab",
+    );
+    // The request never opens the block.
+    assert_eq!(one_shot("apertus2509", true, text), want);
+    for stream in [true, false] {
+        let mut p = ReasoningParser::new("apertus2509", true, stream, None).unwrap();
+        assert_eq!(by_char(&mut p, text), want, "stream {stream}");
+    }
+    assert_eq!(
+        one_shot(
+            "apertus2509",
+            false,
+            "<|inner_prefix|>cut <|tools_prefix|>[1"
+        ),
+        Parsed::both("cut ", "<|tools_prefix|>[1")
+    );
+}
+
+#[test]
+fn kimi_k3_unwraps_the_response_channel() {
+    let k3 = "<|open|>think<|sep|>r<|close|>think<|sep|><|open|>response<|sep|>a\
+              <|close|>response<|sep|><|close|>message<|sep|>";
+    assert_eq!(one_shot("kimi_k3", false, k3), Parsed::both("r", "a"));
+    let mut p = ReasoningParser::new("kimi_k3", false, true, None).unwrap();
+    assert_eq!(by_char(&mut p, k3), Parsed::both("r", "a"));
+    // The prompt may open the think channel.
+    assert_eq!(
+        one_shot("kimi_k3", true, "r<|close|>think<|sep|>a"),
+        Parsed::both("r", "a")
+    );
+    // A tools channel ends the reasoning and passes through raw.
+    let tools = "r<|open|>tools<|sep|><|open|>call<|sep|>{}<|close|>tools<|sep|>";
+    let want = Parsed::both(
+        "r",
+        "<|open|>tools<|sep|><|open|>call<|sep|>{}<|close|>tools<|sep|>",
+    );
+    assert_eq!(one_shot("kimi_k3", true, tools), want);
+    let mut p = ReasoningParser::new("kimi_k3", true, true, None).unwrap();
+    assert_eq!(by_char(&mut p, tools), want);
+    // A bare response close shows the think channel was skipped: the
+    // streamed "reasoning" is replayed as the answer.
+    let skipped = "answer<|close|>response<|sep|><|close|>message<|sep|>";
+    assert_eq!(one_shot("kimi_k3", true, skipped), Parsed::normal("answer"));
+    let mut p = ReasoningParser::new("kimi_k3", true, true, None).unwrap();
+    assert_eq!(p.push("answer"), Parsed::reasoning("answer"));
+    assert_eq!(p.push("<|close|>response<|sep|>"), Parsed::normal("answer"));
+    // Cut off inside a marker: the partial marker is dropped.
+    assert_eq!(
+        one_shot("kimi_k3", true, "r<|close|>"),
+        Parsed::reasoning("r")
+    );
+    assert!(spec("kimi_k3").unwrap().request_thinks(&Map::new(), None));
+}
+
+#[test]
+fn inkling_routes_typed_blocks() {
+    let text = "<|message_model|><|content_thinking|>r<|end_message|>\
+                <|message_model|><|content_text|>a <|message_model|> b<|end_message|>\
+                <|message_model|><|content_invoke_tool_json|>{}<|end_message|>\
+                <|content_model_end_sampling|>";
+    let want = Parsed::both(
+        "r",
+        "a <|message_model|> b<|message_model|><|content_invoke_tool_json|>{}<|end_message|>",
+    );
+    for requested in [true, false] {
+        assert_eq!(one_shot("inkling", requested, text), want);
+    }
+    for stream in [true, false] {
+        let mut p = ReasoningParser::new("inkling", false, stream, None).unwrap();
+        assert_eq!(by_char(&mut p, text), want, "stream {stream}");
+    }
+    // Text with no control token is the answer; a cut-off thinking block
+    // is reasoning.
+    assert_eq!(one_shot("inkling", true, "plain"), Parsed::normal("plain"));
+    let mut p = ReasoningParser::new("inkling", false, false, None).unwrap();
+    assert_eq!(
+        by_char(&mut p, "<|content_thinking|>cut"),
+        Parsed::reasoning("cut")
+    );
+}
+
+#[test]
+fn muse_reads_recipient_channels() {
+    let text = " to=self<|message|>a<|eom|><|start|>assistant to=self<|message|>b<|eom|>\
+                <|start|>assistant to=user<|message|>c<|eot|>";
+    let want = Parsed::both("a\nb", "c");
+    assert_eq!(one_shot("muse", false, text), want);
+    for stream in [true, false] {
+        let mut p = ReasoningParser::new("muse", false, stream, None).unwrap();
+        assert_eq!(by_char(&mut p, text), want, "stream {stream}");
+    }
+    // A tool channel keeps its framing; unframed prose is the answer.
+    let call = " to=self<|message|>p<|eom|><|start|>assistant to=functions.f<|message|>\
+                <atem:function_calls></atem:function_calls><|eom|>";
+    assert_eq!(
+        one_shot("muse", false, call),
+        Parsed::both(
+            "p",
+            "<|start|>assistant to=functions.f<|message|><atem:function_calls></atem:function_calls><|eom|>"
+        )
+    );
+    assert_eq!(one_shot("muse", false, "Hello"), Parsed::normal("Hello"));
+    // With a tool-call parser downstream, answer channels keep framing too
+    // when the output holds a call.
+    let both = " to=user<|message|>x<|eot|><|start|>assistant to=functions.f<|message|>\
+                <atem:invoke name=\"f\"></atem:invoke><|eom|>";
+    let mut p = ReasoningParser::new("muse", false, true, None)
+        .unwrap()
+        .with_tool_call_parser(true);
+    assert!(p
+        .parse_complete(both)
+        .normal
+        .starts_with(" to=user<|message|>x<|eot|>"));
+    // Constrained output: commentary is reasoning.
+    let mut p = ReasoningParser::new("muse", false, true, None)
+        .unwrap()
+        .with_commentary_as_reasoning(true);
+    assert_eq!(
+        p.parse_complete(
+            " to=commentary<|message|>u<|eom|><|start|>assistant to=user<|message|>d<|eot|>"
+        ),
+        Parsed::both("u", "d")
+    );
+}
+
+#[test]
+fn beam_uses_its_response_template() {
+    let text = "<|channel|>analysis<|message|>r<|end|><|start|>assistant\
+                <|channel|>final<|message|>a<|return|>";
+    assert_eq!(one_shot("beam", false, text), Parsed::both("r", "a"));
+    let mut p = ReasoningParser::new("beam", false, true, None).unwrap();
+    assert_eq!(by_char(&mut p, text), Parsed::both("r", "a"));
+    // A tool call region goes back verbatim, delimiters included.
+    let call = "<|channel|>analysis<|message|>r<|end|><|start|>assistant to=functions.f\
+                <|channel|>analysis <|constrain|>xml<|message|>x<|call|>";
+    let want = Parsed::both(
+        "r",
+        " to=functions.f<|channel|>analysis <|constrain|>xml<|message|>x<|call|>",
+    );
+    assert_eq!(one_shot("beam", false, call), want);
+    let mut p = ReasoningParser::new("beam", false, true, None).unwrap();
+    assert_eq!(by_char(&mut p, call), want);
+    // Cut off in the closer: the missing anchor is completed.
+    let mut p = ReasoningParser::new("beam", false, false, None).unwrap();
+    assert_eq!(
+        by_char(&mut p, "<|channel|>analysis<|message|>r<|end|>"),
+        Parsed::reasoning("r")
+    );
+    // A prompt that opened the analysis channel.
+    let mut p = ReasoningParser::new("beam", false, true, None)
+        .unwrap()
+        .with_prefix(
+            "<|start|>user<|message|>q<|end|><|start|>assistant<|channel|>analysis<|message|>",
+        );
+    assert_eq!(
+        p.parse_complete("r<|end|><|start|>assistant<|channel|>final<|message|>a<|end|>"),
+        Parsed::both("r", "a")
+    );
+}
+
+#[test]
+fn response_templates_load_from_json() {
+    let t = json!({
+        "start_anchor": "<|im_start|>assistant\n",
+        "fields": {
+            "reasoning_content": {"open_pattern": "<think>\\n?", "close_pattern": "\\n?</think>\\n*"},
+            "tool_calls": {"open": "<tool_call>", "close": "</tool_call>", "content": "json"},
+        },
+    });
+    let t = std::sync::Arc::new(ResponseTemplate::from_json(&t).unwrap());
+    assert_eq!(t.think_markers(), (None, None));
+    let text = "<think>\nr\n</think>\n\na<tool_call>{}</tool_call>";
+    let want = Parsed::both("r", "a<tool_call>{}</tool_call>");
+    let mut p = ReasoningParser::with_response_template(t.clone(), true, None);
+    assert_eq!(p.parse_complete(text), want);
+    for stream in [true, false] {
+        let mut p = ReasoningParser::with_response_template(t.clone(), stream, None);
+        assert_eq!(by_char(&mut p, text), want, "stream {stream}");
+    }
+    // force_nonempty_content: reasoning left open is the answer.
+    let mut p = ReasoningParser::with_response_template(t.clone(), true, Some(true));
+    assert_eq!(p.parse_complete("<think>cut"), Parsed::normal("cut"));
+    let mut p = ReasoningParser::with_response_template(t, true, Some(true));
+    assert_eq!(p.push("<think>cut"), Parsed::reasoning("cut"));
+    assert_eq!(p.finish(), Parsed::normal("cut"));
+    for bad in [
+        json!({"start_anchor": "x", "fields": {"other": {}}}),
+        json!({"start_anchor": "x", "fields": {"thinking": {"open": "a", "content": "json"}}}),
+        json!({"fields": {"thinking": {"open": "a"}}}),
+        json!({"start_anchor": "x", "fields": {"content": {}, "thinking": {}}}),
+    ] {
+        assert!(ResponseTemplate::from_json(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn delimiter_literals_expand_simple_patterns() {
+    assert_eq!(
+        template::literals(r"<\|start\|>assistant"),
+        Some(vec!["<|start|>assistant".to_string()])
+    );
+    assert_eq!(
+        template::literals(r"a(?:b|c)d?"),
+        Some(vec!["ab".into(), "abd".into(), "ac".into(), "acd".into()])
+    );
+    assert_eq!(template::literals(r"a\s"), None);
+    assert_eq!(template::literals(r"^a"), None);
+}

@@ -1543,11 +1543,15 @@ struct ReasoningSetup {
     requested: bool,
     stream: bool,
     nonempty: Option<bool>,
+    /// The rendered prompt, for `response_template` formats, whose last
+    /// assistant message may already have opened a region.
+    prefix: String,
 }
 
 impl ReasoningSetup {
     fn parser(&self) -> ReasoningParser {
         ReasoningParser::from_spec(self.spec, self.requested, self.stream, self.nonempty)
+            .with_prefix(&self.prefix)
     }
 }
 
@@ -1563,8 +1567,14 @@ fn reasoning_setup(s: &ServerState, req: &ChatRequest, prompt: &str) -> Option<R
     if req.separate_reasoning == Some(false) {
         return None;
     }
-    let spec = sglang_reasoning::spec(name)?;
     let kwargs = req.chat_template_kwargs.clone().unwrap_or_default();
+    // K2 Horizon's markers follow the effort; the template's value wins.
+    let effort = match kwargs.get("reasoning_effort") {
+        None | Some(Value::Null) => req.reasoning_effort.as_deref(),
+        Some(Value::String(e)) => Some(e.as_str()),
+        Some(_) => Some(""),
+    };
+    let spec = sglang_reasoning::spec(name)?.for_effort(effort);
     let requested = match spec.prompt_opens(prompt) {
         Some(opens) => opens,
         None => spec.request_thinks(&kwargs, req.reasoning_effort.as_deref()),
@@ -1578,19 +1588,27 @@ fn reasoning_setup(s: &ServerState, req: &ChatRequest, prompt: &str) -> Option<R
     {
         nonempty = Some(true);
     }
+    let prefix = if spec.kind == sglang_reasoning::Kind::ResponseTemplate {
+        prompt.to_string()
+    } else {
+        String::new()
+    };
     Some(ReasoningSetup {
         spec,
         requested,
         stream: req.stream_reasoning.unwrap_or(true),
         nonempty,
+        prefix,
     })
 }
 
 /// Parsers whose markers are special tokens the detokenizer would drop
-/// (SGLang's `_patch_reasoning_skip_special_tokens`).
+/// (SGLang's `_patch_reasoning_skip_special_tokens`, and
+/// `configure_response_template_request` for Beam).
 fn reasoning_keeps_special_tokens(name: &str, req: &ChatRequest) -> bool {
     match name {
         "xing4_0" | "qwen4" | "gigachat4" => true,
+        "apertus2509" | "kimi_k3" | "inkling" | "muse" | "beam" => true,
         "mistral" => req.reasoning_effort.as_deref().is_some_and(|e| e != "none"),
         _ => false,
     }

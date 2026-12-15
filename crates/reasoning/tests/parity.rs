@@ -4,16 +4,30 @@
 //! `parity/known_differences.json` must still differ; every other case must
 //! match exactly. See `parity/README.md`.
 
+use std::sync::Arc;
+
 use serde_json::{json, Value};
-use sglang_reasoning::ReasoningParser;
+use sglang_reasoning::{ReasoningParser, ResponseTemplate};
 
 fn load(file: &str) -> Value {
     let path = format!("{}/../../parity/{file}", env!("CARGO_MANIFEST_DIR"));
     serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
 }
 
-fn parser(name: &str, requested: bool) -> Option<ReasoningParser> {
-    ReasoningParser::new(name, requested, true, None)
+/// The parser for a case: by name, with the request's `reasoning_effort`
+/// or the checkpoint's `response_template` when the case gives one.
+fn parser(name: &str, requested: bool, options: &Value) -> Option<ReasoningParser> {
+    if let Some(t) = options.get("response_template") {
+        let t = ResponseTemplate::from_json(t).expect("template loads");
+        return Some(ReasoningParser::with_response_template(
+            Arc::new(t),
+            true,
+            None,
+        ));
+    }
+    let effort = options.get("reasoning_effort").and_then(Value::as_str);
+    let spec = sglang_reasoning::spec(name)?.for_effort(effort);
+    Some(ReasoningParser::from_spec(spec, requested, true, None))
 }
 
 /// `(parser, requested, mode, text, ours, sglang)` of every difference, and
@@ -30,7 +44,8 @@ fn differences() -> (
         let name = case["parser"].as_str().unwrap();
         let requested = case["requested"].as_bool().unwrap();
         let text = case["text"].as_str().unwrap();
-        let Some(mut p) = parser(name, requested) else {
+        let options = &case["options"];
+        let Some(mut p) = parser(name, requested, options) else {
             if !missing.iter().any(|m| m == name) {
                 missing.push(name.to_string());
             }
@@ -42,7 +57,7 @@ fn differences() -> (
             json!({"reasoning": w.reasoning, "normal": w.normal}),
         )];
         for s in data["steps"].as_array().unwrap() {
-            let mut p = parser(name, requested).unwrap();
+            let mut p = parser(name, requested, options).unwrap();
             let mut all = sglang_reasoning::Parsed::default();
             for piece in case["chunks"][s.to_string()].as_array().unwrap() {
                 all.extend(p.push(piece.as_str().unwrap()));

@@ -118,6 +118,15 @@
     "stream_7"
    ],
    "reason": "A call to an undeclared tool is dropped by both, but SGLang's streaming leaks part of it (\"arguments\": {}}) into the content."
+  },
+  {
+   "parser": "llama3",
+   "text": "Sure, {braces} here.",
+   "modes": [
+    "stream_1",
+    "stream_3"
+   ],
+   "reason": "Plain text with a `{` at the start of a streamed chunk: SGLang's streaming clears its buffer after each chunk of text, takes a chunk that starts with `{` for the start of a bare JSON call, and holds the rest of the output without ever releasing it (with 1- and 3-character chunks; with 7-character chunks, where `{` is inside a chunk, and in its whole parse, all of it is content). sglang-rs sends all of it as content."
   }
  ],
  "reasoning": [
@@ -212,28 +221,8 @@
  ],
  "reasoning_not_ported": [
   {
-   "parser": "apertus2509",
-   "reason": "not ported yet"
-  },
-  {
-   "parser": "beam",
-   "reason": "not ported yet"
-  },
-  {
    "parser": "gpt-oss",
-   "reason": "not ported yet"
-  },
-  {
-   "parser": "inkling",
-   "reason": "not ported yet"
-  },
-  {
-   "parser": "kimi_k3",
-   "reason": "not ported yet"
-  },
-  {
-   "parser": "muse",
-   "reason": "not ported yet"
+   "reason": "uses the Harmony format, which is not ported"
   }
  ]
 }

@@ -283,10 +283,10 @@ impl Llama {
                 if !dup.is_empty() {
                     return Err(msg(format!("Duplicate Ergo experts {name}: {dup:?}")));
                 }
-                for e in lo..hi {
+                for (e, slot) in seen.iter_mut().enumerate().take(hi).skip(lo) {
                     // Stored with the input dimension first; a Linear
                     // wants `[out, in]`.
-                    seen[e] = Some(w.get(e - first)?.t()?.contiguous()?);
+                    *slot = Some(w.get(e - first)?.t()?.contiguous()?);
                 }
             } else {
                 if w.dims() != shape.as_slice() {

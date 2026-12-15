@@ -925,7 +925,7 @@ impl ModelConfig {
 
     /// Whether layer `i` is a mixture-of-experts layer.
     pub fn is_moe_layer(&self, i: usize) -> bool {
-        if !self.num_experts.is_some_and(|n| n > 0) {
+        if self.num_experts.is_none_or(|n| n == 0) {
             return false;
         }
         match self.family() {

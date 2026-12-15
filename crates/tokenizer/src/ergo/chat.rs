@@ -201,7 +201,7 @@ pub fn encode_messages(
             out.extend(tok.encode(&text, false));
         }
         let next = ordered.get(idx + 1);
-        if !next.is_some_and(|n| n.joined) && !(cont && next.is_none()) {
+        if next.is_none_or(|n| !n.joined) && !(cont && next.is_none()) {
             out.push(p.close_id);
         }
     }

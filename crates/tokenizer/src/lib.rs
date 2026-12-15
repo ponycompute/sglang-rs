@@ -52,7 +52,7 @@ pub struct Tokenizer {
 
 #[derive(Clone)]
 enum Backend {
-    Hf(tokenizers::Tokenizer),
+    Hf(Box<tokenizers::Tokenizer>),
     Ergo(Arc<ErgoTokenizer>),
 }
 
@@ -68,20 +68,22 @@ impl std::fmt::Debug for Tokenizer {
 impl Tokenizer {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, TokenizerError> {
         Ok(Self {
-            inner: Backend::Hf(tokenizers::Tokenizer::from_file(path).map_err(err)?),
+            inner: Backend::Hf(Box::new(
+                tokenizers::Tokenizer::from_file(path).map_err(err)?,
+            )),
         })
     }
 
     /// Loads the contents of a `tokenizer.json`.
     pub fn from_json(json: &str) -> Result<Self, TokenizerError> {
         Ok(Self {
-            inner: Backend::Hf(json.parse().map_err(err)?),
+            inner: Backend::Hf(Box::new(json.parse().map_err(err)?)),
         })
     }
 
     pub fn from_inner(inner: tokenizers::Tokenizer) -> Self {
         Self {
-            inner: Backend::Hf(inner),
+            inner: Backend::Hf(Box::new(inner)),
         }
     }
 

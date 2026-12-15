@@ -341,8 +341,8 @@ fn mrope_text_rows_are_plain_rope() {
         tree: None,
     };
     let mut kv = m.new_kv_pool(8);
-    m.forward(&[first.clone()], &mut kv).unwrap();
-    let plain = m.forward(&[row.clone()], &mut kv).unwrap();
+    m.forward(std::slice::from_ref(&first), &mut kv).unwrap();
+    let plain = m.forward(std::slice::from_ref(&row), &mut kv).unwrap();
     let p = [[2; 3], [3; 3], [4; 3]];
     let mut kv = m.new_kv_pool(8);
     m.forward(&[first], &mut kv).unwrap();

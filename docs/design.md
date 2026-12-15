@@ -1115,8 +1115,11 @@ through an `ErgoOutputParser` (fed per engine output when streaming,
 finished with the finish reason's matched stop), and each reasoning,
 content or tool-call segment becomes one chunk. Because the Anthropic,
 Ollama and Responses endpoints translate into chat bodies, they go through
-it too. Token-triggered structural tags for `tool_choice` `required` or a
-named function are not ported (such requests are refused), nor is the
+it too. `tool_choice` `required` or a named function adds a grammar
+(`ergo::tool_call_grammar`): SGLang's token-triggered structural tag for
+Ergo written in llguidance Lark, with the free-text token set, the call
+framing by CONTROL ids, the strict tool schema, `at_least_one` and
+`stop_after_first`. Not ported: the
 strict-thinking filter of SGLang's reasoner grammar backend.
 
 

@@ -3176,10 +3176,6 @@ async fn ergo_chat_errors_follow_sglang() {
     let user = json!({"role": "user", "content": "hi"});
     for (body, needle) in [
         (
-            json!({"messages": [user], "tools": ergo_tools(), "tool_choice": "required"}),
-            "structural tag",
-        ),
-        (
             json!({"messages": [user], "tool_choice": "required"}),
             "Tools cannot be empty if tool choice is set to required.",
         ),
@@ -3326,4 +3322,76 @@ async fn chat_takes_unset_sampling_params_from_generation_config() {
     )
     .await;
     assert_ne!(text(&a), text(&c));
+}
+
+/// `tool_choice` `"required"` or a named function: the output is held to
+/// SGLang's token-triggered tag (the call opener, `{"name":..,"arguments":`
+/// and the tool's strict schema, the call closer), so a call comes out.
+#[cfg(feature = "llguidance")]
+#[tokio::test]
+async fn ergo_forced_tool_calls_follow_the_structural_tag() {
+    let app = router(Arc::new(ergo_state("ergo_bpe.model")));
+    let tools = json!([
+        {"type": "function", "function": {"name": "get_weather", "strict": true,
+            "parameters": {"type": "object", "additionalProperties": false,
+                "required": ["city"],
+                "properties": {"city": {"type": "string", "enum": ["Paris", "Rome"]}}}}},
+        {"type": "function", "function": {"name": "get_time", "strict": true,
+            "parameters": {"type": "object", "additionalProperties": false,
+                "required": ["zone"],
+                "properties": {"zone": {"type": "string", "enum": ["UTC"]}}}}}
+    ]);
+    let user = json!({"role": "user", "content": "Weather in Paris?"});
+    // The random model is nudged to open a call (`<ctrl3>` is 8) right
+    // away; the grammar does the rest.
+    let body = |choice: Value| {
+        json!({"messages": [user], "tools": tools, "tool_choice": choice,
+               "parallel_tool_calls": false, "max_tokens": 80, "temperature": 0.0,
+               "logit_bias": {"8": 30.0}, "chat_template_kwargs": {"thinking": false}})
+    };
+    for (choice, names) in [
+        (json!("required"), vec!["get_weather", "get_time"]),
+        (
+            json!({"type": "function", "function": {"name": "get_time"}}),
+            vec!["get_time"],
+        ),
+    ] {
+        let (s, v) = post(&app, "/v1/chat/completions", body(choice.clone())).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let c = &v["choices"][0];
+        let calls = c["message"]["tool_calls"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no tool call: {v}"));
+        assert_eq!(calls.len(), 1, "{v}");
+        let name = calls[0]["function"]["name"].as_str().unwrap();
+        assert!(names.contains(&name), "{choice}: {v}");
+        let args: Value =
+            serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        let want = if name == "get_time" {
+            json!(["UTC"])
+        } else {
+            json!(["Paris", "Rome"])
+        };
+        let arg = args.as_object().unwrap().values().next().unwrap().clone();
+        assert!(want.as_array().unwrap().contains(&arg), "{v}");
+        assert_eq!(c["finish_reason"], "tool_calls", "{v}");
+    }
+
+    // The grammar itself: free text excludes the other special ids, a call
+    // is the opener, the head, the schema and the closer, one call only
+    // without parallel calls.
+    let tok = ergo_tok("ergo_bpe.model");
+    let g = crate::ergo::tool_call_grammar(
+        tok.ergo().unwrap(),
+        tools.as_array().unwrap(),
+        Some("get_weather"),
+        false,
+    );
+    assert!(g.starts_with("start: free call end\n"), "{g}");
+    assert!(
+        g.contains(r#"<[8]> "{\"name\":\"get_weather\",\"arguments\":" %json {"#),
+        "{g}"
+    );
+    assert!(!g.contains("get_time"), "{g}");
+    assert!(g.contains("end: <[5]> | <["), "{g}");
 }

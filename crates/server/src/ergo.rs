@@ -4,11 +4,13 @@
 //! and the output is split into reasoning, content and tool calls by its
 //! CONTROL token ids ([`ErgoOutputParser`]), never by decoded text.
 //!
-//! Not ported: the token-triggered structural tags SGLang constrains tool
-//! calls with (xgrammar's `TokenTriggeredTagsFormat`), so `tool_choice`
-//! `"required"` or a named function is refused; the strict-thinking token
-//! filter of SGLang's reasoner grammar backend; the Responses API's
-//! per-segment logprob spans.
+//! `tool_choice` `"required"` or a named function constrains the output
+//! as SGLang's `ErgoDetector.get_structural_tag` does with xgrammar's
+//! `TokenTriggeredTagsFormat`, written here as an llguidance Lark grammar
+//! ([`tool_call_grammar`]).
+//!
+//! Not ported: the strict-thinking token filter of SGLang's reasoner
+//! grammar backend; the Responses API's per-segment logprob spans.
 
 use std::sync::Arc;
 
@@ -16,6 +18,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
+use sglang_grammar::GrammarSpec;
 use sglang_sampling::FinishReason;
 use sglang_tokenizer::ergo::{
     continues_final_assistant, encode_messages, ChatOptions, ErgoOutputDelta, ErgoOutputParser,
@@ -45,6 +48,9 @@ pub(crate) struct ErgoChat {
     /// Tools are declared and `tool_choice` is not `"none"`: the prompt
     /// shows them and calls are parsed (`tool_call_parsing_active`).
     tools_active: bool,
+    /// The grammar forcing tool calls (`tool_choice` `"required"` or a
+    /// named function).
+    tool_constraint: Option<GrammarSpec>,
 }
 
 /// A request message as SGLang's `model_dump` gives it to the encoder.
@@ -138,12 +144,15 @@ impl ErgoChat {
             other => return Err(AppError::bad(format!("invalid tool_choice: {other}"))),
         }
         let tools_active = !tools.is_empty() && choice != json!("none");
-        if tools_active && choice != json!("auto") {
-            return Err(AppError::bad(
-                "tool_choice \"required\" or a named function needs Ergo's token-triggered \
-                 structural tag (xgrammar), which sglang-rs does not port; use \"auto\"",
-            ));
-        }
+        let tool_constraint = if tools_active && choice != json!("auto") {
+            let named = choice.pointer("/function/name").and_then(Value::as_str);
+            let parallel = req.parallel_tool_calls.unwrap_or(true);
+            Some(GrammarSpec::Ebnf(tool_call_grammar(
+                &tok, &tools, named, parallel,
+            )))
+        } else {
+            None
+        };
         let mut messages: Vec<Value> = req.messages.iter().map(message_json).collect();
         for m in &mut messages {
             normalize_history_arguments(m)?;
@@ -191,6 +200,7 @@ impl ErgoChat {
             opts,
             keep_matched_stop: req.extras.no_stop_trim.unwrap_or(false),
             tools_active,
+            tool_constraint,
         })
     }
 
@@ -251,7 +261,10 @@ pub(crate) async fn chat_completions(
         // As SGLang does for any request whose tools are in play.
         params.skip_special_tokens = false;
     }
-    let constraint = response_format_constraint(&req.response_format)?;
+    let constraint = match &chat.tool_constraint {
+        Some(c) => Some(c.clone()),
+        None => response_format_constraint(&req.response_format)?,
+    };
     let reqs = chat_engine_requests(
         &s,
         &req,
@@ -401,4 +414,100 @@ pub(crate) async fn chat_completions(
         "choices": out, "usage": total_usage(&usage, n),
     }))
     .into_response())
+}
+
+/// SGLang's `ErgoDetector.get_structural_tag` for a forced tool call, as
+/// an llguidance Lark grammar. xgrammar's `TokenTriggeredTagsFormat` lets
+/// the model write free text (any token but Ergo's special ids other than
+/// the reasoning markers, the call opener, the closing id and EOS) until
+/// it emits `<ctrl3>`; that starts a call, `{"name":<name>,"arguments":`,
+/// a JSON value of the tool's `parameters` (when the tool is `strict`, any
+/// object otherwise), `}` and `<ctrl4>`. `at_least_one` (any choice but
+/// `"auto"`) needs a call before the end; `stop_after_first` (no
+/// `parallel_tool_calls`) ends after the first. Here the end is the
+/// closing id or EOS, so a stop token is only reachable once the calls
+/// are done. Whitespace in the JSON is capped at four characters a run,
+/// as `max_whitespace_cnt=4` does; unlike xgrammar's `any_order=True`,
+/// llguidance keeps the schema's property order.
+pub(crate) fn tool_call_grammar(
+    tok: &ErgoTokenizer,
+    tools: &[Value],
+    named: Option<&str>,
+    parallel: bool,
+) -> String {
+    let p = tok
+        .control_protocol()
+        .expect("checked: the tokenizer has CONTROL pieces");
+    let allowed = [
+        p.reasoning_open_id,
+        p.function_open_id,
+        p.close_id,
+        tok.eos_token_id(),
+    ];
+    let mut excluded: Vec<u32> = tok
+        .all_special_ids()
+        .iter()
+        .copied()
+        .filter(|t| !allowed.contains(t))
+        .collect();
+    // The trigger and the stop tokens leave free text by their own rules.
+    excluded.extend([p.function_open_id, p.close_id, tok.eos_token_id()]);
+    excluded.sort_unstable();
+    excluded.dedup();
+    let ids = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let mut calls = Vec::new();
+    for t in tools {
+        let Some(name) = t.pointer("/function/name").and_then(Value::as_str) else {
+            continue;
+        };
+        if named.is_some_and(|n| n != name) {
+            continue;
+        }
+        let strict = t.pointer("/function/strict").and_then(Value::as_bool) == Some(true);
+        let mut schema = match t.pointer("/function/parameters") {
+            Some(s) if strict && !s.is_null() => s.clone(),
+            _ => json!({"type": "object"}),
+        };
+        if let Some(o) = schema.as_object_mut() {
+            // xgrammar's `max_whitespace_cnt=4`: at most four spaces, tabs
+            // or newlines between tokens.
+            o.insert(
+                "x-guidance".into(),
+                json!({"whitespace_pattern": "[ \\n\\t]{0,4}"}),
+            );
+        }
+        // Python's `json.dumps(name, ensure_ascii=False)`, then the text
+        // as a Lark string literal.
+        let head = format!(
+            "{{\"name\":{},\"arguments\":",
+            serde_json::to_string(name).unwrap()
+        );
+        calls.push(format!(
+            "<[{}]> {} %json {} \"}}\" <[{}]>",
+            p.function_open_id,
+            serde_json::to_string(&head).unwrap(),
+            schema,
+            p.function_close_id
+        ));
+    }
+    let free = if excluded.is_empty() {
+        "<[*]>*".to_string()
+    } else {
+        format!("<[^{}]>*", ids(&excluded))
+    };
+    let body = if parallel {
+        "free call (free call)* free"
+    } else {
+        "free call"
+    };
+    format!(
+        "start: {body} end\nfree: {free}\ncall: {}\nend: <[{}]> | <[{}]>\n",
+        calls
+            .iter()
+            .map(|c| format!("({c})"))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        p.close_id,
+        tok.eos_token_id()
+    )
 }

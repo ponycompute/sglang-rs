@@ -67,6 +67,11 @@ fn cases(s: &Spec) -> Vec<(bool, String)> {
 fn streaming_in_any_chunks_matches_the_one_shot_parse() {
     for name in REASONING_PARSER_NAMES {
         let s = spec(name).unwrap();
+        if s.kind == Kind::GptOss {
+            // SGLang's Harmony parser reads a structural token split across
+            // chunks as text; see `gpt_oss_streams_with_whole_tokens`.
+            continue;
+        }
         for (requested, text) in cases(&s) {
             let want = one_shot(name, requested, &text);
             let n = text.chars().count();
@@ -585,4 +590,79 @@ fn delimiter_literals_expand_simple_patterns() {
     );
     assert_eq!(template::literals(r"a\s"), None);
     assert_eq!(template::literals(r"^a"), None);
+}
+
+/// Splits `text` into pieces of `size` characters, keeping each Harmony
+/// structural token whole, as a tokenizer emits it.
+fn harmony_pieces(text: &str, size: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    let flush = |plain: &mut String, out: &mut Vec<String>| {
+        let chars: Vec<char> = plain.chars().collect();
+        out.extend(chars.chunks(size).map(|c| c.iter().collect::<String>()));
+        plain.clear();
+    };
+    while !rest.is_empty() {
+        let tok = rest
+            .starts_with("<|")
+            .then(|| rest.find("|>").map(|e| &rest[..e + 2]))
+            .flatten();
+        match tok {
+            Some(t) => {
+                flush(&mut plain, &mut out);
+                out.push(t.to_string());
+                rest = &rest[t.len()..];
+            }
+            None => {
+                let c = rest.chars().next().unwrap();
+                plain.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    flush(&mut plain, &mut out);
+    out
+}
+
+#[test]
+fn gpt_oss_streams_with_whole_tokens() {
+    let call = "<|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{\"city\": \"Paris\"}<|call|>";
+    let cases = [
+        (
+            "<|channel|>analysis<|message|>Let me think.<|end|><|start|>assistant<|channel|>final<|message|>The answer is 4.<|return|>".to_string(),
+            Parsed::both("Let me think.", "The answer is 4."),
+        ),
+        (
+            format!("<|channel|>analysis<|message|>Need the weather.<|end|>{call}"),
+            Parsed::both("Need the weather.", call),
+        ),
+        (
+            "<|channel|>analysis<|message|>cut off".to_string(),
+            Parsed::reasoning("cut off"),
+        ),
+        (
+            "analysisLet me think.assistantfinalThe answer.".to_string(),
+            Parsed::both("Let me think.", "The answer."),
+        ),
+        // No Harmony markup at all: SGLang never picks a format and keeps
+        // the text.
+        ("The answer is 4.".to_string(), Parsed::default()),
+    ];
+    for (text, want) in cases {
+        assert_eq!(one_shot("gpt-oss", true, &text), want, "{text:?}");
+        if text.starts_with("analysis") {
+            // The text format streams differently (see parity/).
+            continue;
+        }
+        for size in 1..8 {
+            let mut p = ReasoningParser::new("gpt-oss", true, true, None).unwrap();
+            let mut got = Parsed::default();
+            for piece in harmony_pieces(&text, size) {
+                got.extend(p.push(&piece));
+            }
+            got.extend(p.finish());
+            assert_eq!(got, want, "{text:?} size {size}");
+        }
+    }
 }

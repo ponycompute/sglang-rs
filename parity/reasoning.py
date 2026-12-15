@@ -70,6 +70,29 @@ EXTRA = {
         'plan<ifm|tool_calls>[{"name": "f"}]</ifm|tool_calls>',
         "r</ifm|think_fast>a</ifm|think_faster>b</ifm|think>c",
     ],
+    "gpt-oss": [
+        "<|channel|>analysis<|message|>Let me think.<|end|><|start|>assistant<|channel|>final"
+        "<|message|>The answer is 4.<|return|>",
+        "<|channel|>analysis<|message|>Need the weather.<|end|><|start|>assistant<|channel|>commentary"
+        "<|message|>Checking the weather.<|end|><|start|>assistant<|channel|>commentary"
+        ' to=functions.get_weather <|constrain|>json<|message|>{"city": "Paris"}<|call|>',
+        "<|channel|>analysis<|message|>plan<|end|><|channel|>commentary to=functions.search"
+        ' <|constrain|>json<|message|>{"q": "x"}<|call|>',
+        "<|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>"
+        '{"city": "Paris", "tags": ["a", {"b": [1, 2]}]}<|call|><|start|>assistant<|channel|>commentary'
+        ' to=functions.search <|constrain|>json<|message|>{"q": "rust"}<|call|>',
+        "<|start|>assistant to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>{}<|call|>",
+        "<|channel|>analysis<|message|>r<|end|><|start|>assistant<|channel|>final<|message|>The answ",
+        "<|channel|>analysis<|message|>r<|end|><|start|>assistant<|channel|>commentary"
+        ' to=functions.get_weather <|constrain|>json<|message|>{"city"',
+        "<|channel|>final<|message|>Answer<|return|> trailing",
+        "<|channel|>final<|message|>a<|weird|>b<|return|>",
+        '<|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>{"temp": 20}<|end|>',
+        "analysisLet me think.assistantfinalThe answer is 4.",
+        "commentaryI'll check.assistantfinalDone.",
+        "analysis thinking about it",
+        "Some text, then analysis<|channel|>final<|message|>x<|return|>",
+    ],
     "beam": [
         "<|channel|>analysis<|message|>Let me think.<|end|><|start|>assistant"
         "<|channel|>final<|message|>The answer is 4.<|return|>",

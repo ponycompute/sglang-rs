@@ -25,6 +25,7 @@ pub const PARSER_NAMES: &[&str] = &[
     "gigachat4",
     "glm",
     "glm47",
+    "gpt-oss",
     "granite_toolcall_parser",
     "hermes",
     "hunyuan",
@@ -81,6 +82,7 @@ pub fn format_by_name(name: &str) -> Option<Box<dyn Format>> {
         "mimo" => Box::new(MiMo),
         "pythonic" => Box::new(Pythonic),
         "json_array" => Box::new(JsonArray),
+        "gpt-oss" => Box::new(crate::gpt_oss::GptOss),
         other => {
             return crate::extra::extra_format(other)
                 .or_else(|| crate::framed::framed_format(other))

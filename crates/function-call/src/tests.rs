@@ -744,3 +744,162 @@ fn every_listed_parser_has_a_format() {
         assert!(format_by_name(name).is_some(), "{name}");
     }
 }
+
+/// Streams `text` in pieces of `step` characters with each `<|…|>` token
+/// kept whole, as a tokenizer emits gpt-oss's Harmony tokens.
+fn stream_tokens(name: &str, text: &str, step: usize) -> (String, Vec<ToolCall>) {
+    let mut pieces = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    let flush = |plain: &mut String, pieces: &mut Vec<String>| {
+        let chars: Vec<char> = plain.chars().collect();
+        pieces.extend(chars.chunks(step).map(|c| c.iter().collect::<String>()));
+        plain.clear();
+    };
+    while let Some(c) = rest.chars().next() {
+        let tok = rest
+            .starts_with("<|")
+            .then(|| rest.find("|>").map(|e| &rest[..e + 2]))
+            .flatten();
+        if let Some(t) = tok {
+            flush(&mut plain, &mut pieces);
+            pieces.push(t.to_string());
+            rest = &rest[t.len()..];
+        } else {
+            plain.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    flush(&mut plain, &mut pieces);
+    let mut p = ToolCallParser::new(format_by_name(name).unwrap(), tools());
+    let mut normal = String::new();
+    let mut calls: Vec<ToolCall> = Vec::new();
+    for d in pieces
+        .iter()
+        .map(|s| p.push(s))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .chain([p.finish()])
+    {
+        normal.push_str(&d.normal_text);
+        for c in d.calls {
+            assert_eq!(c.index, calls.len(), "calls come whole");
+            calls.push(ToolCall {
+                name: c.name.unwrap(),
+                arguments: c.arguments,
+            });
+        }
+    }
+    (normal, calls)
+}
+
+/// A gpt-oss output: the whole parse gives `whole` and the calls
+/// `expect`; streaming with whole tokens gives `streamed` and the calls
+/// `stream_calls` (SGLang's two readings differ for some outputs).
+fn check_gpt_oss(
+    text: &str,
+    whole: &str,
+    expect: &[(&str, Value)],
+    streamed: &str,
+    stream_calls: &[(&str, Value)],
+) {
+    dump_case("gpt-oss", text);
+    let (normal, calls) = parse_complete(&gpt_oss::GptOss, &tools(), text);
+    assert_eq!(normal, whole, "{text:?}");
+    let named = |calls: &[ToolCall]| -> Vec<(String, Value)> {
+        calls
+            .iter()
+            .map(|c| (c.name.clone(), serde_json::from_str(&c.arguments).unwrap()))
+            .collect()
+    };
+    let want = |e: &[(&str, Value)]| -> Vec<(String, Value)> {
+        e.iter().map(|(n, v)| (n.to_string(), v.clone())).collect()
+    };
+    assert_eq!(named(&calls), want(expect), "{text:?}");
+    for step in 1..8 {
+        let (s_normal, s_calls) = stream_tokens("gpt-oss", text, step);
+        assert_eq!(s_normal, streamed, "{text:?} step {step}");
+        assert_eq!(named(&s_calls), want(stream_calls), "{text:?} step {step}");
+    }
+}
+
+#[test]
+fn gpt_oss_harmony_channels() {
+    let weather_call = |args: &str| {
+        format!("<|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{args}<|call|>")
+    };
+    let paris = "{\"city\": \"Paris\", \"days\": 3}";
+    // Reasoning, then a call.
+    let text = format!(
+        "<|channel|>analysis<|message|>Need the weather.<|end|>{}",
+        weather_call(paris)
+    );
+    check_gpt_oss(
+        &text,
+        "",
+        &[("get_weather", weather())],
+        "",
+        &[("get_weather", weather())],
+    );
+    // A commentary preamble before the call is content.
+    let text = format!(
+        "<|start|>assistant<|channel|>commentary<|message|>Let me check the weather.<|end|>{}",
+        weather_call(paris)
+    );
+    check_gpt_oss(
+        &text,
+        "Let me check the weather.",
+        &[("get_weather", weather())],
+        "Let me check the weather.",
+        &[("get_weather", weather())],
+    );
+    // Several calls, nested arguments, and a call to an undeclared tool,
+    // which is dropped.
+    let nested = json!({"city": "Paris", "tags": ["a", {"b": [1, 2]}]});
+    let text = format!(
+        "{}<|start|>assistant<|channel|>commentary to=functions.rm_rf <|constrain|>json<|message|>{{\"path\": \"/\"}}<|call|><|start|>assistant<|channel|>commentary to=functions.search <|constrain|>json<|message|>{{\"q\": \"rust\"}}<|call|>",
+        weather_call(&nested.to_string())
+    );
+    let calls = [("get_weather", nested.clone()), ("search", search("rust"))];
+    check_gpt_oss(&text, "", &calls, "", &calls);
+    // No arguments, and arguments that are not JSON (dropped).
+    let text = format!("{}{}", weather_call(""), weather_call("{\"city\": Paris}"));
+    check_gpt_oss(
+        &text,
+        "",
+        &[("get_weather", json!({}))],
+        "",
+        &[("get_weather", json!({}))],
+    );
+    // Cut off inside the call: nothing.
+    let cut = weather_call(paris);
+    let cut = &cut[..cut.len() - 20];
+    check_gpt_oss(cut, "", &[], "", &[]);
+    // A final answer and no call: the whole parse finds no call marker and
+    // keeps the text as it is; streaming sends the answer.
+    let text = "<|channel|>analysis<|message|>Easy.<|end|><|start|>assistant<|channel|>final<|message|>The answer is 4.<|return|>";
+    check_gpt_oss(text, text, &[], "The answer is 4.", &[]);
+    // A call without `<|start|>assistant`: only streaming finds it.
+    let text = "<|channel|>analysis<|message|>Hmm.<|end|><|channel|>commentary to=functions.search <|constrain|>json<|message|>{\"q\": \"x\"}<|call|>";
+    check_gpt_oss(text, text, &[], "", &[("search", search("x"))]);
+    // The recipient in the role header: neither finds the call.
+    let text = format!(
+        "<|start|>assistant to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>{paris}<|call|>"
+    );
+    check_gpt_oss(&text, &text, &[], "", &[]);
+}
+
+#[test]
+fn gpt_oss_text_format() {
+    // Harmony's text fallback has no call marker, so the whole parse keeps
+    // it; SGLang's streamed reading of it depends on the chunks (compared
+    // in parity/).
+    for text in [
+        "analysisNeed the weather.assistantfinalIt is sunny in Paris.",
+        "commentaryChecking.assistantfinalDone.",
+    ] {
+        dump_case("gpt-oss", text);
+        let (normal, calls) = parse_complete(&gpt_oss::GptOss, &tools(), text);
+        assert_eq!((normal.as_str(), calls.len()), (text, 0));
+    }
+}

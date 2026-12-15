@@ -14,6 +14,8 @@
 use serde_json::{Map, Value};
 
 mod apertus;
+mod gpt_oss;
+pub mod harmony;
 mod inkling;
 mod kimi_k3;
 mod muse;
@@ -142,6 +144,9 @@ pub enum Kind {
     /// A `response_template` grammar (Beam's built-in one, or one given to
     /// [`ReasoningParser::with_response_template`]).
     ResponseTemplate,
+    /// gpt-oss: Harmony channels read by [`harmony::HarmonyParser`]
+    /// (`analysis` is the reasoning; tool calls pass through raw).
+    GptOss,
 }
 
 /// One reasoning format.
@@ -214,6 +219,7 @@ pub const REASONING_PARSER_NAMES: &[&str] = &[
     "gigachat35",
     "gigachat4",
     "glm45",
+    "gpt-oss",
     "granite_thinking_parser",
     "hunyuan",
     "interns1",
@@ -371,6 +377,12 @@ pub fn spec(name: &str) -> Option<Spec> {
             ..base(muse::REASONING_START, muse::EOM)
         },
         "beam" => template::BEAM_SPEC,
+        // SGLang's `ReasoningParser` always forces gpt-oss.
+        "gpt-oss" => Spec {
+            force: Force::Always,
+            kind: Kind::GptOss,
+            ..base(gpt_oss::ANALYSIS_START, gpt_oss::END)
+        },
         _ => return None,
     };
     Some(s)
@@ -529,6 +541,7 @@ pub struct ReasoningParser {
     inkling: inkling::State,
     muse: muse::State,
     template: Option<Box<template::State>>,
+    harmony: harmony::HarmonyParser,
 }
 
 /// Where a Mistral parser is in a `[TOOL_CALLS]` call (SGLang's
@@ -595,6 +608,7 @@ impl ReasoningParser {
             inkling: Default::default(),
             muse: Default::default(),
             template: template::State::for_spec(&spec),
+            harmony: Default::default(),
         }
     }
 
@@ -696,6 +710,7 @@ impl ReasoningParser {
             Kind::Inkling => self.inkling_complete(text),
             Kind::Muse => self.muse_complete(text),
             Kind::ResponseTemplate => self.template_complete(text),
+            Kind::GptOss => self.gpt_oss_complete(text),
             Kind::Base | Kind::Prefilled | Kind::K2Horizon => {
                 let r = if self.spec.kind == Kind::Prefilled && !self.in_reasoning {
                     Parsed::normal(text)
@@ -803,6 +818,7 @@ impl ReasoningParser {
             Kind::Inkling => self.inkling_push(chunk),
             Kind::Muse => self.muse_push(chunk),
             Kind::ResponseTemplate => self.template_push(chunk),
+            Kind::GptOss => self.gpt_oss_push(chunk),
             _ => self.push_tracked(chunk),
         }
     }
@@ -1111,6 +1127,7 @@ impl ReasoningParser {
             Kind::Inkling => self.inkling_finish(),
             Kind::Muse => self.muse_finish(),
             Kind::ResponseTemplate => self.template_finish(),
+            Kind::GptOss => self.gpt_oss_finish(),
             _ => self.base_finish(),
         }
     }

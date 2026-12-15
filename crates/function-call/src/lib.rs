@@ -16,10 +16,16 @@
 //! A few markups also frame the content text (channel headers, control
 //! tokens, text between and after the calls); their formats read the whole
 //! output instead ([`Format::parse_output`]) and return the content too.
+//!
+//! gpt-oss is the exception to snapshots: SGLang reads it through a
+//! stateful Harmony parser whose streamed result depends on what each chunk
+//! held, so its format streams through state of its own
+//! ([`Format::streamer`]).
 
 mod extra;
 mod formats;
 mod framed;
+mod gpt_oss;
 pub mod json;
 mod pythonic;
 
@@ -143,6 +149,24 @@ pub trait Format: Send + Sync {
     fn keeps_unknown_tools(&self) -> bool {
         false
     }
+    /// A parser with state of its own for streaming, for formats whose
+    /// SGLang detector carries state that the text so far does not give
+    /// back (gpt-oss's Harmony parser, which reads each chunk against what
+    /// it buffered). `None` (the default) means streaming goes through
+    /// [`Format::parse_output`] or [`Format::parse`].
+    fn streamer(&self) -> Option<Box<dyn FormatStream>> {
+        None
+    }
+}
+
+/// The streaming state of a format that keeps one (see
+/// [`Format::streamer`]): the content text and whole calls each chunk
+/// completes.
+pub trait FormatStream: Send + Sync {
+    /// Reads the next chunk.
+    fn push(&mut self, chunk: &str, tools: &[Tool]) -> (String, Vec<ToolCall>);
+    /// Ends the stream.
+    fn finish(&mut self, tools: &[Tool]) -> (String, Vec<ToolCall>);
 }
 
 /// [`Start`] for formats that begin at any of `markers`.
@@ -220,11 +244,14 @@ pub struct ToolCallParser {
     next_index: usize,
     /// The content sent so far, for formats with [`Format::parse_output`].
     content: String,
+    /// The format's own streaming state, if it keeps one.
+    stream: Option<Box<dyn FormatStream>>,
 }
 
 impl ToolCallParser {
     pub fn new(format: Box<dyn Format>, tools: Vec<Tool>) -> Self {
         ToolCallParser {
+            stream: format.streamer(),
             format,
             tools,
             text: String::new(),
@@ -247,6 +274,10 @@ impl ToolCallParser {
 
     /// Feeds new output text.
     pub fn push(&mut self, new_text: &str) -> Delta {
+        if let Some(s) = self.stream.as_mut() {
+            let (normal, calls) = s.push(new_text, &self.tools);
+            return self.whole_calls(normal, calls);
+        }
         self.text.push_str(new_text);
         if let Some(o) = self
             .format
@@ -275,6 +306,24 @@ impl ToolCallParser {
         let snaps = self.format.parse(&self.text[sec..], &self.tools);
         self.send_calls(&snaps, &mut out);
         out
+    }
+
+    /// A delta of content and whole calls from a [`FormatStream`], each
+    /// call sent at once (name and all its arguments).
+    fn whole_calls(&mut self, normal_text: String, calls: Vec<ToolCall>) -> Delta {
+        let calls = calls
+            .into_iter()
+            .map(|c| {
+                let index = self.next_index;
+                self.next_index += 1;
+                CallDelta {
+                    index,
+                    name: Some(c.name),
+                    arguments: c.arguments,
+                }
+            })
+            .collect();
+        Delta { normal_text, calls }
     }
 
     /// The new content and call deltas of a whole-output parse.
@@ -326,6 +375,10 @@ impl ToolCallParser {
 
     /// Ends the stream: text held back as a possible marker is content.
     pub fn finish(&mut self) -> Delta {
+        if let Some(s) = self.stream.as_mut() {
+            let (normal, calls) = s.finish(&self.tools);
+            return self.whole_calls(normal, calls);
+        }
         if let Some(o) = self
             .format
             .parse_output(&self.text, &self.tools, Seen::StreamEnd)

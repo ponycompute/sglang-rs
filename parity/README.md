@@ -33,7 +33,12 @@ results differ, or a streamed result depends on where the chunks split);
 sglang-rs follows the behavior that does not depend on chunking. The rest
 are inputs where SGLang drops or mangles a call (a GLM call with the name on
 its own line, a Hermes argument string containing `</tool_call>`, spaces
-around a MiniMax-M3 value) and sglang-rs keeps it. `reasoning_not_ported`
+around a MiniMax-M3 value) and sglang-rs keeps it. gpt-oss
+is the exception: SGLang reads it through a stateful `HarmonyParser` whose
+streamed result can depend on the chunks (its text fallback format,
+`analysis…assistantfinal…`, comes out mangled when streamed through the
+tool-call parser), and sglang-rs ports that state as it is, so it matches
+SGLang for every chunking and has no listed differences. `reasoning_not_ported`
 lists SGLang reasoning parsers that sglang-rs does not have.
 
 Streamed runs end the way SGLang's serving code ends a stream: the harness

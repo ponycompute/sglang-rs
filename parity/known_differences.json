@@ -219,10 +219,5 @@
    "reason": "SGLang's Cohere detector strips an echoed <|START_THINKING|> from the reasoning when parsing whole text (its docstring says it does) but leaves it in when streaming; sglang-rs strips it in both modes."
   }
  ],
- "reasoning_not_ported": [
-  {
-   "parser": "gpt-oss",
-   "reason": "uses the Harmony format, which is not ported"
-  }
- ]
+ "reasoning_not_ported": []
 }

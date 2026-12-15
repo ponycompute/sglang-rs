@@ -1603,11 +1603,12 @@ fn reasoning_setup(s: &ServerState, req: &ChatRequest, prompt: &str) -> Option<R
 }
 
 /// Parsers whose markers are special tokens the detokenizer would drop
-/// (SGLang's `_patch_reasoning_skip_special_tokens`, and
-/// `configure_response_template_request` for Beam).
+/// (SGLang's `_patch_reasoning_skip_special_tokens`,
+/// `configure_response_template_request` for Beam, and the gpt-oss model
+/// check in `_process_messages`, which keeps the Harmony tokens).
 fn reasoning_keeps_special_tokens(name: &str, req: &ChatRequest) -> bool {
     match name {
-        "xing4_0" | "qwen4" | "gigachat4" => true,
+        "xing4_0" | "qwen4" | "gigachat4" | "gpt-oss" => true,
         "apertus2509" | "kimi_k3" | "inkling" | "muse" | "beam" => true,
         "mistral" => req.reasoning_effort.as_deref().is_some_and(|e| e != "none"),
         _ => false,

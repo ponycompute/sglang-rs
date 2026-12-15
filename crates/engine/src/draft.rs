@@ -104,6 +104,7 @@ impl DraftModel {
                         start: *start,
                         kv_indices: &seq.slots[..start + toks.len()],
                         logits: Logits::Last,
+                        tree: None,
                     }
                 })
                 .collect();
@@ -156,6 +157,7 @@ mod tests {
                         start: 0,
                         kv_indices: &slots,
                         logits: Logits::Last,
+                        tree: None,
                     }],
                     &mut kv,
                 )

@@ -2616,6 +2616,7 @@ async fn classify_returns_labels_and_probabilities() {
                     start: 0,
                     kv_indices: &slots,
                     logits: sglang_model::Logits::HiddenLast,
+                    tree: None,
                 }],
                 &mut kv,
             )
@@ -2680,6 +2681,7 @@ async fn classify_returns_labels_and_probabilities() {
                         start: 0,
                         kv_indices: &slots,
                         logits: sglang_model::Logits::HiddenLast,
+                        tree: None,
                     }],
                     &mut kv,
                 )

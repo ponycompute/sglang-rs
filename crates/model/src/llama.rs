@@ -22,6 +22,41 @@ pub struct RowInput<'a> {
     /// already hold KV; the rest are written by this pass.
     pub kv_indices: &'a [usize],
     pub logits: Logits,
+    /// A token tree instead of a run of consecutive tokens (EAGLE tree
+    /// verification): the parent of each new token, an index into
+    /// `tokens` smaller than its own, with `None` for the first (the
+    /// root, whose parent is the last cached position). A token sits at
+    /// `start` plus its depth and attends to the cached positions and its
+    /// own ancestors, as SGLang's tree mask has it. Its KV still goes to
+    /// `kv_indices[start + i]`.
+    pub tree: Option<&'a [Option<usize>]>,
+}
+
+/// Depth below the root of each token of a tree row (the root is 0).
+fn tree_depths(parents: &[Option<usize>]) -> Vec<usize> {
+    let mut d = vec![0; parents.len()];
+    for (i, p) in parents.iter().enumerate() {
+        if let Some(p) = *p {
+            assert!(p < i, "a tree token's parent comes before it");
+            d[i] = d[p] + 1;
+        }
+    }
+    d
+}
+
+/// Whether tree token `j` is `i` or one of its ancestors.
+fn tree_sees(parents: &[Option<usize>], i: usize, j: usize) -> bool {
+    let mut at = Some(i);
+    while let Some(a) = at {
+        if a == j {
+            return true;
+        }
+        if a < j {
+            return false;
+        }
+        at = parents[a];
+    }
+    false
 }
 
 /// Which positions of a row need logits.
@@ -1519,7 +1554,18 @@ impl Llama {
                 "a row needs one slot per position"
             );
             ids.extend_from_slice(r.tokens);
-            positions.extend((r.start..r.start + r.tokens.len()).map(|p| p as u32));
+            match r.tree {
+                Some(t) => {
+                    assert_eq!(t.len(), r.tokens.len(), "one parent per tree token");
+                    if self.deterministic {
+                        return Err(candle_core::Error::Msg(
+                            "tree verification is not batch-invariant".into(),
+                        ));
+                    }
+                    positions.extend(tree_depths(t).into_iter().map(|d| (r.start + d) as u32));
+                }
+                None => positions.extend((r.start..r.start + r.tokens.len()).map(|p| p as u32)),
+            }
         }
         let total = ids.len();
         if total == 0 {
@@ -1673,18 +1719,42 @@ impl Llama {
                 }
                 let scores = soft((qr.matmul(&kr.transpose(1, 2)?.contiguous()?)? * scale)?)?; // [nh, n, len]
                 let window = layer.window;
-                let mask: Vec<f32> = (0..n)
-                    .flat_map(|i| {
-                        let qp = r.start + i;
-                        (0..len).map(move |j| {
-                            if j <= qp && window.is_none_or(|w| qp - j < w) {
-                                0.0
-                            } else {
-                                f32::NEG_INFINITY
-                            }
+                let mask: Vec<f32> = match r.tree {
+                    None => (0..n)
+                        .flat_map(|i| {
+                            let qp = r.start + i;
+                            (0..len).map(move |j| {
+                                if j <= qp && window.is_none_or(|w| qp - j < w) {
+                                    0.0
+                                } else {
+                                    f32::NEG_INFINITY
+                                }
+                            })
                         })
-                    })
-                    .collect();
+                        .collect(),
+                    Some(t) => {
+                        let depth = tree_depths(t);
+                        let st = r.start;
+                        (0..n)
+                            .flat_map(|i| {
+                                let qp = st + depth[i];
+                                let depth = &depth;
+                                (0..len).map(move |j| {
+                                    let (seen, kp) = if j < st {
+                                        (true, j)
+                                    } else {
+                                        (tree_sees(t, i, j - st), st + depth[j - st])
+                                    };
+                                    if seen && window.is_none_or(|w| qp - kp < w) {
+                                        0.0
+                                    } else {
+                                        f32::NEG_INFINITY
+                                    }
+                                })
+                            })
+                            .collect()
+                    }
+                };
                 let mask = Tensor::from_vec(mask, (1, n, len), &self.device)?;
                 let p = self.attn_softmax(scores.broadcast_add(&mask)?, layer)?;
                 let o = p.matmul(&vr.contiguous()?)?; // [nh, n, dv]

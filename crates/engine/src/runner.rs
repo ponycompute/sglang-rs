@@ -325,6 +325,9 @@ impl Runner {
                 }
             }
         }
+        // Each row's token tree (EAGLE with topk > 1): parents of
+        // `tokens`, the root first.
+        let mut trees: Vec<Option<Vec<Option<usize>>>> = vec![None; rows.len()];
         if let Some(dm) = self.draft.as_mut() {
             // One batched draft run for every verify row.
             let idx: Vec<usize> = rows
@@ -345,16 +348,32 @@ impl Runner {
                         (r.rid, h.unwrap_or(&[]), max_drafts)
                     })
                     .collect();
-                let proposed = dm.propose(&reqs)?;
-                for (i, d) in idx.into_iter().zip(proposed) {
-                    drafts[i] = d.len();
-                    rows[i].tokens.extend(d);
+                match dm {
+                    Drafter::Eagle(e) if self.ngram.eagle_topk > 1 => {
+                        let (k, steps) = (self.ngram.eagle_topk, self.ngram.eagle_steps);
+                        let proposed = e.propose_tree(&reqs, k, steps)?;
+                        for (i, (d, parents)) in idx.into_iter().zip(proposed) {
+                            drafts[i] = d.len();
+                            rows[i].tokens.extend(d);
+                            let mut t = vec![None];
+                            t.extend(parents.into_iter().map(Some));
+                            trees[i] = Some(t);
+                        }
+                    }
+                    _ => {
+                        let proposed = dm.propose(&reqs)?;
+                        for (i, d) in idx.into_iter().zip(proposed) {
+                            drafts[i] = d.len();
+                            rows[i].tokens.extend(d);
+                        }
+                    }
                 }
             }
         }
         let inputs: Vec<RowInput> = rows
             .iter()
-            .map(|r| RowInput {
+            .zip(&trees)
+            .map(|(r, tree)| RowInput {
                 tokens: &r.tokens,
                 start: r.start,
                 kv_indices: &r.kv_indices[..r.start + r.tokens.len()],
@@ -366,6 +385,7 @@ impl Runner {
                     RowKind::Extend { sample: true } | RowKind::Decode => Logits::Last,
                     RowKind::Verify { .. } => Logits::All,
                 },
+                tree: tree.as_deref(),
             })
             .collect();
         let adapters: Vec<Option<usize>> = rows
@@ -389,7 +409,10 @@ impl Runner {
         let vocab = self.model.config().vocab_size;
 
         let mut out = Vec::with_capacity(rows.len());
-        for ((r, mut l), nd) in rows.iter().zip(logits).zip(drafts) {
+        for (((r, mut l), nd), tree) in rows.iter().zip(logits).zip(drafts).zip(&trees) {
+            // A verify row's accepted tokens: indices into `r.tokens`, the
+            // root first (a chain without a tree).
+            let mut path = vec![0usize];
             let mut res = RowResult {
                 rid: r.rid,
                 tokens: Vec::new(),
@@ -431,21 +454,43 @@ impl Runner {
                     }
                 }
                 RowKind::Verify { .. } => {
-                    // Draft i is accepted when the token sampled after the
+                    // A draft is accepted when the token sampled after the
                     // tokens before it equals it: exact for greedy, and for
                     // sampling the same as rejection sampling against a
-                    // one-token draft distribution.
-                    let draft = &r.tokens[1..];
-                    for j in 0..=nd {
+                    // one-token draft distribution. In a tree the walk
+                    // moves to the child holding the sampled token, as
+                    // SGLang's `verify_tree_greedy` does.
+                    let mut at = 0;
+                    loop {
                         if s.failed {
                             break;
                         }
-                        let t = s.sample_one(&mut l[j * vocab..(j + 1) * vocab]);
+                        let t = s.sample_one(&mut l[at * vocab..(at + 1) * vocab]);
                         let tok = t.token;
                         res.tokens.push(t);
-                        if j == nd || draft[j] != tok {
-                            break;
+                        let next = match tree {
+                            None => (at < nd && r.tokens[at + 1] == tok).then_some(at + 1),
+                            Some(p) => (at + 1..r.tokens.len())
+                                .find(|&c| p[c] == Some(at) && r.tokens[c] == tok),
+                        };
+                        match next {
+                            Some(c) => {
+                                at = c;
+                                path.push(c);
+                            }
+                            None => break,
                         }
+                    }
+                    if tree.is_some() {
+                        // Accepted KV rows move to the positions they now
+                        // hold.
+                        let moves: Vec<(usize, usize)> = path
+                            .iter()
+                            .enumerate()
+                            .skip(1)
+                            .map(|(m, &c)| (r.kv_indices[r.start + c], r.kv_indices[r.start + m]))
+                            .collect();
+                        self.kv.move_rows(&moves);
                     }
                 }
             }
@@ -458,7 +503,18 @@ impl Runner {
                     RowKind::Verify { .. } => res.tokens.len().min(r.tokens.len()),
                     _ => r.tokens.len(),
                 };
-                e.record(r.rid, r.start, n, &h[out.len()]);
+                let h = &h[out.len()];
+                if tree.is_some() {
+                    // The accepted path's rows, in order.
+                    let w = h.len() / r.tokens.len();
+                    let rows: Vec<f32> = path[..n]
+                        .iter()
+                        .flat_map(|&c| h[c * w..(c + 1) * w].iter().copied())
+                        .collect();
+                    e.record(r.rid, r.start, n, &rows);
+                } else {
+                    e.record(r.rid, r.start, n, h);
+                }
             }
             if let Some(t) = res.tokens.last() {
                 self.last_token.insert(r.rid, t.token);

@@ -1,5 +1,5 @@
-//! EAGLE (1/2) speculative decoding with linear drafts (SGLang's `EAGLE`
-//! algorithm with `--speculative-eagle-topk 1`).
+//! EAGLE (1/2) speculative decoding (SGLang's `EAGLE` algorithm): linear
+//! drafts with `--speculative-eagle-topk 1`, token trees above that.
 //!
 //! The draft head drafts from the target's final hidden states: its input
 //! at position `i` is the token at `i + 1` and the target's hidden state at
@@ -9,6 +9,16 @@
 //! draft on its own output hidden state, as SGLang's `draft_forward` does
 //! for a single top-1 branch. Verification is the same lossless check as
 //! for n-gram and draft-model drafts.
+//!
+//! With `topk > 1` the head grows a tree as SGLang's `draft_forward` does:
+//! the root's `topk` likeliest tokens start `topk` branches; each later
+//! step runs every branch, scores its `topk` children by the product of
+//! the probabilities along the path (`select_top_k_tokens`), and keeps the
+//! `topk` best of those `topk * topk` as the next branches. The tree sent
+//! to verification is the `num_draft_tokens` best of every candidate seen
+//! (`organize_draft_results`), in the order they were drafted. Branches
+//! write their KV into scratch slots of the head's pool, freed after
+//! drafting.
 //!
 //! The head keeps its own KV pool. Positions the target never computed
 //! (a prefix-cache hit) have no hidden state; the head sees zeros there,
@@ -126,6 +136,7 @@ impl EagleDraft {
                     start: *start,
                     kv_indices: &self.seqs[&reqs[*i].0].slots[..start + toks.len()],
                     logits: Logits::Last,
+                    tree: None,
                 })
                 .collect();
             let aux: Vec<f32> = active.iter().flat_map(|a| a.3.iter().copied()).collect();
@@ -146,6 +157,263 @@ impl EagleDraft {
         }
         Ok(out)
     }
+}
+
+/// A token tree from [`EagleDraft::propose_tree`]: the drafted tokens and
+/// each one's parent, an index into `[root] + tokens` (0 is the root, the
+/// token being verified).
+pub(crate) type DraftTree = (Vec<u32>, Vec<usize>);
+
+/// The bookkeeping of one request's tree draft, apart from the model
+/// (SGLang's `select_top_k_tokens` and `organize_draft_results`): every
+/// candidate as (score, token, parent candidate), and the branches still
+/// growing as (candidate, score).
+#[derive(Default)]
+pub(crate) struct Growth {
+    cands: Vec<(f32, u32, Option<usize>)>,
+    beams: Vec<(usize, f32)>,
+}
+
+impl Growth {
+    /// The root's `topk` likeliest tokens, best first, start the branches.
+    pub fn first(&mut self, top: &[(f32, u32)]) {
+        for &(p, t) in top {
+            self.beams.push((self.cands.len(), p));
+            self.cands.push((p, t, None));
+        }
+    }
+
+    /// Every branch's `topk` likeliest next tokens, in branch order. All
+    /// `topk * topk` children become candidates, scored by the path's
+    /// probability; the `topk` best become the branches. Returns, for each
+    /// new branch, the index of the branch it grew from.
+    pub fn step(&mut self, tops: &[Vec<(f32, u32)>], topk: usize) -> Vec<usize> {
+        let mut kids = Vec::new();
+        for (bi, (&(cand, score), top)) in self.beams.iter().zip(tops).enumerate() {
+            for &(p, t) in top {
+                kids.push((score * p, self.cands.len(), bi));
+                self.cands.push((score * p, t, Some(cand)));
+            }
+        }
+        kids.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        kids.truncate(topk);
+        self.beams = kids.iter().map(|&(s, c, _)| (c, s)).collect();
+        kids.iter().map(|k| k.2).collect()
+    }
+
+    /// The token of each growing branch.
+    pub fn tokens(&self) -> Vec<u32> {
+        self.beams.iter().map(|&(c, _)| self.cands[c].1).collect()
+    }
+
+    /// The `n` best candidates as a tree, in drafting order. A child never
+    /// outscores its parent, so the parent is kept too, except on a tie at
+    /// the cut; such a child is dropped (SGLang's tree builder leaves it
+    /// unreachable).
+    pub fn tree(&self, n: usize) -> DraftTree {
+        let c = &self.cands;
+        let mut best: Vec<usize> = (0..c.len()).collect();
+        best.sort_by(|&a, &b| c[b].0.total_cmp(&c[a].0).then(a.cmp(&b)));
+        best.truncate(n);
+        best.sort_unstable();
+        let mut at = vec![0usize; c.len()];
+        let (mut toks, mut parents) = (Vec::new(), Vec::new());
+        for &ci in &best {
+            let parent = match c[ci].2 {
+                None => 0,
+                Some(p) if at[p] > 0 => at[p],
+                Some(_) => continue,
+            };
+            toks.push(c[ci].1);
+            parents.push(parent);
+            at[ci] = toks.len();
+        }
+        (toks, parents)
+    }
+}
+
+/// What a growing branch needs to be fed to the head.
+struct Feed {
+    req: usize,
+    /// The head's output hidden state that predicted the branch's token.
+    hidden: Vec<f32>,
+    /// Scratch slots holding the KV of the branch's fed ancestors.
+    chain: Vec<usize>,
+}
+
+impl EagleDraft {
+    /// Token trees of up to `reqs[i].2` drafts after each history, grown
+    /// `steps` levels deep with `topk` branches. A request that cannot get
+    /// draft slots gets no drafts.
+    pub fn propose_tree(
+        &mut self,
+        reqs: &[(u64, &[u32], usize)],
+        topk: usize,
+        steps: usize,
+    ) -> Result<Vec<DraftTree>, String> {
+        let w = self.width;
+        let mut out: Vec<DraftTree> = vec![(Vec::new(), Vec::new()); reqs.len()];
+        // Feed each request's unseen real positions, as in `propose`.
+        let mut first: Vec<(usize, usize, Vec<u32>, Vec<f32>)> = Vec::new();
+        let scratch_per_req = topk * steps.saturating_sub(1);
+        // Scratch slots promised to the requests taken so far.
+        let mut reserved = 0;
+        for (i, &(rid, history, n)) in reqs.iter().enumerate() {
+            if n == 0 || history.len() < 2 || self.free.len() < reserved + scratch_per_req {
+                continue;
+            }
+            let last = history.len() - 1;
+            let seq = self.seqs.entry(rid).or_default();
+            let common = seq
+                .inputs
+                .iter()
+                .zip(&history[1..])
+                .take_while(|(a, b)| a == b)
+                .count()
+                .min(last - 1);
+            seq.inputs.truncate(common);
+            if seq.slots.len() < last {
+                let more = last - seq.slots.len();
+                if self.free.len() < more + reserved + scratch_per_req {
+                    continue;
+                }
+                let at = self.free.len() - more;
+                seq.slots.extend(self.free.drain(at..).rev());
+            }
+            let toks = history[common + 1..=last].to_vec();
+            let mut aux = vec![0.0; toks.len() * w];
+            let have = seq.hidden.len().min(last * w);
+            if have > common * w {
+                aux[..have - common * w].copy_from_slice(&seq.hidden[common * w..have]);
+            }
+            seq.inputs.extend_from_slice(&toks);
+            reserved += scratch_per_req;
+            first.push((i, common, toks, aux));
+        }
+        if first.is_empty() {
+            return Ok(out);
+        }
+        let inputs: Vec<RowInput> = first
+            .iter()
+            .map(|(i, start, toks, _)| RowInput {
+                tokens: toks,
+                start: *start,
+                kv_indices: &self.seqs[&reqs[*i].0].slots[..start + toks.len()],
+                logits: Logits::Last,
+                tree: None,
+            })
+            .collect();
+        let aux: Vec<f32> = first.iter().flat_map(|a| a.3.iter().copied()).collect();
+        let (logits, hidden) = self
+            .model
+            .forward_eagle(&inputs, &aux, &mut self.kv)
+            .map_err(|e| format!("EAGLE head: {e}"))?;
+        let mut growth: Vec<Growth> = (0..reqs.len()).map(|_| Growth::default()).collect();
+        // The growing branches of every request, request by request.
+        let mut feeds = Vec::new();
+        for (((i, _, _, _), l), h) in first.iter().zip(logits).zip(hidden) {
+            let top = top_k(&softmax(&l), topk);
+            growth[*i].first(&top);
+            for _ in &top {
+                feeds.push(Feed {
+                    req: *i,
+                    hidden: h[h.len() - w..].to_vec(),
+                    chain: Vec::new(),
+                });
+            }
+        }
+        let mut scratch = Vec::new();
+        for _ in 1..steps {
+            let slots: Vec<usize> = feeds
+                .iter()
+                .map(|_| self.free.pop().expect("scratch slots were checked"))
+                .collect();
+            scratch.extend_from_slice(&slots);
+            let toks: Vec<[u32; 1]> = (0..reqs.len())
+                .flat_map(|r| growth[r].tokens())
+                .map(|t| [t])
+                .collect();
+            let kvs: Vec<Vec<usize>> = feeds
+                .iter()
+                .zip(&slots)
+                .map(|(f, &s)| {
+                    let last = reqs[f.req].1.len() - 1;
+                    let mut kv = self.seqs[&reqs[f.req].0].slots[..last].to_vec();
+                    kv.extend_from_slice(&f.chain);
+                    kv.push(s);
+                    kv
+                })
+                .collect();
+            let inputs: Vec<RowInput> = kvs
+                .iter()
+                .zip(&toks)
+                .map(|(kv, t)| RowInput {
+                    tokens: t,
+                    start: kv.len() - 1,
+                    kv_indices: kv,
+                    logits: Logits::Last,
+                    tree: None,
+                })
+                .collect();
+            let aux: Vec<f32> = feeds
+                .iter()
+                .flat_map(|f| f.hidden.iter().copied())
+                .collect();
+            let (logits, hidden) = self
+                .model
+                .forward_eagle(&inputs, &aux, &mut self.kv)
+                .map_err(|e| format!("EAGLE head: {e}"))?;
+            let mut tops: Vec<Vec<Vec<(f32, u32)>>> = vec![Vec::new(); reqs.len()];
+            let mut outs: Vec<Vec<f32>> = Vec::with_capacity(feeds.len());
+            for ((f, l), h) in feeds.iter().zip(logits).zip(hidden) {
+                tops[f.req].push(top_k(&softmax(&l), topk));
+                outs.push(h[h.len() - w..].to_vec());
+            }
+            // Feeds are grouped by request: `base` is a request's first.
+            let mut next = Vec::with_capacity(feeds.len());
+            let mut base = 0;
+            for (r, t) in tops.iter().enumerate() {
+                if t.is_empty() {
+                    continue;
+                }
+                for from in growth[r].step(t, topk) {
+                    let parent = &feeds[base + from];
+                    let mut chain = parent.chain.clone();
+                    chain.push(slots[base + from]);
+                    next.push(Feed {
+                        req: r,
+                        hidden: outs[base + from].clone(),
+                        chain,
+                    });
+                }
+                base += t.len();
+            }
+            feeds = next;
+        }
+        self.free.extend(scratch);
+        for (i, g) in growth.iter().enumerate() {
+            out[i] = g.tree(reqs[i].2);
+        }
+        Ok(out)
+    }
+}
+
+fn softmax(l: &[f32]) -> Vec<f32> {
+    let m = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let e: Vec<f32> = l.iter().map(|x| (x - m).exp()).collect();
+    let s: f32 = e.iter().sum();
+    e.into_iter().map(|x| x / s).collect()
+}
+
+/// The `k` likeliest tokens as (probability, token), best first; ties go
+/// to the lower token id.
+fn top_k(p: &[f32], k: usize) -> Vec<(f32, u32)> {
+    let mut idx: Vec<u32> = (0..p.len() as u32).collect();
+    idx.sort_by(|&a, &b| p[b as usize].total_cmp(&p[a as usize]).then(a.cmp(&b)));
+    idx.into_iter()
+        .take(k)
+        .map(|t| (p[t as usize], t))
+        .collect()
 }
 
 fn argmax(l: &[f32]) -> u32 {
@@ -186,6 +454,7 @@ mod tests {
                     start: 0,
                     kv_indices: &slots[..last],
                     logits: Logits::Last,
+                    tree: None,
                 }],
                 &hidden[..last * w],
                 &mut kv,
@@ -202,6 +471,7 @@ mod tests {
                         start: pos,
                         kv_indices: &slots[..pos + 1],
                         logits: Logits::Last,
+                        tree: None,
                     }],
                     &g,
                     &mut kv,
@@ -223,6 +493,7 @@ mod tests {
                     start: 0,
                     kv_indices: &slots,
                     logits: Logits::None,
+                    tree: None,
                 }],
                 &[],
                 &mut kv,
@@ -271,5 +542,46 @@ mod tests {
         assert!(out[0].is_empty());
         // A one-token history has nothing to feed.
         assert!(d.propose(&[(3, &[1], 2)]).unwrap()[0].is_empty());
+    }
+
+    /// The tree SGLang's own `select_top_k_tokens` and
+    /// `organize_draft_results` build from the same draft distributions
+    /// (`parity/eagle_tree.py`).
+    #[test]
+    fn tree_growth_matches_sglang() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../../../parity/expected/eagle_tree.json")).unwrap();
+        let top = |v: &serde_json::Value| -> Vec<(f32, u32)> {
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|pt| {
+                    (
+                        pt[0].as_f64().unwrap() as f32,
+                        pt[1].as_u64().unwrap() as u32,
+                    )
+                })
+                .collect()
+        };
+        for c in cases.as_array().unwrap() {
+            let k = c["topk"].as_u64().unwrap() as usize;
+            let n = c["num_draft_tokens"].as_u64().unwrap() as usize;
+            let tables = c["tables"].as_array().unwrap();
+            let mut g = Growth::default();
+            g.first(&top(&tables[0][0]));
+            for t in &tables[1..] {
+                let tops: Vec<_> = t.as_array().unwrap().iter().map(top).collect();
+                g.step(&tops, k);
+            }
+            let (toks, parents) = g.tree(n - 1);
+            let want_toks: Vec<u32> = serde_json::from_value(c["tokens"].clone()).unwrap();
+            let want_parents: Vec<usize> = serde_json::from_value(c["parents"].clone()).unwrap();
+            assert_eq!(
+                (toks, parents),
+                (want_toks, want_parents),
+                "{}",
+                c["tables"]
+            );
+        }
     }
 }

@@ -504,6 +504,17 @@ impl Engine {
                         mcfg.vocab_size
                     )));
                 }
+                let tree = cfg.speculative.is_some_and(|s| s.eagle_topk > 1);
+                if tree && !d.is_eagle() {
+                    return Err(EngineError::InvalidRequest(
+                        "token-tree drafts (eagle topk > 1) need an EAGLE head".into(),
+                    ));
+                }
+                if tree && cfg.deterministic_inference {
+                    return Err(EngineError::InvalidRequest(
+                        "token-tree drafts are not batch-invariant: use eagle topk 1 with deterministic inference".into(),
+                    ));
+                }
                 if d.is_eagle() {
                     let mut e = eagle::EagleDraft::new(d, kv_capacity);
                     e.set_deterministic(cfg.deterministic_inference);

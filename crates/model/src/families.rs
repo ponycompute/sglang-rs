@@ -282,6 +282,7 @@ fn families_match_the_reference_forward() {
                     start: 0,
                     kv_indices: &slots,
                     logits: Logits::All,
+                    tree: None,
                 }],
                 &mut kv,
             )
@@ -301,6 +302,7 @@ fn families_match_the_reference_forward() {
                         start: s,
                         kv_indices: &slots[..e],
                         logits: Logits::All,
+                        tree: None,
                     }],
                     &mut kv,
                 )
@@ -349,6 +351,7 @@ fn families_match_transformers_on_pytorch() {
                     start: 0,
                     kv_indices: &slots[..TOKENS.len()],
                     logits: Logits::All,
+                    tree: None,
                 }],
                 &mut kv,
             )
@@ -386,6 +389,7 @@ fn families_match_transformers_on_pytorch() {
                         start: n - 1,
                         kv_indices: &slots[..n],
                         logits: Logits::All,
+                        tree: None,
                     }],
                     &mut kv,
                 )
@@ -411,6 +415,7 @@ fn families_are_batch_and_chunk_invariant_when_deterministic() {
             start: s,
             kv_indices: &slots[..e],
             logits: Logits::All,
+            tree: None,
         };
         let mut kv = m.new_kv_pool(2 * n);
         let alone = m.forward(&[row(0, n)], &mut kv).unwrap().remove(0);
@@ -423,6 +428,7 @@ fn families_are_batch_and_chunk_invariant_when_deterministic() {
                         start: 0,
                         kv_indices: &other_slots,
                         logits: Logits::All,
+                        tree: None,
                     },
                     row(0, n),
                 ],
@@ -496,6 +502,7 @@ fn length_dependent_rope_is_per_position() {
                     start: 0,
                     kv_indices: &slots,
                     logits: Logits::All,
+                    tree: None,
                 }],
                 &mut kv,
             )
@@ -607,6 +614,7 @@ fn eagle_head_matches_the_reference_forward() {
                 start: 0,
                 kv_indices: &slots,
                 logits: Logits::All,
+                tree: None,
             }],
             &aux,
             &mut kv,
@@ -629,6 +637,7 @@ fn eagle_head_matches_the_reference_forward() {
                     start: s,
                     kv_indices: &slots[..e],
                     logits: Logits::All,
+                    tree: None,
                 }],
                 &aux[s * h..e * h],
                 &mut kv,
@@ -651,6 +660,7 @@ fn target_hidden_states_are_the_embedding_outputs() {
         start: 0,
         kv_indices: &slots,
         logits,
+        tree: None,
     };
     let mut kv = target.new_kv_pool(64);
     let (l, hid) = target
@@ -696,6 +706,7 @@ fn eagle_head_loads_from_an_eagle_checkpoint_directory() {
                 start: 0,
                 kv_indices: &slots,
                 logits: Logits::All,
+                tree: None,
             }],
             &aux,
             &mut kv,
@@ -735,6 +746,7 @@ fn chunked_logits(m: &Llama, dtype: crate::KvDtype) -> (Vec<f32>, KvPool) {
                     start: s,
                     kv_indices: &slots[..e],
                     logits: Logits::All,
+                    tree: None,
                 }],
                 &mut kv,
             )

@@ -26,6 +26,7 @@ fn full(m: &Llama, toks: &[u32], slots: &[usize]) -> Vec<f32> {
             start: 0,
             kv_indices: slots,
             logits: Logits::All,
+            tree: None,
         }],
         &mut kv,
     )
@@ -62,6 +63,7 @@ fn chunked_prefill_matches_full_prefill() {
                     start: s,
                     kv_indices: &slots[..e],
                     logits: Logits::All,
+                    tree: None,
                 }],
                 &mut kv,
             )
@@ -91,6 +93,7 @@ fn decode_steps_match_extend_logits() {
             start: 0,
             kv_indices: &slots[..5],
             logits: Logits::None,
+            tree: None,
         }],
         &mut kv,
     )
@@ -103,6 +106,7 @@ fn decode_steps_match_extend_logits() {
                     start: p,
                     kv_indices: &slots[..p + 1],
                     logits: Logits::Last,
+                    tree: None,
                 }],
                 &mut kv,
             )
@@ -131,6 +135,7 @@ fn prefix_reuse_across_requests() {
             start: 0,
             kv_indices: &slots_a,
             logits: Logits::Last,
+            tree: None,
         }],
         &mut kv,
     )
@@ -142,6 +147,7 @@ fn prefix_reuse_across_requests() {
                 start: 6,
                 kv_indices: &slots_b,
                 logits: Logits::All,
+                tree: None,
             }],
             &mut kv,
         )
@@ -167,6 +173,7 @@ fn mixed_batch_matches_separate_runs() {
             start: 0,
             kv_indices: &sb[..3],
             logits: Logits::None,
+            tree: None,
         }],
         &mut kv,
     )
@@ -179,12 +186,14 @@ fn mixed_batch_matches_separate_runs() {
                     start: 0,
                     kv_indices: &sa,
                     logits: Logits::Last,
+                    tree: None,
                 },
                 RowInput {
                     tokens: &b[3..],
                     start: 3,
                     kv_indices: &sb,
                     logits: Logits::Last,
+                    tree: None,
                 },
             ],
             &mut kv,
@@ -253,6 +262,7 @@ fn last_hidden(m: &Llama, toks: &[u32]) -> Vec<f32> {
             start: 0,
             kv_indices: &slots,
             logits: Logits::HiddenLast,
+            tree: None,
         }],
         &mut kv,
     )
@@ -306,6 +316,7 @@ fn sequence_classification_head_scores_the_last_hidden_state() {
                     start: 0,
                     kv_indices: &[0, 1, 2, 3],
                     logits: Logits::Last,
+                    tree: None,
                 }],
                 &mut kv,
             )
@@ -358,4 +369,59 @@ fn classification_labels_come_from_the_config() {
     assert_eq!(c2.label_names(), vec!["LABEL_0", "LABEL_1", "LABEL_2"]);
     c2.architectures = vec!["InternLM2ForRewardModel".into()];
     assert!(!c2.is_supported());
+}
+
+#[test]
+fn tree_rows_match_each_path_run_alone() {
+    // A prefix in cache, then a token tree: root 0; 1 and 2 under it; 3
+    // under 1; 4 under 2; 5 under 3. Each token's logits must be those of
+    // its root-to-token path run as a plain sequence.
+    let (m, cfg) = model();
+    let v = cfg.vocab_size;
+    let prefix = tokens(6);
+    let tree = [5u32, 40, 41, 77, 78, 120];
+    let parents = [None, Some(0), Some(0), Some(1), Some(2), Some(3)];
+    let mut kv = m.new_kv_pool(64);
+    let slots: Vec<usize> = (10..10 + prefix.len() + tree.len()).collect();
+    let row = |toks, start, kv_indices, logits, tree| RowInput {
+        tokens: toks,
+        start,
+        kv_indices,
+        logits,
+        tree,
+    };
+    m.forward(&[row(&prefix, 0, &slots[..6], Logits::None, None)], &mut kv)
+        .unwrap();
+    let got = m
+        .forward(
+            &[row(&tree, 6, &slots, Logits::All, Some(&parents))],
+            &mut kv,
+        )
+        .unwrap()
+        .remove(0);
+    for i in 0..tree.len() {
+        let mut path = vec![i];
+        while let Some(p) = parents[*path.last().unwrap()] {
+            path.push(p);
+        }
+        path.reverse();
+        let mut seq = prefix.clone();
+        seq.extend(path.iter().map(|&j| tree[j]));
+        let s: Vec<usize> = (0..seq.len()).collect();
+        let want = full(&m, &seq, &s);
+        let last = &want[(seq.len() - 1) * v..];
+        let d = max_diff(&got[i * v..(i + 1) * v], last);
+        assert!(d < 1e-4, "tree token {i} differs by {d}");
+    }
+}
+
+#[test]
+fn kv_rows_move_within_a_pool() {
+    let mut kv = KvPool::with_dtype(2, 8, 3, KvDtype::Bf16);
+    kv.write(1, 5, &[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]);
+    kv.move_rows(&[(5, 2)]);
+    assert_eq!(
+        kv.gather(1, &[2]),
+        (vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0])
+    );
 }

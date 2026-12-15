@@ -7,6 +7,7 @@ are in `expected/`; the Rust tests read them, so `cargo test` needs no Python.
 | Area | SGLang code | Rust test | Inputs |
 |---|---|---|---|
 | Tool-call parsers | `FunctionCallParser` | `crates/function-call/tests/parity.rs` | every input of the crate's unit tests, plus a plain-text reply per parser |
+| EAGLE tree drafts | `select_top_k_tokens`, `organize_draft_results` (and the parent lookup of `sgl_build_tree_kernel_efficient`) | `tree_growth_matches_sglang` in `crates/engine/src/eagle.rs` | 8 random draft-head distributions, topk 2 to 8, 2 to 6 steps (`parity/eagle_tree.py`, run with torch) |
 | Reasoning parsers | `ReasoningParser` | `crates/reasoning/tests/parity.rs` | inputs built from each detector's own markers, plus format-specific ones (`EXTRA` in `reasoning.py`), each K2 Horizon effort level and two sample `response_template`s (`OPTIONS`) |
 
 Each input is parsed four ways: whole (`parse_non_stream` / `parse_complete`)

@@ -120,6 +120,7 @@ fn run(m: &Llama, rows: &[(&[u32], Option<usize>)]) -> Vec<Vec<f32>> {
             start: 0,
             kv_indices: s,
             logits: Logits::All,
+            tree: None,
         })
         .collect();
     let adapters: Vec<Option<usize>> = rows.iter().map(|(_, a)| *a).collect();
@@ -227,6 +228,7 @@ fn two_adapters_and_slots() {
         start: 0,
         kv_indices: &slots,
         logits: Logits::Last,
+        tree: None,
     };
     assert!(m.forward_lora(&[row], &[Some(s1)], &mut kv).is_err());
     let (c3, t3, _) = adapter_for(&c, &Llama::random_weights(&c, 1, &dev).unwrap(), 2, 2.0, 13);

@@ -73,7 +73,7 @@ struct Args {
     #[arg(long, default_value = "lru", value_parser = clap::builder::PossibleValuesParser::new(sglang_scheduler::EvictionPolicy::NAMES))]
     radix_eviction_policy: String,
     /// NGRAM (prompt lookup), STANDALONE (a draft model) or EAGLE (an
-    /// EAGLE-1/2 head; linear drafts only). The draft comes from
+    /// EAGLE-1/2 head; token trees with --speculative-eagle-topk > 1). The draft comes from
     /// --speculative-draft-model-path. EAGLE3 and NEXTN are not ported.
     #[arg(long)]
     speculative_algorithm: Option<String>,
@@ -86,7 +86,9 @@ struct Args {
     /// EAGLE draft steps (defaults to --speculative-num-draft-tokens - 1).
     #[arg(long)]
     speculative_num_steps: Option<usize>,
-    /// EAGLE branching; only 1 (a single chain) is ported.
+    /// EAGLE branching: 1 drafts a single chain of --speculative-num-steps
+    /// tokens; above 1, a tree of --speculative-num-draft-tokens tokens
+    /// (the root included) --speculative-num-steps deep.
     #[arg(long)]
     speculative_eagle_topk: Option<usize>,
     /// llguidance, outlines or none.
@@ -376,17 +378,28 @@ fn main() -> Result<(), String> {
                     "EAGLE speculative decoding needs --speculative-draft-model-path".into(),
                 );
             }
-            if a.speculative_eagle_topk.is_some_and(|k| k != 1) {
-                return Err("--speculative-eagle-topk > 1 (tree drafts) is not ported".into());
-            }
+            let topk = a.speculative_eagle_topk.unwrap_or(1).max(1);
             let steps = a
                 .speculative_num_steps
                 .unwrap_or(a.speculative_num_draft_tokens.saturating_sub(1))
                 .max(1);
-            Some(NgramConfig {
-                num_draft_tokens: steps,
-                ..Default::default()
-            })
+            if topk == 1 {
+                Some(NgramConfig {
+                    num_draft_tokens: steps,
+                    ..Default::default()
+                })
+            } else {
+                // A tree: --speculative-num-draft-tokens counts the root.
+                if a.speculative_num_draft_tokens < 2 {
+                    return Err("--speculative-num-draft-tokens must be at least 2".into());
+                }
+                Some(NgramConfig {
+                    num_draft_tokens: a.speculative_num_draft_tokens - 1,
+                    eagle_topk: topk,
+                    eagle_steps: steps,
+                    ..Default::default()
+                })
+            }
         }
         Some(s) => {
             return Err(format!(

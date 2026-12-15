@@ -549,6 +549,7 @@ fn reference_prompt_logprobs(prompt: &[u32]) -> Vec<f32> {
         start: 0,
         kv_indices: &slots,
         logits: sglang_model::Logits::All,
+        tree: None,
     }];
     let l = model.forward(&rows, &mut kv).unwrap().remove(0);
     let v = mcfg.vocab_size;
@@ -626,6 +627,7 @@ fn reference_hidden(prompt: &[u32]) -> Vec<Vec<f32>> {
         start: 0,
         kv_indices: &slots,
         logits: sglang_model::Logits::HiddenAll,
+        tree: None,
     }];
     let h = model.forward(&rows, &mut kv).unwrap().remove(0);
     h.chunks_exact(mcfg.hidden_size)
@@ -1033,6 +1035,7 @@ fn classification_models_score_the_last_token_and_refuse_generation() {
                 start: 0,
                 kv_indices: &slots,
                 logits: sglang_model::Logits::HiddenLast,
+                tree: None,
             }],
             &mut kv,
         )
@@ -1132,6 +1135,115 @@ fn eagle_speculation_gives_the_same_greedy_tokens() {
         assert!(again.iter().any(|c| c.cached_tokens > 0));
         assert_eq!(ids(&plain), ids(&again));
     }
+}
+
+/// An engine over a 6-token model, optionally with an EAGLE head drafting
+/// `topk`-wide trees of `nodes` tokens `steps` deep: a vocabulary this
+/// small makes the random head's drafts often right, so verification
+/// accepts (and moves) tree tokens.
+fn small_vocab_engine(spec: Option<(usize, usize, usize)>, chunk: Option<usize>) -> Engine {
+    let tok = Arc::new(test_tokenizer());
+    let mcfg = ModelConfig::tiny(6);
+    let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
+    let mut c = EngineConfig::new(512);
+    c.scheduler.new_token_ratio = None;
+    c.scheduler.chunked_prefill_size = chunk;
+    let Some((topk, steps, nodes)) = spec else {
+        return Engine::new(model, tok, c).unwrap();
+    };
+    let mut ecfg = mcfg.clone();
+    ecfg.architectures = vec!["LlamaForCausalLMEagle".into()];
+    ecfg.num_hidden_layers = 1;
+    let head = Llama::random_eagle(&ecfg, 4, &model).unwrap();
+    c.speculative = Some(NgramConfig {
+        num_draft_tokens: nodes,
+        eagle_topk: topk,
+        eagle_steps: steps,
+        ..Default::default()
+    });
+    Engine::with_draft_model(model, Some(head), tok, c).unwrap()
+}
+
+fn small_vocab_prompts(params: &SamplingParams) -> Vec<GenerateRequest> {
+    [
+        vec![1u32, 2, 3, 4, 5, 0, 1, 2],
+        vec![3, 3, 3, 1],
+        vec![5, 4],
+    ]
+    .into_iter()
+    .map(|input_ids| GenerateRequest {
+        input_ids,
+        sampling_params: params.clone(),
+        ..Default::default()
+    })
+    .collect()
+}
+
+#[test]
+fn eagle_tree_drafts_give_the_same_greedy_tokens() {
+    let plain = small_vocab_engine(None, None)
+        .generate(small_vocab_prompts(&greedy(24)))
+        .unwrap();
+    for (topk, steps, nodes) in [(1, 3, 3), (2, 3, 5), (3, 3, 7), (3, 4, 9)] {
+        for chunk in [None, Some(3)] {
+            let mut e = small_vocab_engine(Some((topk, steps, nodes)), chunk);
+            let spec = e.generate(small_vocab_prompts(&greedy(24))).unwrap();
+            let what = format!("topk {topk} steps {steps} nodes {nodes} chunk {chunk:?}");
+            assert_eq!(ids(&plain), ids(&spec), "{what}");
+            let s = e.stats();
+            assert!(
+                s.spec_accepted > 0 && s.spec_accepted <= s.spec_drafts,
+                "{what} {s:?}"
+            );
+            // Cached prompts: same tokens again.
+            let again = e.generate(small_vocab_prompts(&greedy(24))).unwrap();
+            assert_eq!(ids(&plain), ids(&again), "{what} cached");
+        }
+    }
+}
+
+#[test]
+fn eagle_tree_drafts_keep_seeded_sampling_valid() {
+    let params = SamplingParams {
+        temperature: 0.8,
+        max_new_tokens: Some(20),
+        ignore_eos: true,
+        sampling_seed: Some(5),
+        ..Default::default()
+    };
+    let mut e = small_vocab_engine(Some((3, 3, 7)), None);
+    for c in e.generate(small_vocab_prompts(&params)).unwrap() {
+        assert_eq!(c.token_ids.len(), 20);
+        assert!(c.token_ids.iter().all(|&t| t < 6));
+    }
+    assert!(e.stats().spec_accepted > 0);
+}
+
+#[test]
+fn eagle_tree_drafts_are_refused_without_a_head_or_when_deterministic() {
+    let tok = Arc::new(test_tokenizer());
+    let mcfg = ModelConfig::tiny(6);
+    let dev = sglang_model::test_device();
+    let tree = NgramConfig {
+        num_draft_tokens: 5,
+        eagle_topk: 2,
+        eagle_steps: 2,
+        ..Default::default()
+    };
+    let mut c = EngineConfig::new(256);
+    c.speculative = Some(tree);
+    let model = Llama::random(&mcfg, 11, &dev).unwrap();
+    let draft = Llama::random(&mcfg, 12, &dev).unwrap();
+    let err = Engine::with_draft_model(model, Some(draft), tok.clone(), c.clone()).err();
+    assert!(format!("{err:?}").contains("EAGLE head"), "{err:?}");
+    c.deterministic_inference = true;
+    let model = Llama::random(&mcfg, 11, &dev).unwrap();
+    let mut ecfg = mcfg.clone();
+    ecfg.architectures = vec!["LlamaForCausalLMEagle".into()];
+    ecfg.num_hidden_layers = 1;
+    let head = Llama::random_eagle(&ecfg, 4, &model).unwrap();
+    let err = Engine::with_draft_model(model, Some(head), tok, c).err();
+    assert!(format!("{err:?}").contains("batch-invariant"), "{err:?}");
 }
 
 #[test]

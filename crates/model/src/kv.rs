@@ -259,6 +259,28 @@ impl KvPool {
         }
     }
 
+    /// Copies the K and V rows of every layer within this pool, per
+    /// `(source, destination)` pair, in order (SGLang's
+    /// `move_accept_tokens_to_target_kvcache` after a tree verify).
+    pub fn move_rows(&mut self, pairs: &[(usize, usize)]) {
+        let (w, vw) = (self.width, self.v_width);
+        for layer in 0..self.k.len() {
+            for &(s, d) in pairs {
+                assert!(s < self.capacity && d < self.capacity, "slot past capacity");
+                if s == d {
+                    continue;
+                }
+                let mut buf = Vec::with_capacity(w.max(vw));
+                for (rows, w) in [(&mut self.k[layer], w), (&mut self.v[layer], vw)] {
+                    buf.clear();
+                    rows.read(s * w, w, &mut buf);
+                    // Stored values round-trip exactly through f32.
+                    rows.write(d * w, &buf);
+                }
+            }
+        }
+    }
+
     /// The stored K and V rows of `slots` as raw little-endian bytes: per
     /// layer, the K rows of the slots in order, then their V rows (one page
     /// file of the HiCache storage tier).

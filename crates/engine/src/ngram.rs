@@ -13,6 +13,11 @@ pub struct NgramConfig {
     pub max_match: usize,
     /// Shortest suffix to look up (SGLang: `--speculative-ngram-min-match-window-size`).
     pub min_match: usize,
+    /// EAGLE branching (`--speculative-eagle-topk`): above 1 the head
+    /// drafts a token tree of `num_draft_tokens` nodes.
+    pub eagle_topk: usize,
+    /// EAGLE tree depth (`--speculative-num-steps`), with `eagle_topk > 1`.
+    pub eagle_steps: usize,
 }
 
 impl Default for NgramConfig {
@@ -21,6 +26,8 @@ impl Default for NgramConfig {
             num_draft_tokens: 4,
             max_match: 4,
             min_match: 1,
+            eagle_topk: 1,
+            eagle_steps: 0,
         }
     }
 }
@@ -56,6 +63,8 @@ mod tests {
             num_draft_tokens: 3,
             max_match: 3,
             min_match: 1,
+            eagle_topk: 1,
+            eagle_steps: 0,
         };
         // "1 2 3 4 5 ... 1 2" -> "3 4 5"
         assert_eq!(propose(&[1, 2, 3, 4, 5, 9, 1, 2], &cfg), vec![3, 4, 5]);

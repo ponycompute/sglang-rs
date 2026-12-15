@@ -615,8 +615,7 @@ the pass batched together. A request whose slots cannot grow gets no drafts
 that step and decodes normally. Slots return to the free list when the
 request is freed.
 
-EAGLE (`crates/engine/src/eagle.rs`, SGLang's `EAGLE` with
-`--speculative-eagle-topk 1`) uses the same hooks with a head that drafts
+EAGLE (`crates/engine/src/eagle.rs`, SGLang's `EAGLE`) uses the same hooks with a head that drafts
 from the target's hidden states. `Llama` gains an `eagle_fc` and
 `forward_eagle`: the input is `fc(cat(embedding, hidden))`, layer 0 has no
 input norm and there is no final norm, as in SGLang's `llama_eagle.py`;
@@ -630,11 +629,37 @@ state at `i`. Before a step it keeps the positions whose input tokens still
 match the history, feeds the rest in one extend row, then runs one
 decode round per draft on its own output hidden state. Positions skipped
 by a prefix-cache hit have no hidden state and read zeros; this only
-lowers acceptance. Tree drafts (top-k > 1), EAGLE3's auxiliary hidden
-states and the hot-token vocabulary map are not ported. Checked against
+lowers acceptance.
+
+With `--speculative-eagle-topk k > 1` the head drafts a token tree, as
+SGLang's `draft_forward` does: the root's `k` likeliest tokens start `k`
+branches; each of the `--speculative-num-steps - 1` later steps feeds
+every branch (its KV chain is the request's head slots plus scratch slots
+for its fed ancestors, so no tree mask is needed in the head), scores
+the `k * k` children by the product of the probabilities on their path
+and keeps the `k` best as branches; the tree is the
+`--speculative-num-draft-tokens - 1` best candidates in drafting order
+(`Growth` in `eagle.rs`, SGLang's `select_top_k_tokens` and
+`organize_draft_results`). Verification runs the tree as one row:
+`RowInput::tree` gives each token's parent, the token sits at the row's
+start plus its depth, and the attention mask lets it see the cached
+positions and its ancestors (SGLang's tree mask). The runner walks from
+the root, sampling at each node and moving to the child holding the
+sampled token (`verify_tree_greedy`; for sampling the same draw-and-match
+as linear drafts), then moves the accepted tokens' KV rows to the slots
+the scheduler expects them in (`KvPool::move_rows`,
+`move_accept_tokens_to_target_kvcache`) and records their hidden states
+for the head. Tree verification is not batch-invariant and is refused
+with deterministic inference. EAGLE3's auxiliary hidden states and the
+hot-token vocabulary map are not ported. Checked against
 an independent NumPy forward of the head (`tools/reference/hf_forward.py`)
 and, end to end, for unchanged greedy tokens with chunked prefill and a
-cached prefix. No trained EAGLE checkpoint could be downloaded here, so
+cached prefix; tree drafts also for unchanged greedy tokens over a
+6-token vocabulary (where the random head's trees are often accepted, so
+off-chain tokens get accepted and their KV moved), tree attention against
+running each root-to-token path alone, and the tree shape against
+SGLang's own selection code on random distributions
+(`parity/eagle_tree.py`). No trained EAGLE checkpoint could be downloaded here, so
 acceptance rates on real heads are not measured.
 
 Text: each token goes through `IncrementalDetokenizer::step`; stop strings

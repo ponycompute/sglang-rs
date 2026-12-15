@@ -22,6 +22,7 @@ use std::thread::JoinHandle;
 
 use lora_registry::{read_adapter, LoraRegistry};
 use sglang_grammar::{GrammarBackend, GrammarConfig, GrammarSpec};
+pub use sglang_model::KvDtype;
 use sglang_model::{Device, Llama, LoraAdapter, ModelConfig};
 use sglang_sampling::{
     check_finish, stop_tokens, CustomLogitProcessor, FinishReason, SamplingParams, SplitMix64,
@@ -65,6 +66,9 @@ pub struct EngineConfig {
     /// LoRA serving. The per-batch adapter limit is
     /// `scheduler.max_loras_per_batch`.
     pub lora: LoraConfig,
+    /// How the target model's KV pool (and the host tier) store values
+    /// (`--kv-cache-dtype`). Draft models keep f32 pools.
+    pub kv_cache_dtype: KvDtype,
 }
 
 impl EngineConfig {
@@ -78,6 +82,7 @@ impl EngineConfig {
             random_seed: 0,
             deterministic_inference: false,
             lora: LoraConfig::default(),
+            kv_cache_dtype: KvDtype::F32,
         }
     }
 }
@@ -513,7 +518,15 @@ impl Engine {
             None => None,
         };
         let host_capacity = cfg.scheduler.hicache.map(|h| h.host_capacity);
-        let runner = Runner::new(model, kv_capacity, ngram, draft, mask_vocab, host_capacity);
+        let runner = Runner::new(
+            model,
+            kv_capacity,
+            ngram,
+            draft,
+            mask_vocab,
+            host_capacity,
+            cfg.kv_cache_dtype,
+        );
         let runner = if cfg.overlap {
             let (tx, worker_rx) = channel::<RunnerMsg>();
             let (worker_tx, rx) = channel();

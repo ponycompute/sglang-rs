@@ -1134,3 +1134,37 @@ fn eagle_speculation_keeps_seeded_sampling_valid() {
         assert_eq!(c.token_ids.len(), 16);
     }
 }
+
+#[test]
+fn quantized_kv_cache_reuses_prefixes_and_host_copies_with_the_same_tokens() {
+    let a = "the cat sat on the mat and then the dog sat on the log and slept";
+    let b = "abc abc abc hello world hello world abc abc abc hello world again";
+    let a2 = "the cat sat on the mat and then the dog sat on the log and woke up";
+    for dtype in [KvDtype::Bf16, KvDtype::Fp8E4M3, KvDtype::Fp8E5M2] {
+        // A fresh engine with the same KV dtype is the reference.
+        let mut fresh = engine_with(|c| c.kv_cache_dtype = dtype);
+        let want = fresh.generate(vec![req(&fresh, a2, greedy(8))]).unwrap();
+        // A cached prefix (straight from the radix cache, or evicted to the
+        // host tier and loaded back) holds the same rounded rows a fresh
+        // prefill writes, so the tokens match.
+        for hicache in [false, true] {
+            let mut e = engine_with(|c| {
+                c.kv_cache_dtype = dtype;
+                if hicache {
+                    c.scheduler.kv_capacity = 96;
+                    c.scheduler.hicache = Some(HiCacheConfig { host_capacity: 256 });
+                }
+            });
+            e.generate(vec![req(&e, a, greedy(8))]).unwrap();
+            if hicache {
+                e.generate(vec![req(&e, b, greedy(8))]).unwrap();
+            }
+            let out = e.generate(vec![req(&e, a2, greedy(8))]).unwrap();
+            assert!(out[0].cached_tokens > 10, "{dtype:?}: {:?}", out[0]);
+            if hicache {
+                assert!(e.hicache_stats().unwrap().loaded_back_tokens > 0);
+            }
+            assert_eq!(ids(&want), ids(&out), "{dtype:?} hicache {hicache}");
+        }
+    }
+}

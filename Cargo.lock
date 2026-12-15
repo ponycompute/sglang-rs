@@ -1888,6 +1888,8 @@ version = "0.1.0"
 dependencies = [
  "candle-core",
  "candle-nn",
+ "float8 0.6.1",
+ "half",
  "serde",
  "serde_json",
 ]

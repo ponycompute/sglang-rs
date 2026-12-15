@@ -175,6 +175,10 @@ struct Args {
     /// cpu, or cuda (needs a build with `--features cuda`; untested).
     #[arg(long, default_value = "cpu")]
     device: String,
+    /// KV cache storage: auto (f32), bf16 / bfloat16, fp8_e4m3, fp8_e5m2.
+    /// Values are rounded when stored; attention runs in f32.
+    #[arg(long, default_value = "auto")]
+    kv_cache_dtype: String,
     /// Data-parallel replicas: each loads the whole model and runs its
     /// own engine thread with its own KV pool of --max-total-tokens.
     #[arg(long, alias = "data-parallel-size", default_value_t = 1)]
@@ -411,6 +415,7 @@ fn main() -> Result<(), String> {
         ec.scheduler.max_loras_per_batch = Some(a.max_loras_per_batch);
     }
     ec.scheduler.enable_session_radix_cache = a.enable_session_radix_cache;
+    ec.kv_cache_dtype = sglang_engine::KvDtype::parse(&a.kv_cache_dtype)?;
     if a.enable_hierarchical_cache {
         if a.hicache_write_policy != "write_back" {
             return Err(format!(
@@ -422,8 +427,12 @@ fn main() -> Result<(), String> {
             let mcfg = model_cfg
                 .clone()
                 .unwrap_or_else(|| ModelConfig::tiny(tokenizer.vocab_size()));
-            // f32 K and V rows for every layer.
-            let per_token = mcfg.num_hidden_layers * 2 * mcfg.num_kv_heads() * mcfg.head_dim() * 4;
+            // K and V rows for every layer, in the KV cache's dtype.
+            let per_token = mcfg.num_hidden_layers
+                * 2
+                * mcfg.num_kv_heads()
+                * mcfg.head_dim()
+                * ec.kv_cache_dtype.bytes();
             (a.hicache_size as usize * 1_000_000_000) / per_token.max(1)
         } else {
             let ratio = a.hicache_ratio.unwrap_or(2.0);
@@ -495,6 +504,7 @@ fn main() -> Result<(), String> {
         "device": a.device,
     });
     args_json["dp_size"] = json!(a.dp_size);
+    args_json["kv_cache_dtype"] = json!(a.kv_cache_dtype);
     args_json["load_balance_method"] = json!(a.load_balance_method);
 
     let name = a.served_model_name.clone().unwrap_or(model_name);

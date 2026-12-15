@@ -407,3 +407,66 @@ fn eagle_head_loads_from_an_eagle_checkpoint_directory() {
     assert!(err.contains("unsupported"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Logits of `TOKENS` run as a 6-token prefill and then one token at a
+/// time, so later positions read the earlier ones back from the pool.
+fn chunked_logits(m: &Llama, dtype: crate::KvDtype) -> (Vec<f32>, KvPool) {
+    let slots: Vec<usize> = (0..TOKENS.len()).collect();
+    let mut kv = m.new_kv_pool_as(TOKENS.len(), dtype);
+    let mut out = Vec::new();
+    let mut ends = vec![6];
+    ends.extend(7..=TOKENS.len());
+    let mut s = 0;
+    for e in ends {
+        out.extend(
+            m.forward(
+                &[RowInput {
+                    tokens: &TOKENS[s..e],
+                    start: s,
+                    kv_indices: &slots[..e],
+                    logits: Logits::All,
+                }],
+                &mut kv,
+            )
+            .unwrap()
+            .remove(0),
+        );
+        s = e;
+    }
+    (out, kv)
+}
+
+#[test]
+fn quantized_kv_cache_stores_rounded_rows_and_stays_close() {
+    use crate::KvDtype;
+    let cfg = ModelConfig::tiny(64);
+    let m = Llama::random(&cfg, 3, &Device::Cpu).unwrap();
+    let (exact, kv32) = chunked_logits(&m, KvDtype::F32);
+    let slots: Vec<usize> = (0..TOKENS.len()).collect();
+    for (dtype, tol) in [
+        (KvDtype::Bf16, 0.02),
+        (KvDtype::Fp8E5M2, 0.4),
+        (KvDtype::Fp8E4M3, 0.2),
+    ] {
+        let (got, kv) = chunked_logits(&m, dtype);
+        // Each stored row is the exact row rounded once to the dtype: the
+        // first prefill writes the same K and V either way.
+        let mut want = KvPool::with_dtype(1, TOKENS.len(), kv32.width(), dtype);
+        let (k32, v32) = kv32.gather(0, &slots[..6]);
+        let w = kv32.width();
+        for i in 0..6 {
+            want.write(0, i, &k32[i * w..(i + 1) * w], &v32[i * w..(i + 1) * w]);
+        }
+        assert_eq!(
+            kv.gather(0, &slots[..6]),
+            want.gather(0, &slots[..6]),
+            "{dtype:?}"
+        );
+        let diff = max_diff(&got, &exact);
+        assert!(
+            diff > 0.0,
+            "{dtype:?}: the pool should be read back rounded"
+        );
+        assert!(diff < tol, "{dtype:?}: logits differ by {diff}");
+    }
+}

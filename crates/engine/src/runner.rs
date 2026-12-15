@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use sglang_grammar::{Grammar, TokenBitmask};
 use std::sync::Arc;
 
-use sglang_model::{KvPool, Llama, Logits, LoraAdapter, RowInput};
+use sglang_model::{KvDtype, KvPool, Llama, Logits, LoraAdapter, RowInput};
 use sglang_sampling::{
     apply_logit_bias, sample_watermarked, CustomLogitProcessor, PenaltyState, SamplingParams,
     SplitMix64, Watermark, WatermarkSettings,
@@ -181,9 +181,10 @@ impl Runner {
         draft: Option<Drafter>,
         mask_vocab: usize,
         host_capacity: Option<usize>,
+        kv_dtype: KvDtype,
     ) -> Self {
-        let kv = model.new_kv_pool(kv_capacity);
-        let host = host_capacity.map(|c| model.new_kv_pool(c));
+        let kv = model.new_kv_pool_as(kv_capacity, kv_dtype);
+        let host = host_capacity.map(|c| model.new_kv_pool_as(c, kv_dtype));
         Runner {
             host,
             model,

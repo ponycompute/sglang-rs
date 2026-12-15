@@ -838,7 +838,17 @@ impl Llama {
 
     /// A KV pool sized for this model.
     pub fn new_kv_pool(&self, capacity: usize) -> KvPool {
-        KvPool::new(self.cfg.num_hidden_layers, capacity, self.cfg.kv_width())
+        self.new_kv_pool_as(capacity, crate::KvDtype::F32)
+    }
+
+    /// A KV pool sized for this model, storing values as `dtype`.
+    pub fn new_kv_pool_as(&self, capacity: usize, dtype: crate::KvDtype) -> KvPool {
+        KvPool::with_dtype(
+            self.cfg.num_hidden_layers,
+            capacity,
+            self.cfg.kv_width(),
+            dtype,
+        )
     }
 
     /// Runs the rows, writes their KV into `kv`, and returns, per row, the

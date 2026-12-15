@@ -456,6 +456,22 @@ non-interleaved Hugging Face layout with precomputed cos/sin tables.
 prefill chunk, a normal step, and speculative verification or prompt
 logprobs.
 
+`--kv-cache-dtype` sets how the pool stores K and V (`KvDtype`): `auto`
+(f32 here), `bf16`, `fp8_e4m3` or `fp8_e5m2`. Rows are rounded to the
+store dtype when written and widened back to f32 when gathered, as
+SGLang's `set_kv_buffer` casts into the pool's store dtype; the conversion
+follows PyTorch's casts (round to nearest even, E4M3 turns values from 480
+up into NaN, E5M2 overflows to infinity from 61440). Because attention
+reads every position back from the pool, even inside the prefill that
+wrote it, a prefix served from the radix cache or loaded back from the
+host tier gives the same tokens as a fresh prefill with the same dtype
+(`quantized_kv_cache_reuses_prefixes_and_host_copies_with_the_same_tokens`).
+The host tier stores the same dtype and copies the stored bits. Not
+ported: checkpoint `k_scale` / `v_scale` (scales are 1.0, SGLang's value
+for a checkpoint without them), `mxfp8`, `nvfp4`, `fp4_mx_block16` and
+`int8`, which need block scales and GPU kernels; draft-model and EAGLE
+pools stay f32.
+
 Weights load from Hugging Face names (`model.layers.N.self_attn.q_proj`
 ...) through Candle's `VarBuilder`, from memory-mapped safetensors in
 `from_dir`; Qwen2's q/k/v biases and tied embeddings are handled.

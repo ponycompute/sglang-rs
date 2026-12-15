@@ -15,7 +15,7 @@ mod llama;
 mod lora;
 
 pub use config::{base_architecture, Family, Head, ModelConfig, SUPPORTED_ARCHITECTURES};
-pub use kv::KvPool;
+pub use kv::{KvDtype, KvPool};
 pub use llama::{Llama, Logits, RowInput};
 pub use lora::{write_random_adapter, LoraAdapter, LoraModule, LORA_TARGET_MODULES};
 

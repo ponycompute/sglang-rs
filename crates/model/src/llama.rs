@@ -1473,11 +1473,6 @@ impl Llama {
         self.vision.is_some()
     }
 
-    /// Floats per patch the vision tower takes, if there is one.
-    pub fn vision_patch_dim(&self) -> Option<usize> {
-        self.vision.as_ref().map(VisionTower::patch_dim)
-    }
-
     /// One image's LLM embeddings (`get_image_features`): its pixel values
     /// (`[t * h * w, patch_dim]`, as the image processor returns them)
     /// through the vision tower and merger, `[t * h * w / merge^2,

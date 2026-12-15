@@ -1572,6 +1572,46 @@ fn different_images_do_not_share_cached_prefixes() {
     assert_eq!(one.token_ids, three.token_ids);
 }
 
+/// Retracted image requests are re-prefilled (pad values back to real
+/// ids, the cached image embeddings, positions after the prompt for the
+/// tokens generated before the retraction) and give their tokens alone.
+#[test]
+fn retracted_image_requests_keep_their_outputs() {
+    let reqs = |e: &Engine| -> Vec<GenerateRequest> {
+        vl_requests(e)
+            .into_iter()
+            .map(|mut r| {
+                r.sampling_params.max_new_tokens = Some(24);
+                r
+            })
+            .collect()
+    };
+    let alone: Vec<Vec<u32>> = (0..3)
+        .map(|i| {
+            let mut e = vl_engine(|_| {});
+            let r = reqs(&e).remove(i);
+            e.generate(vec![r]).unwrap().remove(0).token_ids
+        })
+        .collect();
+    for overlap in [false, true] {
+        let mut e = vl_engine(|c| {
+            c.scheduler.kv_capacity = 64;
+            c.scheduler.new_token_ratio = Some(sglang_scheduler::NewTokenRatioConfig {
+                init: 0.05,
+                ..Default::default()
+            });
+            c.overlap = overlap;
+        });
+        let got = e.generate(reqs(&e)).unwrap();
+        assert!(
+            e.stats().retractions > 0,
+            "overlap {overlap}: {:?}",
+            e.stats()
+        );
+        assert_eq!(ids(&got), alone, "overlap {overlap}");
+    }
+}
+
 #[test]
 fn bad_image_requests_are_refused() {
     let mut e = vl_engine(|_| {});

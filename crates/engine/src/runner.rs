@@ -479,14 +479,15 @@ impl Runner {
             .iter()
             .map(|r| self.samplers.get(&r.rid).and_then(|s| s.lora))
             .collect();
-        // An EAGLE head drafts from the target's hidden states.
         let (logits, hidden) = if mm_positions.iter().any(Option::is_some) {
+            // Image requests run without draft models or EAGLE heads.
             let l = self
                 .model
                 .forward_mm(&inputs, &adapters, &mm_rows, &mut self.kv)
                 .map_err(|e| e.to_string())?;
             (l, None)
         } else if matches!(self.draft, Some(Drafter::Eagle(_))) {
+            // An EAGLE head drafts from the target's hidden states.
             let (l, h) = self
                 .model
                 .forward_with_hidden(&inputs, &adapters, &mut self.kv)

@@ -287,11 +287,6 @@ impl VisionTower {
         })
     }
 
-    /// Floats per patch of `pixel_values`.
-    pub fn patch_dim(&self) -> usize {
-        self.dims.patch_dim
-    }
-
     /// The width of the embeddings it returns.
     pub fn out_dim(&self) -> usize {
         self.dims.out

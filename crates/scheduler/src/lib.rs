@@ -9,12 +9,14 @@
 
 mod adder;
 pub mod bounded_lpm;
+mod hicache;
 mod policy;
 mod pool;
 mod ratio;
 mod request;
 
 pub use adder::{AddReqResult, Admitted, NextChunk, PrefillAdder};
+pub use hicache::{CopyDirection, HiCacheConfig, HiCacheStats, KvCopy};
 pub use policy::{PolicyOptions, RankContext, SchedulePlanner, SchedulePolicy};
 pub use pool::KvPool;
 pub use ratio::{NewTokenRatio, NewTokenRatioConfig};
@@ -199,6 +201,10 @@ pub struct SchedulerConfig {
     /// Tag each session's finished KV so eviction takes unreferenced
     /// entries first (SGLang: `--enable-session-radix-cache`).
     pub enable_session_radix_cache: bool,
+    /// A host-memory cache tier below the radix cache (SGLang:
+    /// `--enable-hierarchical-cache`). The model side must carry out the
+    /// copies [`Scheduler::take_kv_copies`] returns.
+    pub hicache: Option<HiCacheConfig>,
 }
 
 impl SchedulerConfig {
@@ -228,6 +234,7 @@ impl SchedulerConfig {
             policy_options: PolicyOptions::default(),
             max_loras_per_batch: None,
             enable_session_radix_cache: false,
+            hicache: None,
         }
     }
 }
@@ -325,6 +332,8 @@ pub struct Scheduler {
     /// (SGLang's tombstones); `None` unless
     /// `--enable-session-radix-cache` is on.
     closed_sessions: Option<std::collections::HashSet<String>>,
+    /// The hierarchical cache's host tier.
+    host: Option<hicache::HostTier>,
 }
 
 /// Output tokens beyond this are not reserved for any one request
@@ -354,6 +363,9 @@ impl Scheduler {
             closed_sessions: config
                 .enable_session_radix_cache
                 .then(std::collections::HashSet::new),
+            host: config
+                .hicache
+                .map(|h| hicache::HostTier::new(h, config.page_size)),
         }
     }
 
@@ -1014,6 +1026,8 @@ impl Scheduler {
             self.waiting.push(req);
             return Admit::Stop;
         }
+        let mut req = req;
+        self.load_back(&mut req);
         match adder.add_one_req(req, &mut self.cache) {
             Ok(()) => {}
             Err((req, AddReqResult::NoToken))
@@ -1133,12 +1147,82 @@ impl Scheduler {
     }
 
     /// Takes `n` slots, evicting from the cache if the pool runs short.
+    /// With the host tier on, evicted entries are backed up first.
     fn alloc(&mut self, n: usize) -> Option<Vec<KvIndex>> {
         if self.pool.available() < n {
-            let freed = self.cache.evict(n - self.pool.available());
+            let want = n - self.pool.available();
+            let freed = match self.host.as_mut() {
+                Some(host) => {
+                    let (freed, paths) = self.cache.evict_paths(want);
+                    host.back_up(paths);
+                    freed
+                }
+                None => self.cache.evict(want),
+            };
             self.pool.free(freed);
         }
         self.pool.alloc(n)
+    }
+
+    /// KV copies planned since the last call, in order. The model side
+    /// must run them before the next forward pass (they read slots that
+    /// pass may overwrite).
+    pub fn take_kv_copies(&mut self) -> Vec<KvCopy> {
+        self.host
+            .as_mut()
+            .map(|h| std::mem::take(&mut h.copies))
+            .unwrap_or_default()
+    }
+
+    /// Host-tier counters, when the hierarchical cache is on.
+    pub fn hicache_stats(&self) -> Option<HiCacheStats> {
+        self.host.as_ref().map(|h| h.stats)
+    }
+
+    /// Loads the part of `req`'s prefix that only the host holds back into
+    /// device slots (SGLang: `HiRadixCache.init_load_back`), then matches
+    /// the request again. Leaves the request as it is when the device
+    /// cannot spare the slots.
+    fn load_back(&mut self, req: &mut Request) {
+        let Some(host) = self.host.as_mut() else {
+            return;
+        };
+        let ns = req.extra_key.clone();
+        let dev_len = req.prefix_len();
+        let Some(hm) = host.longer_match(ns.as_deref(), req.prefix_match_key(), dev_len) else {
+            return;
+        };
+        let host_len = hm.prefix_len();
+        host.cache.inc_lock_ref(hm.last_node);
+        self.cache.inc_lock_ref(req.last_node);
+        let slots = self.alloc(host_len - dev_len);
+        self.cache.dec_lock_ref(req.last_node);
+        let host = self.host.as_mut().expect("host tier");
+        host.cache.dec_lock_ref(hm.last_node);
+        let Some(slots) = slots else {
+            return;
+        };
+        host.copies.push(KvCopy {
+            direction: CopyDirection::ToDevice,
+            pairs: hm.indices[dev_len..]
+                .iter()
+                .copied()
+                .zip(slots.iter().copied())
+                .collect(),
+        });
+        host.stats.loaded_back_tokens += slots.len() as u64;
+        let key = req.input_ids[..host_len].to_vec();
+        let mut values = req.prefix_indices.clone();
+        values.extend_from_slice(&slots);
+        let ins = self
+            .cache
+            .insert_in(ns.as_deref(), &key, &values, req.priority);
+        // The device prefix was locked, so only the loaded tokens are new.
+        debug_assert_eq!(ins.prefix_len, dev_len);
+        let m = self
+            .cache
+            .match_prefix_in(ns.as_deref(), req.prefix_match_key());
+        req.set_match(m);
     }
 }
 

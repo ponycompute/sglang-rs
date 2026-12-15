@@ -14,6 +14,8 @@ use sglang_sampling::{
     SplitMix64, Watermark, WatermarkSettings,
 };
 
+use sglang_scheduler::{CopyDirection, KvCopy};
+
 use crate::draft::DraftModel;
 use crate::ngram::{self, NgramConfig};
 
@@ -128,6 +130,9 @@ pub(crate) enum RunnerMsg {
     Free(u64),
     /// Loads (`Some`) or unloads a LoRA adapter slot.
     SetLora(usize, Option<Arc<LoraAdapter>>),
+    /// Moves KV between the device pool and the host tier, before the
+    /// next run.
+    CopyKv(Vec<KvCopy>),
 }
 
 pub(crate) struct Runner {
@@ -141,6 +146,8 @@ pub(crate) struct Runner {
     /// Proposes drafts in place of n-gram lookup when set.
     draft: Option<DraftModel>,
     mask_vocab: usize,
+    /// The hierarchical cache's host pool.
+    host: Option<KvPool>,
 }
 
 impl Runner {
@@ -150,9 +157,12 @@ impl Runner {
         ngram: NgramConfig,
         draft: Option<DraftModel>,
         mask_vocab: usize,
+        host_capacity: Option<usize>,
     ) -> Self {
         let kv = model.new_kv_pool(kv_capacity);
+        let host = host_capacity.map(|c| model.new_kv_pool(c));
         Runner {
+            host,
             model,
             kv,
             samplers: HashMap::new(),
@@ -222,6 +232,16 @@ impl Runner {
             }
             RunnerMsg::SetLora(slot, adapter) => {
                 self.model.set_adapter(slot, adapter);
+                None
+            }
+            RunnerMsg::CopyKv(copies) => {
+                let host = self.host.as_mut().expect("KV copies need the host tier");
+                for c in copies {
+                    match c.direction {
+                        CopyDirection::ToHost => host.copy_from(&self.kv, &c.pairs),
+                        CopyDirection::ToDevice => self.kv.copy_from(host, &c.pairs),
+                    }
+                }
                 None
             }
         }

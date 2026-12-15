@@ -147,6 +147,21 @@ struct Args {
     /// first.
     #[arg(long)]
     enable_session_radix_cache: bool,
+    /// A host-memory KV tier below the radix cache: evicted prefixes are
+    /// backed up to host memory and loaded back on a later hit.
+    #[arg(long, alias = "enable-hicache")]
+    enable_hierarchical_cache: bool,
+    /// Host pool size as a multiple of the device pool (SGLang's
+    /// default in cache mode).
+    #[arg(long)]
+    hicache_ratio: Option<f64>,
+    /// Host pool size in GB; overrides --hicache-ratio.
+    #[arg(long, default_value_t = 0)]
+    hicache_size: u64,
+    /// Only write_back is ported: KV goes to the host when it is evicted.
+    /// (SGLang defaults to write_through.)
+    #[arg(long, default_value = "write_back")]
+    hicache_write_policy: String,
     /// Let `/open_session` open streaming sessions.
     #[arg(long)]
     enable_streaming_session: bool,
@@ -359,6 +374,31 @@ fn main() -> Result<(), String> {
         ec.scheduler.max_loras_per_batch = Some(a.max_loras_per_batch);
     }
     ec.scheduler.enable_session_radix_cache = a.enable_session_radix_cache;
+    if a.enable_hierarchical_cache {
+        if a.hicache_write_policy != "write_back" {
+            return Err(format!(
+                "--hicache-write-policy {} is not ported (write_back is)",
+                a.hicache_write_policy
+            ));
+        }
+        let host_capacity = if a.hicache_size > 0 {
+            let mcfg = model_cfg
+                .clone()
+                .unwrap_or_else(|| ModelConfig::tiny(tokenizer.vocab_size()));
+            // f32 K and V rows for every layer.
+            let per_token = mcfg.num_hidden_layers * 2 * mcfg.num_kv_heads() * mcfg.head_dim() * 4;
+            (a.hicache_size as usize * 1_000_000_000) / per_token.max(1)
+        } else {
+            let ratio = a.hicache_ratio.unwrap_or(2.0);
+            if ratio <= 0.0 {
+                return Err("--hicache-ratio must be positive".into());
+            }
+            (a.max_total_tokens as f64 * ratio) as usize
+        };
+        ec.scheduler.hicache = Some(sglang_engine::HiCacheConfig { host_capacity });
+    } else if a.hicache_ratio.is_some() || a.hicache_size > 0 {
+        return Err("--hicache-ratio and --hicache-size need --enable-hierarchical-cache".into());
+    }
     if a.watermark_config.is_some() && !a.enable_watermark {
         return Err("--watermark-config requires --enable-watermark".into());
     }
@@ -409,6 +449,10 @@ fn main() -> Result<(), String> {
         "enable_response_store": a.enable_response_store,
         "enable_session_radix_cache": a.enable_session_radix_cache,
         "enable_streaming_session": a.enable_streaming_session,
+        "enable_hierarchical_cache": a.enable_hierarchical_cache,
+        "hicache_ratio": a.hicache_ratio.unwrap_or(2.0),
+        "hicache_size": a.hicache_size,
+        "hicache_write_policy": a.hicache_write_policy,
         "device": a.device,
     });
 

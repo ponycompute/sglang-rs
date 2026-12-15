@@ -26,6 +26,7 @@ fn sched_chunked(
         policy_options: Default::default(),
         max_loras_per_batch: None,
         enable_session_radix_cache: false,
+        hicache: None,
     })
 }
 
@@ -608,6 +609,7 @@ fn sched_ratio(kv: usize, max_prefill: usize) -> Scheduler {
         policy_options: Default::default(),
         max_loras_per_batch: None,
         enable_session_radix_cache: false,
+        hicache: None,
     })
 }
 
@@ -1234,4 +1236,70 @@ fn bounded_lpm_stays_off_without_shared_prefixes() {
     }
     s.get_next_batch().unwrap();
     assert!(!s.bounded_lpm_active());
+}
+
+#[test]
+fn hicache_backs_up_evicted_kv_and_loads_it_back() {
+    let run = |host: Option<usize>| {
+        let mut cfg = SchedulerConfig::new(100, 1000);
+        cfg.hicache = host.map(|host_capacity| HiCacheConfig { host_capacity });
+        let mut s = Scheduler::new(cfg);
+        let a = prompt(1, 40, 0);
+        s.add_request(Request::new(1, a.clone(), 4, 0));
+        s.get_next_batch().unwrap();
+        run_to_end(&mut s, 1, 4);
+        assert!(s.take_kv_copies().is_empty());
+        // Needs most of the pool: request 1's KV is evicted.
+        s.add_request(Request::new(2, prompt(2, 0, 80), 4, 1));
+        s.get_next_batch().unwrap();
+        let backups = s.take_kv_copies();
+        run_to_end(&mut s, 2, 4);
+        assert_no_leaks(&s);
+        s.add_request(Request::new(3, a, 4, 2));
+        let cached = s.get_next_batch().unwrap().cached_tokens;
+        let loads = s.take_kv_copies();
+        (cached, backups, loads, s.hicache_stats())
+    };
+    let (cached, backups, loads, stats) = run(None);
+    assert_eq!((cached, backups.len(), loads.len(), stats), (0, 0, 0, None));
+
+    let (cached, backups, loads, stats) = run(Some(200));
+    // A full match keeps one token to prefill.
+    assert_eq!(cached, 39);
+    let stats = stats.unwrap();
+    assert!(stats.backed_up_tokens >= 39, "{stats:?}");
+    assert_eq!(stats.loaded_back_tokens, 39);
+    assert_eq!(stats.dropped_tokens, 0);
+    assert!(backups.iter().all(|c| c.direction == CopyDirection::ToHost));
+    // Request 3's load-back may first back up request 2's KV, but the
+    // load itself reads the host slots request 1's KV went to.
+    let to_dev: Vec<_> = loads
+        .iter()
+        .filter(|c| c.direction == CopyDirection::ToDevice)
+        .flat_map(|c| c.pairs.iter().copied())
+        .collect();
+    assert_eq!(to_dev.len(), 39);
+    let backed: HashMap<KvIndex, KvIndex> = backups
+        .iter()
+        .flat_map(|c| c.pairs.iter().map(|&(d, h)| (h, d)))
+        .collect();
+    for (h, _) in &to_dev {
+        assert!(backed.contains_key(h), "host slot {h} was never written");
+    }
+}
+
+#[test]
+fn hicache_skips_backups_when_the_host_is_full() {
+    let mut cfg = SchedulerConfig::new(100, 1000);
+    cfg.hicache = Some(HiCacheConfig { host_capacity: 10 });
+    let mut s = Scheduler::new(cfg);
+    s.add_request(Request::new(1, prompt(1, 40, 0), 4, 0));
+    s.get_next_batch().unwrap();
+    run_to_end(&mut s, 1, 4);
+    s.add_request(Request::new(2, prompt(2, 0, 80), 4, 1));
+    s.get_next_batch().unwrap();
+    let stats = s.hicache_stats().unwrap();
+    assert_eq!(stats.backed_up_tokens, 0);
+    assert!(stats.dropped_tokens > 0);
+    assert!(s.take_kv_copies().is_empty());
 }

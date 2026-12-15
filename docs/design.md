@@ -79,10 +79,44 @@ covering sessions. Closing a session releases its counts and leaves a
 tombstone in the scheduler, so a turn that finishes after the close tags
 nothing until the id is opened again.
 
+### Hierarchical cache (host-memory tier)
+
+SGLang's `HiRadixCache` keeps a second copy of evicted KV in a host pool
+(`MHATokenToKVPoolHost`) and a `HiCacheController` moves pages between GPU
+and host on CUDA streams. sglang-rs keeps the same split of planning and
+copying, with the write-back policy:
+
+* `RadixCache::evict_paths` reports, for each leaf it removes, the leaf's
+  full key from the root (with its namespace) and the KV indices of the
+  whole path. The scheduler's `HostTier` (`crates/scheduler/src/hicache.rs`)
+  matches that key against its own radix tree over a host `KvPool`,
+  allocates host slots only for the part the host lacks (evicting host
+  entries if needed, with the matched host prefix locked), records a
+  `KvCopy { ToHost, pairs }` and inserts the full key.
+* Before admitting a request, `Scheduler::load_back` matches its prompt on
+  the host. If the host holds more than the device, it allocates device
+  slots for the difference (which may itself back up other entries),
+  records a `KvCopy { ToDevice, pairs }`, inserts the longer prefix into
+  the device tree and matches the request again, so the request sees the
+  loaded tokens as cached.
+* `Scheduler::take_kv_copies` hands the planned copies to the engine,
+  which sends them to the runner as `RunnerMsg::CopyKv` before the next
+  `Run`. The runner owns a host `sglang_model::KvPool` beside the device
+  pool and copies K and V rows for every layer. The runner handles
+  messages in order, so a copy reads slots before any later pass can
+  overwrite them; this also holds with the overlap thread.
+
+Differences from SGLang: write-through policies, the L3 storage backends
+(Mooncake, 3FS, NIXL, files), page-first host layouts, prefetching and
+decode-time host retraction are not ported, and the copies are plain
+memory copies on the scheduler's critical path rather than asynchronous
+streams. The default `--hicache-write-policy` is `write_back` here
+because it is the only one ported (SGLang defaults to `write_through`).
+
 ### Not ported yet
 
 The EAGLE bigram key view, the `tlru` and `state_cost` policies, KV
-events, hierarchical (host-memory) cache, SWA / Mamba hybrid trees.
+events, L3 storage for the hierarchical cache, SWA / Mamba hybrid trees.
 
 ## 2. Scheduler (`crates/scheduler`)
 

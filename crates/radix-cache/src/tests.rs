@@ -405,3 +405,52 @@ fn split_keeps_session_coverage() {
     assert_eq!(c.session_refs(m.last_node), 0);
     c.check_invariants();
 }
+
+#[test]
+fn evict_paths_reports_each_removed_leaf_with_its_full_path() {
+    let mut c = RadixCache::new(1);
+    c.insert(&[1, 2, 3, 4], &idx(0..4));
+    c.insert(&[1, 2, 7, 8, 9], &idx(10..15));
+    c.insert_in(Some("lora"), &[5, 6], &idx(20..22), 0);
+    // LRU: the first leaf goes first.
+    let (freed, paths) = c.evict_paths(2);
+    assert_eq!(freed, vec![2, 3]);
+    assert_eq!(
+        paths,
+        vec![EvictedPath {
+            ns: None,
+            key: vec![1, 2, 3, 4],
+            values: vec![0, 1, 2, 3],
+            leaf_len: 2,
+        }]
+    );
+    // Evicting everything takes the parent once its last child is gone,
+    // and reports the namespace.
+    let (freed, paths) = c.evict_paths(100);
+    assert_eq!(freed.len(), 2 + 3 + 2);
+    assert!(paths.contains(&EvictedPath {
+        ns: Some("lora".into()),
+        key: vec![5, 6],
+        values: vec![20, 21],
+        leaf_len: 2,
+    }));
+    assert!(paths.contains(&EvictedPath {
+        ns: None,
+        key: vec![1, 2, 7, 8, 9],
+        values: vec![0, 1, 12, 13, 14],
+        leaf_len: 3,
+    }));
+    assert_eq!(c.total_size(), 0);
+    c.check_invariants();
+}
+
+#[test]
+fn path_key_walks_back_to_the_root() {
+    let mut c = RadixCache::new(1);
+    c.insert_in(Some("a"), &[1, 2, 3], &idx(0..3), 0);
+    c.insert_in(Some("a"), &[1, 2, 9], &idx(5..8), 0);
+    let m = c.match_prefix_in(Some("a"), &[1, 2, 9]);
+    assert_eq!(c.path_key(m.last_node), (Some("a".into()), vec![1, 2, 9]));
+    let m = c.match_prefix(&[1, 2]);
+    assert_eq!(c.path_key(m.last_node), (None, vec![]));
+}

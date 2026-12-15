@@ -151,6 +151,17 @@ impl MatchResult {
     }
 }
 
+/// A leaf [`RadixCache::evict_paths`] removed, with its path from the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedPath {
+    pub ns: Option<String>,
+    pub key: Vec<Token>,
+    /// KV indices of the whole path; the last `leaf_len` were the leaf's
+    /// and are free now, the rest are still cached.
+    pub values: Vec<KvIndex>,
+    pub leaf_len: usize,
+}
+
 /// Result of [`RadixCache::insert`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InsertResult {
@@ -515,6 +526,50 @@ impl RadixCache {
     /// nothing more can be evicted. Returns the freed KV indices; the caller
     /// returns them to its pool.
     pub fn evict(&mut self, num_tokens: usize) -> Vec<KvIndex> {
+        self.evict_inner(num_tokens, None)
+    }
+
+    /// [`RadixCache::evict`], also returning each evicted leaf's whole path
+    /// (its namespace, tokens and KV indices from the root), read before the
+    /// leaf is removed, so a host tier can back it up (SGLang's
+    /// `HiRadixCache` write-back on eviction). The leaf's own indices are
+    /// the path's last `leaf_len`, and are also in the returned free list.
+    pub fn evict_paths(&mut self, num_tokens: usize) -> (Vec<KvIndex>, Vec<EvictedPath>) {
+        let mut paths = Vec::new();
+        let freed = self.evict_inner(num_tokens, Some(&mut paths));
+        (freed, paths)
+    }
+
+    /// The namespace `node` belongs to, and its tokens from the root.
+    pub fn path_key(&self, node: NodeId) -> (Option<String>, Vec<Token>) {
+        let mut segments = Vec::new();
+        let mut cur = node;
+        while !self.is_root(cur) {
+            let n = self.node(cur);
+            segments.push(&n.key[..]);
+            cur = n.parent.expect("non-root node has a parent");
+        }
+        let ns = if cur == NodeId::ROOT {
+            None
+        } else {
+            self.ns_roots
+                .iter()
+                .find(|(_, &id)| id == cur)
+                .map(|(k, _)| k.clone())
+        };
+        let key = segments
+            .iter()
+            .rev()
+            .flat_map(|s| s.iter().copied())
+            .collect();
+        (ns, key)
+    }
+
+    fn evict_inner(
+        &mut self,
+        num_tokens: usize,
+        mut paths: Option<&mut Vec<EvictedPath>>,
+    ) -> Vec<KvIndex> {
         let policy = self.policy;
         let mut heap: BinaryHeap<Reverse<(EvictKey, NodeId)>> = self
             .nodes
@@ -530,6 +585,15 @@ impl RadixCache {
             let Some(Reverse((_, id))) = heap.pop() else {
                 break;
             };
+            if let Some(paths) = paths.as_deref_mut() {
+                let (ns, key) = self.path_key(id);
+                paths.push(EvictedPath {
+                    ns,
+                    key,
+                    values: self.path_indices(id),
+                    leaf_len: self.node(id).value.len(),
+                });
+            }
             let node = self.nodes[id.0].take().expect("heap holds live nodes");
             self.free_ids.push(id.0);
             if node.session_refs > 0 {

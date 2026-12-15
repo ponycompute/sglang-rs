@@ -1047,3 +1047,39 @@ fn classification_models_score_the_last_token_and_refuse_generation() {
         ));
     }
 }
+
+#[test]
+fn hicache_reuses_evicted_prefixes_with_the_same_tokens() {
+    let a = "the cat sat on the mat and then the dog sat on the log and slept";
+    let b = "abc abc abc hello world hello world abc abc abc hello world again";
+    let a2 = "the cat sat on the mat and then the dog sat on the log and woke up";
+    for overlap in [false, true] {
+        // A fresh engine with room for everything is the reference.
+        let mut fresh = engine_with(|c| c.overlap = overlap);
+        let want = fresh.generate(vec![req(&fresh, a2, greedy(8))]).unwrap();
+
+        let run = |hicache: bool| {
+            let mut e = engine_with(|c| {
+                c.overlap = overlap;
+                c.scheduler.kv_capacity = 96;
+                c.scheduler.hicache = hicache.then_some(HiCacheConfig { host_capacity: 256 });
+            });
+            let n = e.tokenizer().encode(a, false).unwrap().len();
+            assert!(n + e.tokenizer().encode(b, false).unwrap().len() > 96 - 16);
+            e.generate(vec![req(&e, a, greedy(8))]).unwrap();
+            e.generate(vec![req(&e, b, greedy(8))]).unwrap();
+            let out = e.generate(vec![req(&e, a2, greedy(8))]).unwrap();
+            (out, e.hicache_stats())
+        };
+        let (plain, none) = run(false);
+        assert_eq!(none, None);
+        assert_eq!(plain[0].cached_tokens, 0, "request a was evicted");
+        let (hi, stats) = run(true);
+        let stats = stats.unwrap();
+        assert!(hi[0].cached_tokens > 10, "{:?} {stats:?}", hi[0]);
+        assert_eq!(stats.loaded_back_tokens as usize, hi[0].cached_tokens);
+        assert!(stats.backed_up_tokens > 0);
+        assert_eq!(ids(&want), ids(&plain));
+        assert_eq!(ids(&want), ids(&hi), "overlap {overlap}");
+    }
+}

@@ -43,6 +43,24 @@ impl KvPool {
         self.v[layer][slot * w..(slot + 1) * w].copy_from_slice(v);
     }
 
+    /// Copies the K and V rows of every layer from `src`'s slots into this
+    /// pool's slots, per `(source, destination)` pair (the transfer
+    /// SGLang's HiCache controller runs between device and host pools).
+    pub fn copy_from(&mut self, src: &KvPool, pairs: &[(usize, usize)]) {
+        let w = self.width;
+        assert_eq!(w, src.width, "pools of different widths");
+        assert_eq!(self.k.len(), src.k.len(), "pools of different depths");
+        for layer in 0..self.k.len() {
+            for &(s, d) in pairs {
+                assert!(s < src.capacity && d < self.capacity, "slot past capacity");
+                self.k[layer][d * w..(d + 1) * w]
+                    .copy_from_slice(&src.k[layer][s * w..(s + 1) * w]);
+                self.v[layer][d * w..(d + 1) * w]
+                    .copy_from_slice(&src.v[layer][s * w..(s + 1) * w]);
+            }
+        }
+    }
+
     /// K and V rows of `slots`, in order, flattened.
     pub fn gather(&self, layer: usize, slots: &[usize]) -> (Vec<f32>, Vec<f32>) {
         let w = self.width;

@@ -27,6 +27,7 @@ use sglang_sampling::{
     WatermarkSettings,
 };
 use sglang_scheduler::{ForwardBatch, Request, Scheduler, SchedulerConfig, SchedulerError};
+pub use sglang_scheduler::{HiCacheConfig, HiCacheStats};
 use sglang_tokenizer::{IncrementalDetokenizer, StopMatch, StopStrings, Tokenizer};
 
 pub use lora_registry::{LoraConfig, LoraInfo};
@@ -501,7 +502,8 @@ impl Engine {
             }
             None => None,
         };
-        let runner = Runner::new(model, kv_capacity, ngram, draft, mask_vocab);
+        let host_capacity = cfg.scheduler.hicache.map(|h| h.host_capacity);
+        let runner = Runner::new(model, kv_capacity, ngram, draft, mask_vocab, host_capacity);
         let runner = if cfg.overlap {
             let (tx, worker_rx) = channel::<RunnerMsg>();
             let (worker_tx, rx) = channel();
@@ -562,6 +564,11 @@ impl Engine {
 
     pub fn stats(&self) -> &EngineStats {
         &self.stats
+    }
+
+    /// Host-tier counters, when the hierarchical cache is on.
+    pub fn hicache_stats(&self) -> Option<HiCacheStats> {
+        self.sched.hicache_stats()
     }
 
     pub fn load(&self) -> EngineLoad {
@@ -953,6 +960,12 @@ impl Engine {
     }
 
     fn launch(&mut self, b: ForwardBatch, outputs: &mut Vec<RequestOutput>) {
+        // Host-tier copies go first: this run may overwrite the slots
+        // they read, and the runner handles messages in order.
+        let copies = self.sched.take_kv_copies();
+        if !copies.is_empty() {
+            self.send(RunnerMsg::CopyKv(copies));
+        }
         self.stats.forward_passes += 1;
         if let Some(p) = &b.prefill {
             self.stats.prefill_tokens += p.extend_tokens as u64;

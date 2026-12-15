@@ -47,6 +47,10 @@ struct Ffn {
     gate: Option<Linear>,
     up: Linear,
     down: Linear,
+    /// gpt-oss's clamped SwiGLU `(alpha, limit)`: `(clamp(up, ±limit) + 1)
+    /// * g * sigmoid(alpha * g)` with `g = min(gate, limit)`, in place of
+    /// `act(gate) * up`.
+    clamp: Option<(f64, f64)>,
 }
 
 /// An RMSNorm (`bias` is `None`) or a LayerNorm (`bias` holds zeros when
@@ -85,16 +89,43 @@ enum QkW {
     HeadLayer(Tensor),
 }
 
-/// A mixture-of-experts block (Mixtral's `block_sparse_moe`, Qwen MoE's
-/// `mlp`): a router picks `top_k` experts per token.
+/// How a router turns its logits into experts and weights.
+enum Routing {
+    /// Softmax over every expert, then the `top_k` largest (Mixtral, Qwen
+    /// MoE, DeepSeek-V2), renormalized to sum to one when `norm`. With
+    /// `groups` (`n_group`, `topk_group`), only the experts of the
+    /// `topk_group` groups with the largest maximum score compete
+    /// (DeepSeek-V2's `group_limited_greedy`).
+    Softmax {
+        norm: bool,
+        groups: Option<(usize, usize)>,
+    },
+    /// DeepSeek-V3: sigmoid scores; the choice adds a per-expert
+    /// correction bias and keeps the `topk_group` groups whose two best
+    /// biased scores sum highest; the weights are the unbiased scores,
+    /// renormalized (plus 1e-20) when `norm`.
+    Sigmoid {
+        bias: Vec<f32>,
+        groups: (usize, usize),
+        norm: bool,
+    },
+    /// gpt-oss: the `top_k` largest logits, softmaxed among themselves.
+    TopKSoftmax,
+}
+
+/// A mixture-of-experts block (Mixtral's `block_sparse_moe`, Qwen MoE's,
+/// DeepSeek's and gpt-oss's `mlp`): a router picks `top_k` experts per
+/// token.
 struct Moe {
     router: Linear,
     experts: Vec<Ffn>,
     top_k: usize,
-    /// Renormalize the top-k routing weights to sum to one.
-    norm_topk: bool,
-    /// Qwen2-MoE's shared expert and its sigmoid gate.
-    shared: Option<(Ffn, Linear)>,
+    routing: Routing,
+    /// DeepSeek's `routed_scaling_factor` (1 elsewhere).
+    scale: f32,
+    /// A shared expert every token goes through: Qwen2-MoE's, with its
+    /// sigmoid gate, or DeepSeek's `shared_experts`, ungated.
+    shared: Option<(Ffn, Option<Linear>)>,
 }
 
 enum Mlp {
@@ -102,10 +133,31 @@ enum Mlp {
     Moe(Moe),
 }
 
+/// DeepSeek's multi-head latent attention projections. K and V come from
+/// one compressed latent per token: `kv_a` gives the latent and a single
+/// rotary key head shared by every query head, `kv_b` expands the
+/// normalized latent into every head's unrotated key part and value.
+struct Mla {
+    /// `q_a_proj` and `q_a_layernorm`'s weight, when the query is
+    /// compressed too (`q_lora_rank`).
+    q_a: Option<(Linear, Tensor)>,
+    /// `q_b_proj` (or `q_proj`): every head's `[nope | rope]` query.
+    q_b: Linear,
+    /// `kv_a_proj_with_mqa`: `[latent | rope key]`.
+    kv_a: Linear,
+    kv_a_norm: Tensor,
+    /// `kv_b_proj`: every head's `[nope key | value]`.
+    kv_b: Linear,
+}
+
+/// How a layer projects q, k and v.
+enum Qkv {
+    Mha { q: Linear, k: Linear, v: Linear },
+    Mla(Mla),
+}
+
 struct Layer {
-    q: Linear,
-    k: Linear,
-    v: Linear,
+    qkv: Qkv,
     o: Linear,
     /// Norms on q and k (Qwen3, Gemma 3, OLMo 2, Cohere).
     q_norm: Option<QkW>,
@@ -127,6 +179,9 @@ struct Layer {
     window: Option<usize>,
     /// Use the local rotary table (Gemma 3 sliding layers).
     local_rope: bool,
+    /// gpt-oss: a learned logit per head that joins each query's softmax
+    /// and is then dropped (an attention sink).
+    sinks: Option<Tensor>,
 }
 
 /// A sequence-classification or reward head.
@@ -137,8 +192,10 @@ enum ScoreHead {
 }
 
 /// A decoder-only transformer (Llama, Mistral, Qwen2/3, Gemma 1/2/3,
-/// Phi-3, Mixtral, Qwen2/3-MoE, OLMo 2, Granite, Cohere, StarCoder2, Phi)
-/// that reads and writes KV through the scheduler's slot indices.
+/// Phi-3, Mixtral, Qwen2/3-MoE, OLMo 2, Granite, Cohere, StarCoder2, Phi,
+/// DeepSeek-V2/V3, gpt-oss) that reads and writes KV through the
+/// scheduler's slot indices. DeepSeek's MLA caches every head's expanded
+/// key and value, not the compressed latent.
 pub struct Llama {
     cfg: ModelConfig,
     device: Device,
@@ -191,6 +248,159 @@ fn ffn(vb: &VarBuilder, names: [&str; 3], h: usize, inter: usize, bias: bool) ->
         gate: Some(linear(vb, names[0], h, inter, bias)?),
         up: linear(vb, names[1], h, inter, bias)?,
         down: linear(vb, names[2], inter, h, bias)?,
+        clamp: None,
+    })
+}
+
+fn msg(m: impl Into<String>) -> candle_core::Error {
+    candle_core::Error::Msg(m.into())
+}
+
+/// DeepSeek's multi-head latent attention weights (`self_attn.*`).
+fn load_mla(a: &VarBuilder, cfg: &ModelConfig) -> Result<Mla> {
+    let (h, nh) = (cfg.hidden_size, cfg.num_attention_heads);
+    let need = |v: Option<usize>, name: &str| {
+        v.filter(|&x| x > 0)
+            .ok_or_else(|| msg(format!("DeepSeek MLA needs {name} in config.json")))
+    };
+    let rank = need(cfg.kv_lora_rank, "kv_lora_rank")?;
+    let nope = need(cfg.qk_nope_head_dim, "qk_nope_head_dim")?;
+    let rope = need(cfg.qk_rope_head_dim, "qk_rope_head_dim")?;
+    let vd = need(cfg.v_head_dim, "v_head_dim")?;
+    let bias = cfg.attention_bias;
+    let q_a = match cfg.q_lora_rank {
+        Some(r) => Some((
+            linear(a, "q_a_proj", h, r, bias)?,
+            a.get(r, "q_a_layernorm.weight")?,
+        )),
+        None => None,
+    };
+    let q_b = match &q_a {
+        Some((qa, _)) => linear(
+            a,
+            "q_b_proj",
+            qa.weight().dim(0)?,
+            nh * (nope + rope),
+            false,
+        )?,
+        None => linear(a, "q_proj", h, nh * (nope + rope), false)?,
+    };
+    Ok(Mla {
+        q_a,
+        q_b,
+        kv_a: linear(a, "kv_a_proj_with_mqa", h, rank + rope, bias)?,
+        kv_a_norm: a.get(rank, "kv_a_layernorm.weight")?,
+        kv_b: linear(a, "kv_b_proj", rank, nh * (nope + vd), false)?,
+    })
+}
+
+/// A DeepSeek MoE block (`mlp.gate`, `mlp.experts.N.*`,
+/// `mlp.shared_experts`).
+fn load_deepseek_moe(b: &VarBuilder, cfg: &ModelConfig) -> Result<Moe> {
+    let h = cfg.hidden_size;
+    let n = cfg.num_experts.unwrap_or(0);
+    let inter = cfg.moe_intermediate_size.unwrap_or(cfg.intermediate_size);
+    let names = ["gate_proj", "up_proj", "down_proj"];
+    let groups = || -> Result<(usize, usize)> {
+        let (g, k) = (cfg.n_group.unwrap_or(1).max(1), cfg.topk_group.unwrap_or(1));
+        if n % g != 0 || k == 0 || k > g {
+            return Err(msg(format!(
+                "{n} experts cannot form n_group {g} with topk_group {k}"
+            )));
+        }
+        Ok((g, k))
+    };
+    let routing = if cfg.family() == Family::DeepseekV3 {
+        Routing::Sigmoid {
+            bias: b
+                .get(n, "gate.e_score_correction_bias")?
+                .to_dtype(DType::F32)?
+                .to_vec1()?,
+            groups: groups()?,
+            norm: cfg.norm_topk_prob.unwrap_or(true),
+        }
+    } else {
+        // `transformers` applies no renormalization here, whatever
+        // `norm_topk_prob` says (every DeepSeek-V2 release sets it false).
+        let groups = match cfg.topk_method.as_deref() {
+            None | Some("greedy") => None,
+            Some("group_limited_greedy") => Some(groups()?),
+            Some(other) => {
+                return Err(msg(format!(
+                    "DeepSeek-V2 topk_method {other:?} is not supported (greedy and group_limited_greedy are)"
+                )))
+            }
+        };
+        Routing::Softmax {
+            norm: false,
+            groups,
+        }
+    };
+    let shared = match cfg.n_shared_experts {
+        Some(s) if s > 0 => Some((
+            ffn(&b.pp("shared_experts"), names, h, inter * s, cfg.mlp_bias())?,
+            None,
+        )),
+        _ => None,
+    };
+    Ok(Moe {
+        router: linear(b, "gate", h, n, false)?,
+        experts: (0..n)
+            .map(|j| ffn(&b.pp(format!("experts.{j}")), names, h, inter, false))
+            .collect::<Result<_>>()?,
+        top_k: cfg.num_experts_per_tok.unwrap_or(1),
+        routing,
+        scale: cfg.routed_scaling_factor.unwrap_or(1.0) as f32,
+        shared,
+    })
+}
+
+/// A gpt-oss MoE block: `mlp.router` (with a bias) and the experts' stacked
+/// `gate_up_proj` `[E, hidden, 2 * inter]` (gate and up interleaved),
+/// `down_proj` `[E, inter, hidden]` and their biases.
+fn load_gpt_oss_moe(b: &VarBuilder, cfg: &ModelConfig) -> Result<Moe> {
+    let (h, inter) = (cfg.hidden_size, cfg.intermediate_size);
+    let n = cfg.num_experts.unwrap_or(0);
+    if b.contains_tensor("experts.gate_up_proj_blocks") {
+        return Err(msg(
+            "MXFP4-quantized gpt-oss experts are not supported; load a checkpoint with unquantized (bf16 / f32) experts",
+        ));
+    }
+    let gu = b.get((n, h, 2 * inter), "experts.gate_up_proj")?;
+    let gu_b = b.get((n, 2 * inter), "experts.gate_up_proj_bias")?;
+    let down = b.get((n, inter, h), "experts.down_proj")?;
+    let down_b = b.get((n, h), "experts.down_proj_bias")?;
+    let clamp = Some((
+        cfg.swiglu_alpha.unwrap_or(1.702),
+        cfg.swiglu_limit.unwrap_or(7.0),
+    ));
+    let experts = (0..n)
+        .map(|j| {
+            // Columns 0, 2, 4... of `gate_up_proj` are the gate, 1, 3, 5...
+            // the up projection.
+            let w = gu.get(j)?.reshape((h, inter, 2))?;
+            let bias = gu_b.get(j)?.reshape((inter, 2))?;
+            let half = |i: usize| -> Result<Linear> {
+                Ok(Linear::new(
+                    w.narrow(2, i, 1)?.squeeze(2)?.t()?.contiguous()?,
+                    Some(bias.narrow(1, i, 1)?.squeeze(1)?.contiguous()?),
+                ))
+            };
+            Ok(Ffn {
+                gate: Some(half(0)?),
+                up: half(1)?,
+                down: Linear::new(down.get(j)?.t()?.contiguous()?, Some(down_b.get(j)?)),
+                clamp,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Moe {
+        router: linear(b, "router", h, n, true)?,
+        experts,
+        top_k: cfg.num_experts_per_tok.unwrap_or(4),
+        routing: Routing::TopKSoftmax,
+        scale: 1.0,
+        shared: None,
     })
 }
 
@@ -205,6 +415,7 @@ fn dense_mlp(vb: &VarBuilder, cfg: &ModelConfig) -> Result<Ffn> {
             gate: None,
             up: linear(vb, names[1], h, inter, bias)?,
             down: linear(vb, names[2], inter, h, bias)?,
+            clamp: None,
         })
     }
 }
@@ -249,6 +460,15 @@ impl Llama {
         let (h, d) = (cfg.hidden_size, cfg.head_dim());
         let (nh, nkv) = (cfg.num_attention_heads, cfg.num_kv_heads());
         let fam = cfg.try_family().map_err(candle_core::Error::Msg)?;
+        if let Some(q) = &cfg.quantization_config {
+            let method = q
+                .get("quant_method")
+                .and_then(|m| m.as_str())
+                .unwrap_or("unknown");
+            return Err(msg(format!(
+                "quantized checkpoints are not supported (quantization_config with quant_method {method:?}): their weights would load without their scales"
+            )));
+        }
         if fam == Family::Phi && cfg.qk_layernorm == Some(true) {
             return Err(candle_core::Error::Msg(
                 "Phi with qk_layernorm is not supported".into(),
@@ -262,19 +482,21 @@ impl Llama {
         for i in 0..cfg.num_hidden_layers {
             let l = m.pp(format!("layers.{i}"));
             let a = l.pp("self_attn");
-            let (q, k, v) = if fam == Family::Phi3 {
+            let qkv = if cfg.is_mla() {
+                Qkv::Mla(load_mla(&a, cfg)?)
+            } else if fam == Family::Phi3 {
                 let w = a.get(((nh + 2 * nkv) * d, h), "qkv_proj.weight")?;
-                (
-                    rows_of(&w, 0, nh * d)?,
-                    rows_of(&w, nh * d, nkv * d)?,
-                    rows_of(&w, (nh + nkv) * d, nkv * d)?,
-                )
+                Qkv::Mha {
+                    q: rows_of(&w, 0, nh * d)?,
+                    k: rows_of(&w, nh * d, nkv * d)?,
+                    v: rows_of(&w, (nh + nkv) * d, nkv * d)?,
+                }
             } else {
-                (
-                    linear(&a, "q_proj", h, nh * d, bias)?,
-                    linear(&a, "k_proj", h, nkv * d, bias)?,
-                    linear(&a, "v_proj", h, nkv * d, bias)?,
-                )
+                Qkv::Mha {
+                    q: linear(&a, "q_proj", h, nh * d, bias)?,
+                    k: linear(&a, "k_proj", h, nkv * d, bias)?,
+                    v: linear(&a, "v_proj", h, nkv * d, bias)?,
+                }
             };
             let (q_norm, k_norm) = match cfg.qk_norm() {
                 QkNorm::None => (None, None),
@@ -294,7 +516,11 @@ impl Llama {
             let mlp = if cfg.is_moe_layer(i) {
                 let n = cfg.num_experts.unwrap_or(0);
                 let top_k = cfg.num_experts_per_tok.unwrap_or(2);
-                if fam == Family::Mixtral {
+                if cfg.is_mla() {
+                    Mlp::Moe(load_deepseek_moe(&l.pp("mlp"), cfg)?)
+                } else if fam == Family::GptOss {
+                    Mlp::Moe(load_gpt_oss_moe(&l.pp("mlp"), cfg)?)
+                } else if fam == Family::Mixtral {
                     let b = l.pp("block_sparse_moe");
                     Mlp::Moe(Moe {
                         router: linear(&b, "gate", h, n, false)?,
@@ -310,7 +536,11 @@ impl Llama {
                             })
                             .collect::<Result<_>>()?,
                         top_k,
-                        norm_topk: true,
+                        routing: Routing::Softmax {
+                            norm: true,
+                            groups: None,
+                        },
+                        scale: 1.0,
                         shared: None,
                     })
                 } else {
@@ -320,7 +550,7 @@ impl Llama {
                     let shared = match cfg.shared_expert_intermediate_size {
                         Some(si) if si > 0 && fam == Family::Qwen2Moe => Some((
                             ffn(&b.pp("shared_expert"), names, h, si, false)?,
-                            linear(&b, "shared_expert_gate", h, 1, false)?,
+                            Some(linear(&b, "shared_expert_gate", h, 1, false)?),
                         )),
                         _ => None,
                     };
@@ -330,7 +560,11 @@ impl Llama {
                             .map(|j| ffn(&b.pp(format!("experts.{j}")), names, h, inter, false))
                             .collect::<Result<_>>()?,
                         top_k,
-                        norm_topk: cfg.norm_topk_prob.unwrap_or(fam == Family::Qwen3Moe),
+                        routing: Routing::Softmax {
+                            norm: cfg.norm_topk_prob.unwrap_or(fam == Family::Qwen3Moe),
+                            groups: None,
+                        },
+                        scale: 1.0,
                         shared,
                     })
                 }
@@ -342,6 +576,7 @@ impl Llama {
                     gate: Some(rows_of(&w, 0, inter)?),
                     up: rows_of(&w, inter, inter)?,
                     down: linear(&mlp, "down_proj", inter, h, false)?,
+                    clamp: None,
                 })
             } else {
                 Mlp::Dense(dense_mlp(&l.pp("mlp"), cfg)?)
@@ -368,11 +603,14 @@ impl Llama {
                 ),
                 Block::Parallel => (ln("input_layernorm")?, None, None, None),
             };
+            let sinks = if fam == Family::GptOss {
+                Some(a.get(nh, "sinks")?)
+            } else {
+                None
+            };
             layers.push(Layer {
-                q,
-                k,
-                v,
-                o: linear(&a, cfg.o_name(), nh * d, h, cfg.o_bias())?,
+                qkv,
+                o: linear(&a, cfg.o_name(), nh * cfg.v_head_dim(), h, cfg.o_bias())?,
                 q_norm,
                 k_norm,
                 mlp,
@@ -383,6 +621,7 @@ impl Llama {
                 parallel: cfg.block() == Block::Parallel,
                 window: cfg.layer_window(i),
                 local_rope: cfg.local_rope(i),
+                sinks,
             });
         }
         let norm_w = load_norm(&m, cfg.final_norm_name(), h, cfg)?;
@@ -419,7 +658,15 @@ impl Llama {
             )),
         };
         let device = vb.device().clone();
-        let (cos, sin) = rope_tables(cfg, cfg.rope_theta(), cfg.rope_params(), &device)?;
+        // gpt-oss's rotary default when the config names none.
+        let gpt_oss_rope = serde_json::json!({"rope_type": "yarn", "factor": 32.0,
+            "beta_fast": 32.0, "beta_slow": 1.0, "truncate": false,
+            "original_max_position_embeddings": 4096});
+        let rope_params = match cfg.rope_params() {
+            None if fam == Family::GptOss => Some(&gpt_oss_rope),
+            p => p,
+        };
+        let (cos, sin) = rope_tables(cfg, cfg.rope_theta(), rope_params, &device)?;
         let local_rope = if fam == Family::Gemma3 {
             Some(rope_tables(
                 cfg,
@@ -607,9 +854,17 @@ impl Llama {
             Act::GeluTanh => t.gelu(),
             Act::GeluErf => t.gelu_erf(),
         };
-        let inner = match &f.gate {
-            Some(gate) => (act(p(gate, LoraModule::Gate, x)?)? * p(&f.up, LoraModule::Up, x)?)?,
-            None => act(p(&f.up, LoraModule::Up, x)?)?,
+        let inner = match (&f.gate, f.clamp) {
+            (Some(gate), Some((alpha, limit))) => {
+                let g = p(gate, LoraModule::Gate, x)?.minimum(limit)?;
+                let u = p(&f.up, LoraModule::Up, x)?.clamp(-limit, limit)?;
+                let glu = (&g * candle_nn::ops::sigmoid(&(&g * alpha)?)?)?;
+                ((u + 1.0)? * glu)?
+            }
+            (Some(gate), None) => {
+                (act(p(gate, LoraModule::Gate, x)?)? * p(&f.up, LoraModule::Up, x)?)?
+            }
+            (None, _) => act(p(&f.up, LoraModule::Up, x)?)?,
         };
         p(&f.down, LoraModule::Down, &inner)
     }
@@ -692,29 +947,17 @@ impl Llama {
         }
     }
 
-    /// Top-k routing: softmax over the router logits, keep the `top_k`
-    /// largest (renormalized when `norm_topk`), and sum the chosen
-    /// experts' outputs with those weights. Tokens are grouped per expert,
-    /// as SGLang's fused MoE does.
+    /// Top-k routing (see [`Routing`]), then the chosen experts' outputs
+    /// summed with their weights. Tokens are grouped per expert, as
+    /// SGLang's fused MoE does.
     fn moe(&self, moe: &Moe, x: &Tensor, act: Act) -> Result<Tensor> {
         let logits = self.lin(&moe.router, x)?.to_vec2::<f32>()?;
         let ne = moe.experts.len();
         let mut per_expert: Vec<(Vec<u32>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); ne];
         for (ti, row) in logits.iter().enumerate() {
-            let m = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let e: Vec<f32> = row.iter().map(|l| (l - m).exp()).collect();
-            let z: f32 = e.iter().sum();
-            let mut idx: Vec<usize> = (0..ne).collect();
-            idx.sort_by(|&a, &b| e[b].total_cmp(&e[a]).then(a.cmp(&b)));
-            idx.truncate(moe.top_k.min(ne));
-            let sel: f32 = idx.iter().map(|&i| e[i] / z).sum();
-            for &i in &idx {
-                let mut w = e[i] / z;
-                if moe.norm_topk {
-                    w /= sel;
-                }
+            for (i, w) in route(&moe.routing, row, moe.top_k.min(ne)) {
                 per_expert[i].0.push(ti as u32);
-                per_expert[i].1.push(w);
+                per_expert[i].1.push(w * moe.scale);
             }
         }
         let mut out = x.zeros_like()?;
@@ -728,11 +971,86 @@ impl Llama {
             let w = Tensor::from_vec(ws, (n, 1), &self.device)?;
             out = out.index_add(&idx, &y.broadcast_mul(&w)?, 0)?;
         }
-        if let Some((shared, gate)) = &moe.shared {
-            let g = candle_nn::ops::sigmoid(&self.lin(gate, x)?)?;
-            out = (out + self.ffn(shared, x, act)?.broadcast_mul(&g)?)?;
+        match &moe.shared {
+            Some((shared, Some(gate))) => {
+                let g = candle_nn::ops::sigmoid(&self.lin(gate, x)?)?;
+                out = (out + self.ffn(shared, x, act)?.broadcast_mul(&g)?)?;
+            }
+            Some((shared, None)) => out = (out + self.ffn(shared, x, act)?)?,
+            None => {}
         }
         Ok(out)
+    }
+
+    /// Softmax of `[heads, n, len]` attention scores over the keys; with
+    /// attention sinks, each head's sink logit joins every query's softmax
+    /// and its probability is dropped.
+    fn attn_softmax(&self, scores: Tensor, layer: &Layer) -> Result<Tensor> {
+        let Some(sinks) = &layer.sinks else {
+            return candle_nn::ops::softmax_last_dim(&scores);
+        };
+        let (heads, n, len) = scores.dims3()?;
+        let sink = sinks.reshape((heads, 1, 1))?.expand((heads, n, 1))?;
+        let all = Tensor::cat(&[&scores, &sink.contiguous()?], 2)?.contiguous()?;
+        candle_nn::ops::softmax_last_dim(&all)?.narrow(2, 0, len)
+    }
+
+    /// DeepSeek MLA's per-head q, k and v for `[T, hidden]` input `x`:
+    /// q and k as `[T, heads * (nope + rope)]` with the rotary part turned
+    /// (the single rotary key head shared by every head), v as
+    /// `[T, heads * v_head_dim]`.
+    fn mla_qkv(
+        &self,
+        m: &Mla,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let cfg = &self.cfg;
+        let total = x.dim(0)?;
+        let nh = cfg.num_attention_heads;
+        let rope_d = cfg.rotary_dim();
+        let nope = cfg.head_dim() - rope_d;
+        let vd = cfg.v_head_dim();
+        let rank = m.kv_a_norm.dim(0)?;
+        // `transformers` builds both latent norms with its default 1e-6.
+        let eps = 1e-6;
+        let q = match &m.q_a {
+            Some((a, w)) => {
+                let c = candle_nn::ops::rms_norm(&self.lin(a, x)?, w, eps)?;
+                self.lin(&m.q_b, &c)?
+            }
+            None => self.lin(&m.q_b, x)?,
+        }
+        .reshape((total, nh, nope + rope_d))?;
+        let ckv = self.lin(&m.kv_a, x)?;
+        let latent =
+            candle_nn::ops::rms_norm(&ckv.narrow(1, 0, rank)?.contiguous()?, &m.kv_a_norm, eps)?;
+        let kv = self
+            .lin(&m.kv_b, &latent)?
+            .reshape((total, nh, nope + vd))?;
+        let interleaved = cfg.rope_interleaved();
+        // [T, heads, rope] -> turned, same shape.
+        let turn = |t: Tensor| -> Result<Tensor> {
+            let t = t.transpose(0, 1)?.unsqueeze(0)?.contiguous()?;
+            let t = if interleaved {
+                candle_nn::rotary_emb::rope_i(&t, cos, sin)?
+            } else {
+                candle_nn::rotary_emb::rope(&t, cos, sin)?
+            };
+            t.squeeze(0)?.transpose(0, 1)
+        };
+        let q_pe = turn(q.narrow(2, nope, rope_d)?)?;
+        let k_pe = turn(ckv.narrow(1, rank, rope_d)?.reshape((total, 1, rope_d))?)?
+            .broadcast_as((total, nh, rope_d))?;
+        let q = Tensor::cat(&[&q.narrow(2, 0, nope)?, &q_pe], 2)?;
+        let k = Tensor::cat(&[&kv.narrow(2, 0, nope)?, &k_pe], 2)?;
+        let v = kv.narrow(2, nope, vd)?.contiguous()?;
+        Ok((
+            q.reshape((total, nh * (nope + rope_d)))?,
+            k.reshape((total, nh * (nope + rope_d)))?,
+            v.reshape((total, nh * vd))?,
+        ))
     }
 
     /// Loads `config.json` and `*.safetensors` from a model directory.
@@ -813,17 +1131,97 @@ impl Llama {
         for i in 0..cfg.num_hidden_layers {
             let p = format!("model.layers.{i}");
             let mut mats: Vec<(String, usize, usize)> = Vec::new();
-            if fam == Family::Phi3 {
+            // (name, shape, scale) of tensors that are not `[out, in]`
+            // weights, and the extra norms, drawn after the weights.
+            let mut extra: Vec<(String, Vec<usize>, f32)> = Vec::new();
+            let mut extra_norms: Vec<(String, usize)> = Vec::new();
+            let mla = cfg.is_mla();
+            if mla {
+                let rank = cfg.kv_lora_rank.unwrap_or(0);
+                let rope = cfg.rotary_dim();
+                let nope = d - rope;
+                match cfg.q_lora_rank {
+                    Some(r) => {
+                        mats.push(("self_attn.q_a_proj".into(), r, h));
+                        mats.push(("self_attn.q_b_proj".into(), nh * d, r));
+                        extra_norms.push(("self_attn.q_a_layernorm".into(), r));
+                    }
+                    None => mats.push(("self_attn.q_proj".into(), nh * d, h)),
+                }
+                mats.push(("self_attn.kv_a_proj_with_mqa".into(), rank + rope, h));
+                mats.push((
+                    "self_attn.kv_b_proj".into(),
+                    nh * (nope + cfg.v_head_dim()),
+                    rank,
+                ));
+                extra_norms.push(("self_attn.kv_a_layernorm".into(), rank));
+                if cfg.attention_bias {
+                    if let Some(r) = cfg.q_lora_rank {
+                        extra.push(("self_attn.q_a_proj.bias".into(), vec![r], 0.1));
+                    }
+                    extra.push((
+                        "self_attn.kv_a_proj_with_mqa.bias".into(),
+                        vec![rank + rope],
+                        0.1,
+                    ));
+                }
+            } else if fam == Family::Phi3 {
                 mats.push(("self_attn.qkv_proj".into(), (nh + 2 * nkv) * d, h));
             } else {
                 mats.push(("self_attn.q_proj".into(), nh * d, h));
                 mats.push(("self_attn.k_proj".into(), nkv * d, h));
                 mats.push(("self_attn.v_proj".into(), nkv * d, h));
             }
-            mats.push((format!("self_attn.{}", cfg.o_name()), h, nh * d));
+            mats.push((
+                format!("self_attn.{}", cfg.o_name()),
+                h,
+                nh * cfg.v_head_dim(),
+            ));
+            if fam == Family::GptOss {
+                extra.push(("self_attn.sinks".into(), vec![nh], 1.0));
+            }
             if cfg.is_moe_layer(i) {
                 let n = cfg.num_experts.unwrap_or(0);
-                if fam == Family::Mixtral {
+                if mla {
+                    let mi = cfg.moe_intermediate_size.unwrap_or(inter);
+                    mats.push(("mlp.gate".into(), n, h));
+                    for j in 0..n {
+                        let e = format!("mlp.experts.{j}");
+                        mats.push((format!("{e}.gate_proj"), mi, h));
+                        mats.push((format!("{e}.up_proj"), mi, h));
+                        mats.push((format!("{e}.down_proj"), h, mi));
+                    }
+                    if let Some(si) = cfg.n_shared_experts.filter(|&k| k > 0) {
+                        let si = si * mi;
+                        mats.push(("mlp.shared_experts.gate_proj".into(), si, h));
+                        mats.push(("mlp.shared_experts.up_proj".into(), si, h));
+                        mats.push(("mlp.shared_experts.down_proj".into(), h, si));
+                        if cfg.mlp_bias() {
+                            for (name, n) in [("gate_proj", si), ("up_proj", si), ("down_proj", h)]
+                            {
+                                extra.push((
+                                    format!("mlp.shared_experts.{name}.bias"),
+                                    vec![n],
+                                    0.1,
+                                ));
+                            }
+                        }
+                    }
+                    if fam == Family::DeepseekV3 {
+                        extra.push(("mlp.gate.e_score_correction_bias".into(), vec![n], 0.1));
+                    }
+                } else if fam == Family::GptOss {
+                    extra.push(("mlp.router.weight".into(), vec![n, h], 1.0));
+                    extra.push(("mlp.router.bias".into(), vec![n], 0.1));
+                    extra.push(("mlp.experts.gate_up_proj".into(), vec![n, h, 2 * inter], s));
+                    extra.push((
+                        "mlp.experts.gate_up_proj_bias".into(),
+                        vec![n, 2 * inter],
+                        0.1,
+                    ));
+                    extra.push(("mlp.experts.down_proj".into(), vec![n, inter, h], s));
+                    extra.push(("mlp.experts.down_proj_bias".into(), vec![n, h], 0.1));
+                } else if fam == Family::Mixtral {
                     mats.push(("block_sparse_moe.gate".into(), n, h));
                     for j in 0..n {
                         let e = format!("block_sparse_moe.experts.{j}");
@@ -862,15 +1260,29 @@ impl Llama {
                 mats.push((format!("mlp.{down}"), h, inter));
             }
             for (name, out, inp) in mats {
-                // Routers get a larger scale so routing is not uniform.
-                let scale = if name.ends_with(".gate") { 1.0 } else { s };
+                // Routers get a larger scale so routing is not uniform
+                // (DeepSeek-V3's sigmoid scores a smaller one, so they do not
+                // saturate).
+                let scale = match name.ends_with(".gate") {
+                    true if fam == Family::DeepseekV3 => 0.3,
+                    true => 1.0,
+                    false => s,
+                };
                 put(
                     format!("{p}.{name}.weight"),
                     vec![out, inp],
                     normal(out * inp, scale),
                 )?;
             }
-            if cfg.qkv_bias() {
+            for (name, shape, scale) in extra {
+                let n = shape.iter().product();
+                put(format!("{p}.{name}"), shape, normal(n, scale))?;
+            }
+            for (name, n) in extra_norms {
+                let v = norm_w(n, &mut normal);
+                put(format!("{p}.{name}.weight"), vec![n], v)?;
+            }
+            if cfg.qkv_bias() && !mla {
                 for (name, out) in [("q_proj", nh * d), ("k_proj", nkv * d), ("v_proj", nkv * d)] {
                     put(
                         format!("{p}.self_attn.{name}.bias"),
@@ -1001,10 +1413,11 @@ impl Llama {
 
     /// A KV pool sized for this model, storing values as `dtype`.
     pub fn new_kv_pool_as(&self, capacity: usize, dtype: crate::KvDtype) -> KvPool {
-        KvPool::with_dtype(
+        KvPool::with_widths(
             self.cfg.num_hidden_layers,
             capacity,
             self.cfg.kv_width(),
+            self.cfg.v_width(),
             dtype,
         )
     }
@@ -1092,6 +1505,8 @@ impl Llama {
             }
         }
         let (nh, nkv, d) = (cfg.num_attention_heads, cfg.num_kv_heads(), cfg.head_dim());
+        // The value head size (narrower than `d` in MLA).
+        let dv = cfg.v_head_dim();
         let mut ids = Vec::new();
         let mut positions = Vec::new();
         for r in rows {
@@ -1182,17 +1597,22 @@ impl Llama {
                 };
                 t.squeeze(0)?.transpose(0, 1)?.reshape((total, heads * d))
             };
-            let q = rope(
-                self.proj(&layer.q, &x, li, LoraModule::Q, &spans)?,
-                nh,
-                layer.q_norm.as_ref(),
-            )?;
-            let k = rope(
-                self.proj(&layer.k, &x, li, LoraModule::K, &spans)?,
-                nkv,
-                layer.k_norm.as_ref(),
-            )?;
-            let v = self.proj(&layer.v, &x, li, LoraModule::V, &spans)?;
+            let (q, k, v) = match &layer.qkv {
+                Qkv::Mha { q, k, v } => (
+                    rope(
+                        self.proj(q, &x, li, LoraModule::Q, &spans)?,
+                        nh,
+                        layer.q_norm.as_ref(),
+                    )?,
+                    rope(
+                        self.proj(k, &x, li, LoraModule::K, &spans)?,
+                        nkv,
+                        layer.k_norm.as_ref(),
+                    )?,
+                    self.proj(v, &x, li, LoraModule::V, &spans)?,
+                ),
+                Qkv::Mla(m) => self.mla_qkv(m, &x, cos, sin)?,
+            };
             let k_host = k.to_vec2::<f32>()?;
             let v_host = v.to_vec2::<f32>()?;
             let soft = |t: Tensor| -> Result<Tensor> {
@@ -1217,15 +1637,15 @@ impl Llama {
                 let len = r.start + n;
                 let (kr, vr) = kv.gather(li, r.kv_indices);
                 let rep = nh / nkv;
-                let expand = |t: Vec<f32>| -> Result<Tensor> {
+                let expand = |t: Vec<f32>, d: usize| -> Result<Tensor> {
                     Tensor::from_vec(t, (len, nkv, d), &self.device)?
                         .transpose(0, 1)? // [nkv, len, d]
                         .unsqueeze(1)?
                         .expand((nkv, rep, len, d))?
                         .reshape((nh, len, d))
                 };
-                let kr = expand(kr)?;
-                let vr = expand(vr)?;
+                let kr = expand(kr, d)?;
+                let vr = expand(vr, dv)?;
                 let qr = q
                     .narrow(0, off, n)?
                     .reshape((n, nh, d))?
@@ -1241,9 +1661,8 @@ impl Llama {
                         let qi = qr.narrow(1, i, 1)?.contiguous()?; // [nh, 1, d]
                         let ki = kr.narrow(1, lo, upto - lo)?.transpose(1, 2)?.contiguous()?;
                         let vi = vr.narrow(1, lo, upto - lo)?.contiguous()?;
-                        let p =
-                            candle_nn::ops::softmax_last_dim(&soft((qi.matmul(&ki)? * scale)?)?)?;
-                        rows_out.push(p.matmul(&vi)?.transpose(0, 1)?.reshape((1, nh * d))?);
+                        let p = self.attn_softmax(soft((qi.matmul(&ki)? * scale)?)?, layer)?;
+                        rows_out.push(p.matmul(&vi)?.transpose(0, 1)?.reshape((1, nh * dv))?);
                     }
                     outs.push(Tensor::cat(&rows_out, 0)?);
                     off += n;
@@ -1264,9 +1683,9 @@ impl Llama {
                     })
                     .collect();
                 let mask = Tensor::from_vec(mask, (1, n, len), &self.device)?;
-                let p = candle_nn::ops::softmax_last_dim(&scores.broadcast_add(&mask)?)?;
-                let o = p.matmul(&vr.contiguous()?)?; // [nh, n, d]
-                outs.push(o.transpose(0, 1)?.reshape((n, nh * d))?);
+                let p = self.attn_softmax(scores.broadcast_add(&mask)?, layer)?;
+                let o = p.matmul(&vr.contiguous()?)?; // [nh, n, dv]
+                outs.push(o.transpose(0, 1)?.reshape((n, nh * dv))?);
                 off += n;
             }
             let attn = Tensor::cat(&outs, 0)?;
@@ -1381,5 +1800,75 @@ fn same(a: Option<&LoraAdapter>, b: Option<&LoraAdapter>) -> bool {
         (None, None) => true,
         (Some(x), Some(y)) => std::ptr::eq(x, y),
         _ => false,
+    }
+}
+
+/// The experts a token goes to and their weights (before the routed
+/// scaling factor), from its router logits.
+fn route(routing: &Routing, logits: &[f32], top_k: usize) -> Vec<(usize, f32)> {
+    let ne = logits.len();
+    // The `top_k` largest of `key` (lowest index first among equals).
+    let top = |key: &[f32], k: usize| -> Vec<usize> {
+        let mut idx: Vec<usize> = (0..key.len()).collect();
+        idx.sort_by(|&a, &b| key[b].total_cmp(&key[a]).then(a.cmp(&b)));
+        idx.truncate(k);
+        idx
+    };
+    // Keeps the experts of the `keep` groups (of `n` equal ones) whose
+    // `group_score` is highest; the others get `fill`.
+    let limit_groups = |key: &mut [f32], (n, keep): (usize, usize), fill: f32, two: bool| {
+        let size = ne / n;
+        let scores: Vec<f32> = key
+            .chunks(size)
+            .map(|g| {
+                if two {
+                    let t = top(g, 2);
+                    t.iter().map(|&i| g[i]).sum()
+                } else {
+                    g.iter().copied().fold(f32::NEG_INFINITY, f32::max)
+                }
+            })
+            .collect();
+        let kept = top(&scores, keep);
+        for (gi, g) in key.chunks_mut(size).enumerate() {
+            if !kept.contains(&gi) {
+                g.iter_mut().for_each(|x| *x = fill);
+            }
+        }
+    };
+    match routing {
+        Routing::Softmax { norm, groups } => {
+            let m = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let e: Vec<f32> = logits.iter().map(|l| (l - m).exp()).collect();
+            let z: f32 = e.iter().sum();
+            let p: Vec<f32> = e.iter().map(|x| x / z).collect();
+            // Ranked by `e` (the order of `p`).
+            let mut key = e;
+            if let Some(g) = groups {
+                limit_groups(&mut key, *g, 0.0, false);
+            }
+            let idx = top(&key, top_k);
+            let sel: f32 = idx.iter().map(|&i| p[i]).sum();
+            idx.into_iter()
+                .map(|i| (i, if *norm { p[i] / sel } else { p[i] }))
+                .collect()
+        }
+        Routing::Sigmoid { bias, groups, norm } => {
+            let scores: Vec<f32> = logits.iter().map(|&l| 1.0 / (1.0 + (-l).exp())).collect();
+            let mut choice: Vec<f32> = scores.iter().zip(bias).map(|(s, b)| s + b).collect();
+            limit_groups(&mut choice, *groups, f32::NEG_INFINITY, true);
+            let idx = top(&choice, top_k);
+            let sel: f32 = idx.iter().map(|&i| scores[i]).sum::<f32>() + 1e-20;
+            idx.into_iter()
+                .map(|i| (i, if *norm { scores[i] / sel } else { scores[i] }))
+                .collect()
+        }
+        Routing::TopKSoftmax => {
+            let idx = top(logits, top_k);
+            let m = logits[idx[0]];
+            let e: Vec<f32> = idx.iter().map(|&i| (logits[i] - m).exp()).collect();
+            let z: f32 = e.iter().sum();
+            idx.into_iter().zip(e).map(|(i, e)| (i, e / z)).collect()
+        }
     }
 }

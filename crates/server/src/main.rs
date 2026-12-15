@@ -462,9 +462,7 @@ fn main() -> Result<(), String> {
                 .unwrap_or_else(|| ModelConfig::tiny(tokenizer.vocab_size()));
             // K and V rows for every layer, in the KV cache's dtype.
             let per_token = mcfg.num_hidden_layers
-                * 2
-                * mcfg.num_kv_heads()
-                * mcfg.head_dim()
+                * (mcfg.kv_width() + mcfg.v_width())
                 * ec.kv_cache_dtype.bytes();
             (a.hicache_size as usize * 1_000_000_000) / per_token.max(1)
         } else {

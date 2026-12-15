@@ -51,7 +51,9 @@ Model outputs are compared with Hugging Face `transformers` running on
 PyTorch (CPU, float32, eager attention), which is also what SGLang's own
 model tests compare against. For each supported family (Llama 3 rope,
 Mistral sliding window, Qwen3, Gemma 1/2/3, Phi-3, Mixtral, Qwen2-MoE,
-Qwen3-MoE, OLMo 2, Granite, Cohere, StarCoder2, Phi) and rope scaling
+Qwen3-MoE, OLMo 2, Granite, Cohere, StarCoder2, Phi, DeepSeek-V2 and V3
+with multi-head latent attention, gpt-oss with attention sinks) and rope
+scaling
 (Qwen2 with `yarn`, Llama with `dynamic`, Phi-3 with `longrope`),
 `tools/reference/torch_forward.py` loads the same seeded random weights
 sglang-rs uses, checks that every weight came from the checkpoint, and
@@ -69,7 +71,8 @@ cache, which is the per-position rule sglang-rs follows.
   prefill, mixed batches, overlap, three requests sharing a cached prefix)
   and checks the same tokens and log-probabilities.
 
-All eighteen cases match: the largest logit difference is about 1e-5. To
+All twenty-one cases match: the largest logit difference is about 1e-5
+(about 2e-6 for DeepSeek-V2, DeepSeek-V3 and gpt-oss). To
 regenerate:
 
 ```

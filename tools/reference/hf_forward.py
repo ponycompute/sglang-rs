@@ -1,8 +1,13 @@
 """Independent NumPy forward passes of the decoder families sglang-rs runs,
 written from Hugging Face `transformers` modeling code (Llama, Mistral,
 Qwen2/3, Gemma 1/2/3, Phi-3, Mixtral, Qwen2-MoE, Qwen3-MoE, OLMo 2,
-Granite, Cohere, StarCoder2, Phi), with the rotary scalings of
-`modeling_rope_utils.py` (linear, llama3, yarn, dynamic, longrope).
+Granite, Cohere, StarCoder2, Phi, DeepSeek-V2/V3, gpt-oss), with the rotary
+scalings of `modeling_rope_utils.py` (linear, llama3, yarn, dynamic,
+longrope).
+
+DeepSeek's multi-head latent attention is computed here the way DeepSeek's
+papers write it, from the compressed latent at every step; sglang-rs caches
+the expanded per-head K and V instead.
 
 `dynamic` and `longrope` depend on the sequence length; here position p
 uses the frequencies `transformers` computes for a sequence of length
@@ -62,6 +67,9 @@ FAMILIES = {
     "CohereForCausalLM": "cohere",
     "Starcoder2ForCausalLM": "starcoder2",
     "PhiForCausalLM": "phi",
+    "DeepseekV2ForCausalLM": "deepseek_v2",
+    "DeepseekV3ForCausalLM": "deepseek_v3",
+    "GptOssForCausalLM": "gpt_oss",
 }
 
 
@@ -205,6 +213,8 @@ def window_of(cfg, fam, i):
         return w if (i + 1) % p != 0 else None
     if fam == "gemma":
         return None
+    if fam == "gpt_oss":
+        return w if i % 2 == 0 else None
     if "use_sliding_window" in cfg:
         if cfg["use_sliding_window"] and i >= cfg.get("max_window_layers", 0):
             return w
@@ -221,6 +231,87 @@ def is_moe(cfg, fam, i):
     if fam in ("qwen2_moe", "qwen3_moe"):
         return i not in cfg.get("mlp_only_layers", []) and (i + 1) % cfg.get("decoder_sparse_step", 1) == 0
     return False
+
+
+def topk(v, k):
+    """Indices of the k largest values (lowest index first among equals)."""
+    return list(np.argsort(-v, kind="stable")[:k])
+
+
+def deepseek_route(cfg, fam, logits, bias):
+    """(experts, weights) per token for DeepSeek-V2 (softmax, greedy or
+    group_limited_greedy) and DeepSeek-V3 (sigmoid plus correction bias,
+    group top-k on the sum of each group's two best, renormalized)."""
+    n = logits.shape[-1]
+    k = cfg["num_experts_per_tok"]
+    g = cfg.get("n_group") or 1
+    kg = cfg.get("topk_group") or 1
+    size = n // g
+    scale = cfg.get("routed_scaling_factor", 1.0)
+    out = []
+    for row in logits:
+        if fam == "deepseek_v3":
+            s = 1 / (1 + np.exp(-row))
+            choice = s + bias
+            gs = np.array([np.sort(choice[j * size:(j + 1) * size])[-2:].sum() for j in range(g)])
+            keep = topk(gs, kg)
+            masked = np.array([choice[e] if e // size in keep else -np.inf for e in range(n)])
+            top = topk(masked, k)
+            w = s[top]
+            if cfg.get("norm_topk_prob", True):
+                w = w / (w.sum() + 1e-20)
+        else:
+            s = np.exp(row - row.max())
+            s /= s.sum()
+            if cfg.get("topk_method", "greedy") == "group_limited_greedy":
+                gs = np.array([s[j * size:(j + 1) * size].max() for j in range(g)])
+                keep = topk(gs, kg)
+                s = np.array([s[e] if e // size in keep else 0.0 for e in range(n)])
+            top = topk(s, k)
+            w = s[top]
+        out.append((top, w * scale))
+    return out
+
+
+def mla(cfg, W, p, x, cos, sin, scale):
+    """DeepSeek multi-head latent attention over the whole sequence."""
+    T = x.shape[0]
+    nh = cfg["num_attention_heads"]
+    nope, rd, vd = cfg["qk_nope_head_dim"], cfg["qk_rope_head_dim"], cfg["v_head_dim"]
+    rank = cfg["kv_lora_rank"]
+    a = p + ".self_attn"
+
+    def lin(x, name):
+        y = x @ W[name + ".weight"].T
+        if name + ".bias" in W:
+            y = y + W[name + ".bias"]
+        return y
+
+    if cfg.get("q_lora_rank"):
+        q = lin(rms_norm(lin(x, a + ".q_a_proj"), W[a + ".q_a_layernorm.weight"], 1e-6, False), a + ".q_b_proj")
+    else:
+        q = lin(x, a + ".q_proj")
+    q = q.reshape(T, nh, nope + rd).transpose(1, 0, 2)
+    ckv = lin(x, a + ".kv_a_proj_with_mqa")
+    latent = rms_norm(ckv[:, :rank], W[a + ".kv_a_layernorm.weight"], 1e-6, False)
+    k_pe = ckv[:, rank:][None]
+    # DeepSeek-V2 always, DeepSeek-V3 unless `rope_interleave` is false,
+    # rotates adjacent pairs.
+    inter = cfg["architectures"][0].startswith("DeepseekV2") or cfg.get("rope_interleave", True)
+    q_pe = apply_rope(q[..., nope:], cos, sin, inter)
+    k_pe = apply_rope(k_pe, cos, sin, inter)
+    kv = (latent @ W[a + ".kv_b_proj.weight"].T).reshape(T, nh, nope + vd).transpose(1, 0, 2)
+    k = np.concatenate([kv[..., :nope], np.repeat(k_pe, nh, axis=0)], axis=-1)
+    v = kv[..., nope:]
+    q = np.concatenate([q[..., :nope], q_pe], axis=-1)
+    s = q @ k.transpose(0, 2, 1) * scale
+    allowed = np.arange(T)[None, :] <= np.arange(T)[:, None]
+    s = np.where(allowed[None], s, -np.inf)
+    s = s - s.max(-1, keepdims=True)
+    pr = np.exp(s)
+    pr /= pr.sum(-1, keepdims=True)
+    o = (pr @ v).transpose(1, 0, 2).reshape(T, nh * vd)
+    return lin(o, a + ".o_proj")
 
 
 def forward(cfg, W, tokens, aux=None):
@@ -247,10 +338,14 @@ def forward(cfg, W, tokens, aux=None):
         act = gelu_tanh if act.startswith("gelu") else silu
     use_bias = cfg.get("use_bias", True)
     attn_bias = cfg.get("attention_bias", False)
+    deepseek = fam in ("deepseek_v2", "deepseek_v3")
     if fam == "starcoder2":
         bias = o_bias = mlp_bias = use_bias
     elif fam == "phi":
         bias = o_bias = mlp_bias = True
+    elif fam == "gpt_oss":
+        bias = o_bias = True
+        mlp_bias = False
     else:
         bias = attn_bias or arch == "Qwen2ForCausalLM" or fam == "qwen2_moe"
         o_bias = attn_bias and arch != "Qwen2ForCausalLM" and fam not in ("mixtral", "phi3", "qwen2_moe")
@@ -268,6 +363,10 @@ def forward(cfg, W, tokens, aux=None):
     if partial is None:
         partial = 0.5 if fam == "phi" else 1.0
     rd = int(d * partial)
+    if deepseek:
+        # The query/key head is [nope | rope]; only the rope part turns.
+        d = cfg["qk_nope_head_dim"] + cfg["qk_rope_head_dim"]
+        rd = cfg["qk_rope_head_dim"]
     interleaved = fam == "cohere"
     theta = (rope_params or {}).get("rope_theta", cfg.get("rope_theta", 10000.0))
     cos_g, sin_g = rope_table(cfg, fam, rd, theta, rope_params, T)
@@ -278,6 +377,11 @@ def forward(cfg, W, tokens, aux=None):
         scale = cfg["attention_multiplier"]
     else:
         scale = d ** -0.5
+    rp = rope_params or {}
+    if deepseek and rp.get("rope_type", rp.get("type", "default")) != "default" and rp.get("mscale_all_dim"):
+        # DeepSeek's softmax scale correction: times YaRN's mscale squared.
+        m = yarn_mscale(rp["factor"], rp["mscale_all_dim"])
+        scale = scale * m * m
     cap = cfg.get("attn_logit_softcapping")
     resid = cfg.get("residual_multiplier", 1.0) if fam == "granite" else 1.0
 
@@ -300,12 +404,8 @@ def forward(cfg, W, tokens, aux=None):
     if eagle:
         h = np.concatenate([h, np.asarray(aux, dtype=np.float64)], axis=1)
         h = lin(h, "model.fc", "model.fc.bias" in W)
-    for i in range(cfg["num_hidden_layers"]):
-        p = f"model.layers.{i}"
-        if (eagle and i == 0) or fam == "olmo2":
-            x = h
-        else:
-            x = norm(h, p + ".input_layernorm")
+
+    def attention(x, p, i):
         if fam == "phi3":
             qkv = lin(x, p + ".self_attn.qkv_proj")
             q, k, v = qkv[:, : nh * d], qkv[:, nh * d : (nh + nkv) * d], qkv[:, (nh + nkv) * d :]
@@ -343,11 +443,29 @@ def forward(cfg, W, tokens, aux=None):
         if win is not None:
             allowed &= (qi - kj) < win
         s = np.where(allowed[None], s, -np.inf)
+        if fam == "gpt_oss":
+            # Attention sinks: one learned logit per head joins the softmax.
+            sink = np.broadcast_to(W[p + ".self_attn.sinks"][:, None, None], (nh, T, 1))
+            s = np.concatenate([s, sink], axis=-1)
         s = s - s.max(-1, keepdims=True)
         pr = np.exp(s)
         pr /= pr.sum(-1, keepdims=True)
+        if fam == "gpt_oss":
+            pr = pr[..., :-1]
         o = (pr @ v).transpose(1, 0, 2).reshape(T, nh * d)
         o = lin(o, f"{p}.self_attn.{o_name}", o_bias)
+        return o
+
+    for i in range(cfg["num_hidden_layers"]):
+        p = f"model.layers.{i}"
+        if (eagle and i == 0) or fam == "olmo2":
+            x = h
+        else:
+            x = norm(h, p + ".input_layernorm")
+        if deepseek:
+            o = mla(cfg, W, p, x, cos_g, sin_g, scale)
+        else:
+            o = attention(x, p, i)
 
         def ffn(x, pre, names, b=False):
             if names[0] is None:
@@ -357,6 +475,36 @@ def forward(cfg, W, tokens, aux=None):
             return lin(act(g) * u, f"{pre}.{names[2]}", b)
 
         def mlp(x):
+            if deepseek:
+                pre, names = p + ".mlp", ("gate_proj", "up_proj", "down_proj")
+                if i < cfg.get("first_k_dense_replace", 0):
+                    return ffn(x, pre, names)
+                bias_ = W.get(pre + ".gate.e_score_correction_bias")
+                out = np.zeros_like(x)
+                for t, (top, w) in enumerate(deepseek_route(cfg, fam, lin(x, pre + ".gate"), bias_)):
+                    for e, we in zip(top, w):
+                        out[t] += we * ffn(x[t : t + 1], f"{pre}.experts.{e}", names)[0]
+                if cfg.get("n_shared_experts"):
+                    out = out + ffn(x, pre + ".shared_experts", names)
+                return out
+            if fam == "gpt_oss":
+                pre = p + ".mlp"
+                logits = lin(x, pre + ".router", True)
+                alpha, limit = cfg.get("swiglu_alpha", 1.702), cfg.get("swiglu_limit", 7.0)
+                gu_w, gu_b = W[pre + ".experts.gate_up_proj"], W[pre + ".experts.gate_up_proj_bias"]
+                dn_w, dn_b = W[pre + ".experts.down_proj"], W[pre + ".experts.down_proj_bias"]
+                out = np.zeros_like(x)
+                for t in range(x.shape[0]):
+                    top = topk(logits[t], cfg["num_experts_per_tok"])
+                    w = np.exp(logits[t, top] - logits[t, top].max())
+                    w /= w.sum()
+                    for e, we in zip(top, w):
+                        gu = x[t] @ gu_w[e] + gu_b[e]
+                        g = np.minimum(gu[0::2], limit)
+                        u = np.clip(gu[1::2], -limit, limit)
+                        y = ((u + 1) * g / (1 + np.exp(-alpha * g))) @ dn_w[e] + dn_b[e]
+                        out[t] += we * y
+                return out
             if is_moe(cfg, fam, i):
                 if fam == "mixtral":
                     pre, names, norm = p + ".block_sparse_moe", ("w1", "w3", "w2"), True
@@ -415,6 +563,8 @@ def forward(cfg, W, tokens, aux=None):
         c = cfg["final_logit_softcapping"]
         logits = np.tanh(logits / c) * c
     return logits, h
+
+
 
 
 def main():

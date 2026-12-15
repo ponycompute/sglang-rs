@@ -1,7 +1,7 @@
 //! Rotary embedding tables: the cos/sin of every position for the inverse
 //! frequencies `transformers` computes (`modeling_rope_utils.py`) for each
-//! `rope_type`: `default`, `linear`, `llama3`, `yarn`, `dynamic` (NTK) and
-//! `longrope`.
+//! `rope_type`: `default`, `linear`, `llama3`, `yarn` (also as
+//! `deepseek_yarn`), `dynamic` (NTK) and `longrope`.
 //!
 //! `dynamic` and `longrope` depend on the sequence length: `transformers`
 //! picks the frequencies of a forward call from `max(position_ids) + 1`.
@@ -60,9 +60,12 @@ pub(crate) fn rope_kind<'a>(cfg: &ModelConfig, sc: Option<&'a Value>) -> &'a str
         .and_then(|sc| sc.get("rope_type").or_else(|| sc.get("type")))
         .and_then(Value::as_str)
         .unwrap_or("default");
-    // Phi-3 configs from before LongRoPE had its name.
+    // Phi-3 configs from before LongRoPE had its name; SGLang and vLLM read
+    // `deepseek_yarn` as YaRN.
     if cfg.family() == Family::Phi3 && matches!(kind, "su" | "yarn") {
         "longrope"
+    } else if kind == "deepseek_yarn" {
+        "yarn"
     } else {
         kind
     }
@@ -93,6 +96,15 @@ pub(crate) fn rope_tables(
     let sc = scaling.filter(|v| v.is_object());
     let num = |k: &str| sc.and_then(|s| s.get(k)).and_then(Value::as_f64);
     let max_pos = cfg.max_position_embeddings;
+    // As `ModelConfig::original_max_positions`, from this table's scaling.
+    let orig_max = cfg
+        .original_max_position_embeddings
+        .or_else(|| {
+            sc.and_then(|s| s.get("original_max_position_embeddings"))
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+        })
+        .unwrap_or(max_pos);
     let mut positions = max_pos;
     let mut attn = 1.0;
     let mut inv = inv_of(theta);
@@ -109,7 +121,7 @@ pub(crate) fn rope_tables(
                 num("low_freq_factor").unwrap_or(1.0),
                 num("high_freq_factor").unwrap_or(4.0),
             );
-            let old = cfg.original_max_positions() as f64;
+            let old = orig_max as f64;
             let (lo_wl, hi_wl) = (old / lo, old / hi);
             for x in inv.iter_mut() {
                 let wl = 2.0 * std::f64::consts::PI / *x;
@@ -124,7 +136,7 @@ pub(crate) fn rope_tables(
             Freqs::Fixed(inv)
         }
         "yarn" => {
-            let orig = cfg.original_max_positions();
+            let orig = orig_max;
             let factor = num("factor").unwrap_or(max_pos as f64 / orig as f64);
             attn = match (num("attention_factor"), num("mscale"), num("mscale_all_dim")) {
                 (Some(a), _, _) => a,
@@ -171,7 +183,7 @@ pub(crate) fn rope_tables(
             }
         }
         "longrope" => {
-            let orig = cfg.original_max_positions();
+            let orig = orig_max;
             let factors = |k: &str| -> Result<Vec<f64>> {
                 let v: Vec<f64> = sc
                     .and_then(|s| s.get(k))

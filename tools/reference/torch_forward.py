@@ -45,6 +45,9 @@ MODEL_TYPE = {
     "CohereForCausalLM": "cohere",
     "Starcoder2ForCausalLM": "starcoder2",
     "PhiForCausalLM": "phi",
+    "DeepseekV2ForCausalLM": "deepseek_v2",
+    "DeepseekV3ForCausalLM": "deepseek_v3",
+    "GptOssForCausalLM": "gpt_oss",
 }
 
 LENGTH_DEPENDENT = ("dynamic", "longrope")

@@ -173,6 +173,60 @@ fn cases() -> Vec<(&'static str, Value)> {
                     "partial_rotary_factor": 0.5}),
             ),
         ),
+        // DeepSeek: multi-head latent attention (V2 with a plain q_proj, V3
+        // with a compressed query), a dense first layer, then routed and
+        // shared experts. Value heads are narrower than key heads, and the
+        // YaRN scalings carry `mscale_all_dim` into the softmax scale.
+        (
+            "deepseek_v2",
+            with(
+                base("DeepseekV2ForCausalLM"),
+                json!({"num_key_value_heads": 4, "q_lora_rank": null, "kv_lora_rank": 16,
+                    "qk_nope_head_dim": 8, "qk_rope_head_dim": 4, "v_head_dim": 6,
+                    "first_k_dense_replace": 1, "n_routed_experts": 8,
+                    "num_experts_per_tok": 2, "moe_intermediate_size": 12,
+                    "n_shared_experts": 2, "routed_scaling_factor": 1.5,
+                    "topk_method": "group_limited_greedy", "n_group": 2, "topk_group": 1,
+                    "norm_topk_prob": false,
+                    "rope_scaling": {"type": "yarn", "factor": 4.0,
+                        "original_max_position_embeddings": 16, "beta_fast": 8.0,
+                        "beta_slow": 0.5, "mscale": 1.0, "mscale_all_dim": 0.8}}),
+            ),
+        ),
+        (
+            "deepseek_v3",
+            with(
+                base("DeepseekV3ForCausalLM"),
+                json!({"num_hidden_layers": 4, "num_key_value_heads": 4,
+                    "q_lora_rank": 24, "kv_lora_rank": 16,
+                    "qk_nope_head_dim": 8, "qk_rope_head_dim": 4, "v_head_dim": 6,
+                    "first_k_dense_replace": 1, "n_routed_experts": 8,
+                    "num_experts_per_tok": 2, "moe_intermediate_size": 12,
+                    "n_shared_experts": 1, "routed_scaling_factor": 2.5,
+                    "n_group": 2, "topk_group": 1, "norm_topk_prob": true,
+                    "rope_scaling": {"type": "yarn", "factor": 4.0,
+                        "original_max_position_embeddings": 16, "beta_fast": 32.0,
+                        "beta_slow": 1.0, "mscale": 1.0, "mscale_all_dim": 1.0}}),
+            ),
+        ),
+        // gpt-oss: attention sinks, q/k/v/o biases, alternating sliding and
+        // full layers, YaRN, a biased router and clamped SwiGLU experts (a
+        // small limit so the clamp acts).
+        (
+            "gpt_oss",
+            with(
+                base("GptOssForCausalLM"),
+                json!({"num_hidden_layers": 4, "head_dim": 16, "intermediate_size": 24,
+                    "num_local_experts": 4, "num_experts_per_tok": 2,
+                    "sliding_window": 3, "attention_bias": true, "rms_norm_eps": 1e-5,
+                    "layer_types": ["sliding_attention", "full_attention",
+                        "sliding_attention", "full_attention"],
+                    "swiglu_limit": 1.5, "rope_theta": 100.0,
+                    "rope_scaling": {"rope_type": "yarn", "factor": 4.0,
+                        "original_max_position_embeddings": 16, "beta_fast": 8.0,
+                        "beta_slow": 0.5, "truncate": false}}),
+            ),
+        ),
     ]
 }
 
@@ -722,4 +776,69 @@ fn quantized_kv_cache_stores_rounded_rows_and_stays_close() {
         );
         assert!(diff < tol, "{dtype:?}: logits differ by {diff}");
     }
+}
+
+/// The config of a case in [`cases`].
+fn case(name: &str) -> Value {
+    cases().into_iter().find(|c| c.0 == name).unwrap().1
+}
+
+#[test]
+fn mla_caches_expanded_heads_with_narrower_values() {
+    let (m, cfg) = build(&case("deepseek_v2"));
+    // Every head's [nope | rope] key and its value.
+    assert_eq!(cfg.head_dim(), 12);
+    assert_eq!(cfg.rotary_dim(), 4);
+    let kv = m.new_kv_pool(8);
+    assert_eq!((kv.width(), kv.v_width()), (4 * 12, 4 * 6));
+    // An unknown V2 routing method is refused by name.
+    let mut c = case("deepseek_v2");
+    c["topk_method"] = json!("noaux_tc");
+    let cfg: ModelConfig = serde_json::from_value(c).unwrap();
+    let err = Llama::random(&cfg, SEED, &Device::Cpu)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("noaux_tc"), "{err}");
+    // LoRA adapters are not ported for MLA.
+    let dir = std::env::temp_dir().join(format!("sglang-rs-mla-lora-{}", std::process::id()));
+    let mut llama = ModelConfig::tiny(64);
+    llama.hidden_size = cfg.hidden_size;
+    crate::write_random_adapter(&dir, &llama, 2, 4.0, 1).unwrap();
+    let err = crate::LoraAdapter::from_dir(&dir, &cfg, &Device::Cpu)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("not supported"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn quantized_checkpoints_are_refused() {
+    // FP8 block-quantized DeepSeek-V3 and MXFP4 gpt-oss name their method.
+    for (name, method) in [("deepseek_v3", "fp8"), ("gpt_oss", "mxfp4")] {
+        let mut c = case(name);
+        c["quantization_config"] = json!({"quant_method": method});
+        let cfg: ModelConfig = serde_json::from_value(c).unwrap();
+        let err = Llama::random(&cfg, SEED, &Device::Cpu)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains(method), "{err}");
+    }
+    // MXFP4 expert blocks without a quantization_config.
+    let cfg: ModelConfig = serde_json::from_value(case("gpt_oss")).unwrap();
+    let mut w = Llama::random_weights(&cfg, SEED, &Device::Cpu).unwrap();
+    w.insert(
+        "model.layers.0.mlp.experts.gate_up_proj_blocks".into(),
+        Tensor::zeros(4, DType::U8, &Device::Cpu).unwrap(),
+    );
+    let err = Llama::load(
+        candle_nn::VarBuilder::from_tensors(w, DType::F32, &Device::Cpu),
+        &cfg,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("MXFP4"), "{err}");
 }

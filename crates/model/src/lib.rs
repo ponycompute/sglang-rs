@@ -1,6 +1,7 @@
 //! Model runner for sglang-rs: decoder-only transformers (Llama, Mistral,
 //! Qwen2/3, Gemma 1/2/3, Phi-3, OLMo 2, Granite, Cohere, StarCoder2, Phi,
-//! and the Mixtral, Qwen2-MoE and Qwen3-MoE mixtures of experts) on Candle,
+//! the Mixtral, Qwen2-MoE and Qwen3-MoE mixtures of experts, DeepSeek-V2/V3
+//! with multi-head latent attention, and gpt-oss) on Candle,
 //! with `linear`, `llama3`, `yarn`, `dynamic` and `longrope` rope scaling,
 //! reading and writing KV through the scheduler's slot indices (SGLang's
 //! `ModelRunner` + `MHATokenToKVPool`).

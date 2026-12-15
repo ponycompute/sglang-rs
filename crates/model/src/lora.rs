@@ -105,6 +105,11 @@ impl LoraAdapter {
         cfg: &ModelConfig,
         device: &Device,
     ) -> Result<Self> {
+        if cfg.is_mla() {
+            return Err(bad(
+                "LoRA adapters on DeepSeek models (multi-head latent attention) are not supported",
+            ));
+        }
         let rank = conf
             .get("r")
             .and_then(Value::as_u64)

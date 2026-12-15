@@ -156,10 +156,13 @@ impl Rows {
 
 /// The KV cache memory: per layer, one K and one V row per slot. Slot
 /// numbers are the scheduler's `KvIndex` values (SGLang's
-/// `MHATokenToKVPool`, with `req_to_token` living in the scheduler).
+/// `MHATokenToKVPool`, with `req_to_token` living in the scheduler). K and
+/// V rows usually have the same width; DeepSeek's MLA, stored expanded per
+/// head, has narrower V rows.
 pub struct KvPool {
     capacity: usize,
     width: usize,
+    v_width: usize,
     dtype: KvDtype,
     k: Vec<Rows>,
     v: Vec<Rows>,
@@ -173,17 +176,29 @@ impl KvPool {
 
     /// A pool storing its values as `dtype`.
     pub fn with_dtype(num_layers: usize, capacity: usize, width: usize, dtype: KvDtype) -> Self {
-        let rows = || {
+        Self::with_widths(num_layers, capacity, width, width, dtype)
+    }
+
+    /// A pool whose K rows hold `width` values and V rows `v_width`.
+    pub fn with_widths(
+        num_layers: usize,
+        capacity: usize,
+        width: usize,
+        v_width: usize,
+        dtype: KvDtype,
+    ) -> Self {
+        let rows = |w: usize| {
             (0..num_layers)
-                .map(|_| Rows::new(dtype, capacity * width))
+                .map(|_| Rows::new(dtype, capacity * w))
                 .collect()
         };
         KvPool {
             capacity,
             width,
+            v_width,
             dtype,
-            k: rows(),
-            v: rows(),
+            k: rows(width),
+            v: rows(v_width),
         }
     }
 
@@ -191,8 +206,14 @@ impl KvPool {
         self.capacity
     }
 
+    /// Values per K row.
     pub fn width(&self) -> usize {
         self.width
+    }
+
+    /// Values per V row.
+    pub fn v_width(&self) -> usize {
+        self.v_width
     }
 
     pub fn dtype(&self) -> KvDtype {
@@ -201,19 +222,19 @@ impl KvPool {
 
     /// Bytes held, for reporting.
     pub fn size_bytes(&self) -> usize {
-        self.k.len() * 2 * self.capacity * self.width * self.dtype.bytes()
+        self.k.len() * self.capacity * (self.width + self.v_width) * self.dtype.bytes()
     }
 
     pub fn write(&mut self, layer: usize, slot: usize, k: &[f32], v: &[f32]) {
-        let w = self.width;
+        let (w, vw) = (self.width, self.v_width);
         assert!(
             slot < self.capacity,
             "slot {slot} past capacity {}",
             self.capacity
         );
-        assert!(k.len() == w && v.len() == w, "row of the wrong width");
+        assert!(k.len() == w && v.len() == vw, "row of the wrong width");
         self.k[layer].write(slot * w, k);
-        self.v[layer].write(slot * w, v);
+        self.v[layer].write(slot * vw, v);
     }
 
     /// Copies the K and V rows of every layer from `src`'s slots into this
@@ -221,15 +242,19 @@ impl KvPool {
     /// SGLang's HiCache controller runs between device and host pools).
     /// Both pools must store the same dtype.
     pub fn copy_from(&mut self, src: &KvPool, pairs: &[(usize, usize)]) {
-        let w = self.width;
-        assert_eq!(w, src.width, "pools of different widths");
+        let (w, vw) = (self.width, self.v_width);
+        assert_eq!(
+            (w, vw),
+            (src.width, src.v_width),
+            "pools of different widths"
+        );
         assert_eq!(self.k.len(), src.k.len(), "pools of different depths");
         assert_eq!(self.dtype, src.dtype, "pools of different dtypes");
         for layer in 0..self.k.len() {
             for &(s, d) in pairs {
                 assert!(s < src.capacity && d < self.capacity, "slot past capacity");
                 self.k[layer].copy(&src.k[layer], s * w, d * w, w);
-                self.v[layer].copy(&src.v[layer], s * w, d * w, w);
+                self.v[layer].copy(&src.v[layer], s * vw, d * vw, vw);
             }
         }
     }
@@ -238,10 +263,11 @@ impl KvPool {
     /// layer, the K rows of the slots in order, then their V rows (one page
     /// file of the HiCache storage tier).
     pub fn page_bytes(&self, slots: &[usize]) -> Vec<u8> {
-        let w = self.width;
-        let mut out = Vec::with_capacity(self.k.len() * 2 * slots.len() * w * self.dtype.bytes());
+        let (w, vw) = (self.width, self.v_width);
+        let mut out =
+            Vec::with_capacity(self.k.len() * slots.len() * (w + vw) * self.dtype.bytes());
         for layer in 0..self.k.len() {
-            for rows in [&self.k[layer], &self.v[layer]] {
+            for (rows, w) in [(&self.k[layer], w), (&self.v[layer], vw)] {
                 for &s in slots {
                     assert!(s < self.capacity, "slot past capacity");
                     rows.bytes(s * w, w, &mut out);
@@ -255,9 +281,9 @@ impl KvPool {
     /// them. Fails, changing nothing, when the length does not match this
     /// pool's layers, width and dtype.
     pub fn set_page_bytes(&mut self, slots: &[usize], bytes: &[u8]) -> Result<(), String> {
-        let w = self.width;
-        let row = w * self.dtype.bytes();
-        let want = self.k.len() * 2 * slots.len() * row;
+        let (w, vw) = (self.width, self.v_width);
+        let b = self.dtype.bytes();
+        let want = self.k.len() * slots.len() * (w + vw) * b;
         if bytes.len() != want {
             return Err(format!(
                 "page of {} bytes, expected {want} for this model and KV dtype",
@@ -267,11 +293,12 @@ impl KvPool {
         if let Some(&s) = slots.iter().find(|&&s| s >= self.capacity) {
             return Err(format!("slot {s} past capacity {}", self.capacity));
         }
-        let mut chunks = bytes.chunks_exact(row);
+        let mut at = 0;
         for layer in 0..self.k.len() {
-            for rows in [&mut self.k[layer], &mut self.v[layer]] {
+            for (rows, w) in [(&mut self.k[layer], w), (&mut self.v[layer], vw)] {
                 for &s in slots {
-                    rows.set_bytes(s * w, chunks.next().expect("length checked"));
+                    rows.set_bytes(s * w, &bytes[at..at + w * b]);
+                    at += w * b;
                 }
             }
         }
@@ -280,12 +307,12 @@ impl KvPool {
 
     /// K and V rows of `slots`, in order, flattened, as f32.
     pub fn gather(&self, layer: usize, slots: &[usize]) -> (Vec<f32>, Vec<f32>) {
-        let w = self.width;
+        let (w, vw) = (self.width, self.v_width);
         let mut k = Vec::with_capacity(slots.len() * w);
-        let mut v = Vec::with_capacity(slots.len() * w);
+        let mut v = Vec::with_capacity(slots.len() * vw);
         for &s in slots {
             self.k[layer].read(s * w, w, &mut k);
-            self.v[layer].read(s * w, w, &mut v);
+            self.v[layer].read(s * vw, vw, &mut v);
         }
         (k, v)
     }
@@ -323,6 +350,25 @@ mod tests {
             }
             assert!(b.set_page_bytes(&[0, 9], &bytes).is_err());
         }
+    }
+
+    #[test]
+    fn k_and_v_rows_may_differ_in_width() {
+        let mut a = KvPool::with_widths(2, 3, 4, 2, KvDtype::Bf16);
+        a.write(1, 2, &[1.0, 2.0, 3.0, 4.0], &[-1.0, 0.5]);
+        assert_eq!(
+            a.gather(1, &[2]),
+            (vec![1.0, 2.0, 3.0, 4.0], vec![-1.0, 0.5])
+        );
+        assert_eq!(a.size_bytes(), 2 * 3 * (4 + 2) * 2);
+        let bytes = a.page_bytes(&[2]);
+        assert_eq!(bytes.len(), 2 * (4 + 2) * 2);
+        let mut b = KvPool::with_widths(2, 3, 4, 2, KvDtype::Bf16);
+        b.set_page_bytes(&[0], &bytes).unwrap();
+        assert_eq!(b.gather(1, &[0]), a.gather(1, &[2]));
+        let mut c = KvPool::with_widths(2, 3, 4, 2, KvDtype::Bf16);
+        c.copy_from(&a, &[(2, 1)]);
+        assert_eq!(c.gather(1, &[1]), a.gather(1, &[2]));
     }
 
     #[test]

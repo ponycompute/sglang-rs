@@ -104,9 +104,9 @@ pub struct ModelConfig {
     #[serde(default)]
     pub final_logit_softcapping: Option<f64>,
 
-    /// Mixture of experts: `num_local_experts` (Mixtral) or `num_experts`
-    /// (Qwen MoE).
-    #[serde(default, alias = "num_local_experts")]
+    /// Mixture of experts: `num_local_experts` (Mixtral, gpt-oss),
+    /// `num_experts` (Qwen MoE) or `n_routed_experts` (DeepSeek).
+    #[serde(default, alias = "num_local_experts", alias = "n_routed_experts")]
     pub num_experts: Option<usize>,
     #[serde(default)]
     pub num_experts_per_tok: Option<usize>,
@@ -120,6 +120,53 @@ pub struct ModelConfig {
     pub decoder_sparse_step: Option<usize>,
     #[serde(default)]
     pub mlp_only_layers: Option<Vec<usize>>,
+
+    /// DeepSeek multi-head latent attention: the rank of the compressed
+    /// query (`None`: a plain `q_proj`, as DeepSeek-V2-Lite).
+    #[serde(default)]
+    pub q_lora_rank: Option<usize>,
+    /// DeepSeek MLA: the rank of the compressed K/V latent.
+    #[serde(default)]
+    pub kv_lora_rank: Option<usize>,
+    /// DeepSeek MLA: the per-head query/key dims without and with the
+    /// rotary embedding, and the per-head value dim.
+    #[serde(default)]
+    pub qk_nope_head_dim: Option<usize>,
+    #[serde(default)]
+    pub qk_rope_head_dim: Option<usize>,
+    #[serde(default)]
+    pub v_head_dim: Option<usize>,
+    /// DeepSeek-V3: the rotary pairs are adjacent (default true); false
+    /// rotates the two halves.
+    #[serde(default)]
+    pub rope_interleave: Option<bool>,
+    /// DeepSeek: layers before this one have a dense MLP, the rest are MoE.
+    #[serde(default)]
+    pub first_k_dense_replace: Option<usize>,
+    /// DeepSeek: shared experts (one MLP of `n * moe_intermediate_size`).
+    #[serde(default)]
+    pub n_shared_experts: Option<usize>,
+    /// DeepSeek: the routed experts' weights are multiplied by this.
+    #[serde(default)]
+    pub routed_scaling_factor: Option<f64>,
+    /// DeepSeek-V2: `greedy` or `group_limited_greedy`.
+    #[serde(default)]
+    pub topk_method: Option<String>,
+    /// DeepSeek: expert groups, and how many of them a token may use.
+    #[serde(default)]
+    pub n_group: Option<usize>,
+    #[serde(default)]
+    pub topk_group: Option<usize>,
+    /// gpt-oss: the clamped SwiGLU's sigmoid gain (default 1.702) and
+    /// clamp (default 7.0).
+    #[serde(default)]
+    pub swiglu_alpha: Option<f64>,
+    #[serde(default)]
+    pub swiglu_limit: Option<f64>,
+    /// A quantized checkpoint's `quantization_config` (refused at load:
+    /// the weights would be read without their scales).
+    #[serde(default)]
+    pub quantization_config: Option<serde_json::Value>,
 
     /// Sequence classification and reward models: the number of scores.
     #[serde(default)]
@@ -208,6 +255,21 @@ impl Default for ModelConfig {
             norm_topk_prob: None,
             decoder_sparse_step: None,
             mlp_only_layers: None,
+            q_lora_rank: None,
+            kv_lora_rank: None,
+            qk_nope_head_dim: None,
+            qk_rope_head_dim: None,
+            v_head_dim: None,
+            rope_interleave: None,
+            first_k_dense_replace: None,
+            n_shared_experts: None,
+            routed_scaling_factor: None,
+            topk_method: None,
+            n_group: None,
+            topk_group: None,
+            swiglu_alpha: None,
+            swiglu_limit: None,
+            quantization_config: None,
             num_labels: None,
             id2label: None,
             problem_type: None,
@@ -253,6 +315,15 @@ pub enum Family {
     /// Phi (phi-1/1.5/2): LayerNorm, attention and MLP in parallel, partial
     /// rotary, `dense` and `fc1`/`fc2` with biases, a biased LM head.
     Phi,
+    /// DeepSeek-V2: multi-head latent attention, dense then MoE layers with
+    /// shared experts, softmax routing (`greedy` / `group_limited_greedy`).
+    DeepseekV2,
+    /// DeepSeek-V3: DeepSeek-V2 with sigmoid routing, a score correction
+    /// bias and group top-k.
+    DeepseekV3,
+    /// gpt-oss: attention sinks, alternating sliding layers, MoE with a
+    /// biased router and clamped SwiGLU experts with biases.
+    GptOss,
 }
 
 /// How each layer arranges its norms around attention and the MLP.
@@ -328,6 +399,9 @@ pub const SUPPORTED_ARCHITECTURES: &[&str] = &[
     "CohereForCausalLM",
     "Starcoder2ForCausalLM",
     "PhiForCausalLM",
+    "DeepseekV2ForCausalLM",
+    "DeepseekV3ForCausalLM",
+    "GptOssForCausalLM",
 ];
 
 /// The family of a causal-LM architecture name.
@@ -347,6 +421,9 @@ fn family_of(arch: &str) -> Option<Family> {
         "CohereForCausalLM" => Family::Cohere,
         "Starcoder2ForCausalLM" => Family::Starcoder2,
         "PhiForCausalLM" => Family::Phi,
+        "DeepseekV2ForCausalLM" => Family::DeepseekV2,
+        "DeepseekV3ForCausalLM" => Family::DeepseekV3,
+        "GptOssForCausalLM" => Family::GptOss,
         _ => return None,
     })
 }
@@ -507,7 +584,7 @@ impl ModelConfig {
     pub fn o_bias(&self) -> bool {
         match self.family() {
             Family::Starcoder2 => self.use_bias.unwrap_or(true),
-            Family::Phi => true,
+            Family::Phi | Family::GptOss => true,
             Family::Mixtral | Family::Phi3 | Family::Qwen2Moe => false,
             _ => self.attention_bias && !self.is_arch("Qwen2ForCausalLM"),
         }
@@ -518,7 +595,7 @@ impl ModelConfig {
         match self.family() {
             Family::Starcoder2 => self.use_bias.unwrap_or(true),
             Family::Phi => true,
-            Family::Llama | Family::Granite => self.mlp_bias,
+            Family::Llama | Family::Granite | Family::DeepseekV2 => self.mlp_bias,
             _ => false,
         }
     }
@@ -555,6 +632,9 @@ impl ModelConfig {
     /// The number of dimensions of each head the rotary embedding turns
     /// (`head_dim * partial_rotary_factor`, as `transformers` rounds it).
     pub fn rotary_dim(&self) -> usize {
+        if self.is_mla() {
+            return self.qk_rope_head_dim.unwrap_or(64);
+        }
         let f = self
             .partial_rotary_factor
             .or_else(|| {
@@ -573,7 +653,11 @@ impl ModelConfig {
     /// Cohere rotates adjacent pairs `(x[2i], x[2i+1])` instead of the two
     /// halves of the head.
     pub fn rope_interleaved(&self) -> bool {
-        self.family() == Family::Cohere
+        match self.family() {
+            Family::Cohere | Family::DeepseekV2 => true,
+            Family::DeepseekV3 => self.rope_interleave != Some(false),
+            _ => false,
+        }
     }
 
     /// The pretraining context of a scaled rotary embedding, as
@@ -647,6 +731,8 @@ impl ModelConfig {
                     .then_some(w)
             }
             Family::Gemma => None,
+            // gpt-oss without `layer_types`: even layers slide.
+            Family::GptOss => (i % 2 == 0).then_some(w),
             _ => Some(w),
         }
     }
@@ -670,12 +756,30 @@ impl ModelConfig {
                     .is_some_and(|l| l.contains(&i))
                     && (i + 1) % self.decoder_sparse_step.unwrap_or(1).max(1) == 0
             }
+            Family::DeepseekV2 | Family::DeepseekV3 => i >= self.first_k_dense_replace.unwrap_or(0),
+            Family::GptOss => true,
             _ => false,
         }
     }
 
     /// Attention score scale.
     pub fn attn_scale(&self) -> f64 {
+        if self.is_mla() {
+            // `transformers`' `yarn_apply_mscale`: a scaled rotary embedding
+            // with `mscale_all_dim` also scales the softmax, by the square of
+            // YaRN's mscale (DeepSeek's `softmax_scale * mscale * mscale`).
+            let base = 1.0 / (self.head_dim() as f64).sqrt();
+            let p = self.rope_params();
+            let num = |k: &str| p.and_then(|p| p.get(k)).and_then(|v| v.as_f64());
+            let kind = crate::rope::rope_kind(self, p);
+            return match (num("mscale_all_dim"), num("factor")) {
+                (Some(all), Some(factor)) if kind != "default" && all != 0.0 && factor > 1.0 => {
+                    let m = 0.1 * all * factor.ln() + 1.0;
+                    base * m * m
+                }
+                _ => base,
+            };
+        }
         match (self.query_pre_attn_scalar, self.attention_multiplier) {
             (Some(s), _) if self.sandwich_norms() => 1.0 / s.sqrt(),
             (_, Some(m)) if self.family() == Family::Granite => m,
@@ -683,20 +787,44 @@ impl ModelConfig {
         }
     }
 
+    /// Heads of K and V. MLA expands its latent into a K and a V for every
+    /// query head.
     pub fn num_kv_heads(&self) -> usize {
+        if self.is_mla() {
+            return self.num_attention_heads;
+        }
         self.num_key_value_heads.unwrap_or(self.num_attention_heads)
     }
 
+    /// The query and key head size (MLA: `qk_nope_head_dim +
+    /// qk_rope_head_dim`).
     pub fn head_dim(&self) -> usize {
+        if self.is_mla() {
+            return self.qk_nope_head_dim.unwrap_or(128) + self.qk_rope_head_dim.unwrap_or(64);
+        }
         self.head_dim
             .unwrap_or(self.hidden_size / self.num_attention_heads)
+    }
+
+    /// The value head size (MLA: `v_head_dim`; otherwise `head_dim`).
+    pub fn v_head_dim(&self) -> usize {
+        if self.is_mla() {
+            return self.v_head_dim.unwrap_or(128);
+        }
+        self.head_dim()
+    }
+
+    /// DeepSeek's multi-head latent attention.
+    pub fn is_mla(&self) -> bool {
+        matches!(self.family(), Family::DeepseekV2 | Family::DeepseekV3)
     }
 
     /// Biases on q, k and v.
     pub fn qkv_bias(&self) -> bool {
         match self.family() {
             Family::Starcoder2 => self.use_bias.unwrap_or(true),
-            Family::Phi | Family::Qwen2Moe => true,
+            // gpt-oss: `attention_bias` defaults to true in `transformers`.
+            Family::Phi | Family::Qwen2Moe | Family::GptOss => true,
             _ => self.attention_bias || self.is_arch("Qwen2ForCausalLM"),
         }
     }
@@ -761,9 +889,15 @@ impl ModelConfig {
         })
     }
 
-    /// Floats per token per layer for K (and again for V).
+    /// Floats per token per layer for K.
     pub fn kv_width(&self) -> usize {
         self.num_kv_heads() * self.head_dim()
+    }
+
+    /// Floats per token per layer for V (MLA's value heads are narrower
+    /// than its key heads).
+    pub fn v_width(&self) -> usize {
+        self.num_kv_heads() * self.v_head_dim()
     }
 
     /// `eos_token_id` as a list (it may be a number or a list).

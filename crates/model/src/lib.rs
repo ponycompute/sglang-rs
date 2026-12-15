@@ -9,6 +9,9 @@
 //! LoRA adapters in PEFT's format can be loaded into slots and picked per
 //! row (`Llama::forward_lora`).
 //!
+//! Qwen2-VL adds a vision tower (`Llama::encode_image`) and M-RoPE; a row
+//! takes its 3-D positions and image embeddings through `Llama::forward_mm`.
+//!
 //! CPU is the tested path. The `cuda` feature switches Candle to its CUDA
 //! backend; it is untested here.
 
@@ -17,13 +20,14 @@ mod kv;
 mod llama;
 mod lora;
 mod rope;
+mod vision;
 
 pub use config::{
-    base_architecture, Act, Block, Family, Head, ModelConfig, NormKind, QkNorm,
+    base_architecture, Act, Block, Family, Head, ModelConfig, NormKind, QkNorm, VisionConfig,
     SUPPORTED_ARCHITECTURES,
 };
 pub use kv::{KvDtype, KvPool};
-pub use llama::{Llama, Logits, RowInput};
+pub use llama::{Llama, Logits, RowInput, RowMm};
 pub use lora::{write_random_adapter, LoraAdapter, LoraModule, LORA_TARGET_MODULES};
 
 pub use candle_core::{DType, Device, Tensor};
@@ -54,3 +58,5 @@ mod families;
 mod lora_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vl_tests;

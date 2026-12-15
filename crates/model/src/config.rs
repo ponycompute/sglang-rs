@@ -177,6 +177,81 @@ pub struct ModelConfig {
     /// `multi_label_classification` makes `/v1/classify` use sigmoid.
     #[serde(default)]
     pub problem_type: Option<String>,
+
+    /// Vision-language models (Qwen2-VL, Qwen2.5-VL): the vision tower.
+    #[serde(default)]
+    pub vision_config: Option<VisionConfig>,
+    /// The token an image's placeholder is made of (`<|image_pad|>`).
+    #[serde(default)]
+    pub image_token_id: Option<u32>,
+    #[serde(default)]
+    pub video_token_id: Option<u32>,
+    /// The token before each image (`<|vision_start|>`), which M-RoPE's
+    /// position scan looks for.
+    #[serde(default)]
+    pub vision_start_token_id: Option<u32>,
+    #[serde(default)]
+    pub vision_end_token_id: Option<u32>,
+}
+
+/// A vision tower's `vision_config` (Qwen2-VL's
+/// `Qwen2VLVisionConfig`, Qwen2.5-VL's `Qwen2_5_VLVisionConfig`). The two
+/// name their widths differently: Qwen2-VL's tower is `embed_dim` wide and
+/// projects to `hidden_size`; Qwen2.5-VL's is `hidden_size` wide and
+/// projects to `out_hidden_size`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct VisionConfig {
+    #[serde(default = "default_depth")]
+    pub depth: usize,
+    #[serde(default)]
+    pub embed_dim: Option<usize>,
+    #[serde(default)]
+    pub hidden_size: Option<usize>,
+    #[serde(default)]
+    pub out_hidden_size: Option<usize>,
+    /// Qwen2-VL: the MLP is `embed_dim * mlp_ratio` wide (default 4).
+    #[serde(default)]
+    pub mlp_ratio: Option<f64>,
+    /// Qwen2.5-VL: the MLP's width.
+    #[serde(default)]
+    pub intermediate_size: Option<usize>,
+    #[serde(default = "default_vision_heads")]
+    pub num_heads: usize,
+    #[serde(default = "default_in_channels", alias = "in_chans")]
+    pub in_channels: usize,
+    #[serde(default = "default_patch_size", alias = "spatial_patch_size")]
+    pub patch_size: usize,
+    #[serde(default = "default_merge")]
+    pub spatial_merge_size: usize,
+    #[serde(default = "default_merge")]
+    pub temporal_patch_size: usize,
+    /// `quick_gelu` (Qwen2-VL) or `silu` (Qwen2.5-VL).
+    #[serde(default)]
+    pub hidden_act: Option<String>,
+    /// Qwen2.5-VL: windowed attention over `window_size` pixels, except in
+    /// the `fullatt_block_indexes` blocks.
+    #[serde(default)]
+    pub window_size: Option<usize>,
+    #[serde(default)]
+    pub fullatt_block_indexes: Option<Vec<usize>>,
+    #[serde(default)]
+    pub tokens_per_second: Option<f64>,
+}
+
+fn default_depth() -> usize {
+    32
+}
+fn default_vision_heads() -> usize {
+    16
+}
+fn default_in_channels() -> usize {
+    3
+}
+fn default_patch_size() -> usize {
+    14
+}
+fn default_merge() -> usize {
+    2
 }
 
 /// What a model computes from its final hidden states.
@@ -273,6 +348,11 @@ impl Default for ModelConfig {
             num_labels: None,
             id2label: None,
             problem_type: None,
+            vision_config: None,
+            image_token_id: None,
+            video_token_id: None,
+            vision_start_token_id: None,
+            vision_end_token_id: None,
         }
     }
 }
@@ -324,6 +404,8 @@ pub enum Family {
     /// gpt-oss: attention sinks, alternating sliding layers, MoE with a
     /// biased router and clamped SwiGLU experts with biases.
     GptOss,
+    /// Qwen2-VL: the Qwen2 decoder with M-RoPE under a vision tower.
+    Qwen2Vl,
 }
 
 /// How each layer arranges its norms around attention and the MLP.
@@ -402,6 +484,7 @@ pub const SUPPORTED_ARCHITECTURES: &[&str] = &[
     "DeepseekV2ForCausalLM",
     "DeepseekV3ForCausalLM",
     "GptOssForCausalLM",
+    "Qwen2VLForConditionalGeneration",
 ];
 
 /// The family of a causal-LM architecture name.
@@ -424,6 +507,7 @@ fn family_of(arch: &str) -> Option<Family> {
         "DeepseekV2ForCausalLM" => Family::DeepseekV2,
         "DeepseekV3ForCausalLM" => Family::DeepseekV3,
         "GptOssForCausalLM" => Family::GptOss,
+        "Qwen2VLForConditionalGeneration" => Family::Qwen2Vl,
         _ => return None,
     })
 }
@@ -731,6 +815,11 @@ impl ModelConfig {
                     .then_some(w)
             }
             Family::Gemma => None,
+            // Qwen2-VL's text config drops the window unless
+            // `use_sliding_window`.
+            Family::Qwen2Vl => (self.use_sliding_window == Some(true)
+                && i >= self.max_window_layers.unwrap_or(0))
+            .then_some(w),
             // gpt-oss without `layer_types`: even layers slide.
             Family::GptOss => (i % 2 == 0).then_some(w),
             _ => Some(w),
@@ -824,7 +913,7 @@ impl ModelConfig {
         match self.family() {
             Family::Starcoder2 => self.use_bias.unwrap_or(true),
             // gpt-oss: `attention_bias` defaults to true in `transformers`.
-            Family::Phi | Family::Qwen2Moe | Family::GptOss => true,
+            Family::Phi | Family::Qwen2Moe | Family::GptOss | Family::Qwen2Vl => true,
             _ => self.attention_bias || self.is_arch("Qwen2ForCausalLM"),
         }
     }
@@ -898,6 +987,35 @@ impl ModelConfig {
     /// than its key heads).
     pub fn v_width(&self) -> usize {
         self.num_kv_heads() * self.v_head_dim()
+    }
+
+    /// M-RoPE's `mrope_section` (rotary frequency pairs that follow the
+    /// temporal, height and width positions), for a model with M-RoPE.
+    pub fn mrope_section(&self) -> Option<[usize; 3]> {
+        let s = self.rope_params()?.get("mrope_section")?.as_array()?;
+        if s.len() != 3 {
+            return None;
+        }
+        let v: Vec<usize> = s
+            .iter()
+            .filter_map(|x| x.as_u64())
+            .map(|x| x as usize)
+            .collect();
+        (v.len() == 3).then(|| [v[0], v[1], v[2]])
+    }
+
+    /// Parses `config.json`. A config with a nested `text_config` (as newer
+    /// `transformers` writes vision-language models) also reads the text
+    /// model's keys from it where the top level lacks them.
+    pub fn from_json(mut v: serde_json::Value) -> Result<Self, String> {
+        if let Some(serde_json::Value::Object(text)) = v.get("text_config").cloned() {
+            if let Some(top) = v.as_object_mut() {
+                for (k, x) in text {
+                    top.entry(k).or_insert(x);
+                }
+            }
+        }
+        serde_json::from_value(v).map_err(|e| e.to_string())
     }
 
     /// `eos_token_id` as a list (it may be a number or a list).

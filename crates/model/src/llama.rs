@@ -7,6 +7,7 @@ use candle_nn::{Embedding, Linear, VarBuilder};
 
 use crate::lora::{LoraAdapter, LoraModule};
 use crate::rope::rope_tables;
+use crate::vision::{self, VisionTower};
 use crate::{Act, Block, Family, Head, KvPool, ModelConfig, NormKind, QkNorm};
 
 /// One sequence's slice of a forward pass (SGLang's ragged batch: every
@@ -22,6 +23,19 @@ pub struct RowInput<'a> {
     /// already hold KV; the rest are written by this pass.
     pub kv_indices: &'a [usize],
     pub logits: Logits,
+}
+
+/// The multimodal part of one row (its slice of SGLang's
+/// `MultimodalInputs`: M-RoPE positions and the image embeddings that
+/// replace placeholder tokens).
+#[derive(Debug, Clone, Default)]
+pub struct RowMm<'a> {
+    /// The M-RoPE `[t, h, w]` position of each new token. `None` gives
+    /// token `i` position `start + i` on all three axes, as for text.
+    pub positions: Option<&'a [[u32; 3]]>,
+    /// Runs of input embeddings that replace token embeddings: the index of
+    /// the run's first new token, and `[n, hidden]` floats.
+    pub embeds: Vec<(usize, &'a [f32])>,
 }
 
 /// Which positions of a row need logits.
@@ -71,7 +85,7 @@ impl Norm {
 
 /// `(x - mean) / sqrt(var + eps)` over the last dimension, as
 /// `torch.nn.LayerNorm` computes it.
-fn layer_norm(x: &Tensor, eps: f32) -> Result<Tensor> {
+pub(crate) fn layer_norm(x: &Tensor, eps: f32) -> Result<Tensor> {
     use candle_core::D;
     let c = x.broadcast_sub(&x.mean_keepdim(D::Minus1)?)?;
     let var = c.sqr()?.mean_keepdim(D::Minus1)?;
@@ -223,6 +237,11 @@ pub struct Llama {
     /// norm and the output has no final norm (SGLang:
     /// `LlamaForCausalLMEagle`).
     eagle_fc: Option<Linear>,
+    /// A vision-language model's vision tower (Qwen2-VL).
+    vision: Option<VisionTower>,
+    /// M-RoPE's `mrope_section`: how many rotary frequency pairs follow
+    /// the temporal, height and width positions.
+    mrope: Option<[usize; 3]>,
 }
 
 /// Per-row outputs and per-row hidden states, each flattened.
@@ -476,7 +495,15 @@ impl Llama {
         }
         let gemma = cfg.is_gemma();
         let bias = cfg.qkv_bias();
-        let m = vb.pp("model");
+        // Vision-language checkpoints keep the decoder under `model.` (as
+        // released) or `model.language_model.` (as `transformers` 4.52+
+        // names it), and the tower under `visual.` or `model.visual.`.
+        let new_names = vb.contains_tensor("model.language_model.embed_tokens.weight");
+        let m = if new_names {
+            vb.pp("model.language_model")
+        } else {
+            vb.pp("model")
+        };
         let embed_w = m.get((cfg.vocab_size, h), "embed_tokens.weight")?;
         let mut layers = Vec::new();
         for i in 0..cfg.num_hidden_layers {
@@ -677,6 +704,36 @@ impl Llama {
         } else {
             None
         };
+        let mrope = cfg.mrope_section();
+        if let Some(sec) = mrope {
+            if sec.iter().sum::<usize>() * 2 != cfg.rotary_dim() {
+                return Err(msg(format!(
+                    "mrope_section {sec:?} must cover the {} rotary frequencies",
+                    cfg.rotary_dim() / 2
+                )));
+            }
+        }
+        let vision = match &cfg.vision_config {
+            Some(vc) => {
+                let tower = VisionTower::load(
+                    if new_names {
+                        vb.pp("model.visual")
+                    } else {
+                        vb.pp("visual")
+                    },
+                    vc,
+                    h,
+                )?;
+                if tower.out_dim() != h {
+                    return Err(msg(format!(
+                        "the vision merger projects to {}, the language model is {h} wide",
+                        tower.out_dim()
+                    )));
+                }
+                Some(tower)
+            }
+            None => None,
+        };
         Ok(Llama {
             cfg: cfg.clone(),
             device,
@@ -691,6 +748,8 @@ impl Llama {
             deterministic: false,
             adapters: Vec::new(),
             eagle_fc: None,
+            vision,
+            mrope,
         })
     }
 
@@ -1058,7 +1117,9 @@ impl Llama {
 
     /// Loads `config.json` and `*.safetensors` from a model directory.
     pub fn from_dir(dir: &Path, device: &Device) -> Result<Self> {
-        let cfg: ModelConfig = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)
+            .map_err(|e| candle_core::Error::Msg(format!("config.json: {e}")))?;
+        let cfg = ModelConfig::from_json(v)
             .map_err(|e| candle_core::Error::Msg(format!("config.json: {e}")))?;
         if !cfg.is_supported() {
             return Err(candle_core::Error::Msg(format!(
@@ -1376,6 +1437,18 @@ impl Llama {
                 put("lm_head.bias".into(), vec![n], normal(n, 0.1))?;
             }
         }
+        if let Some(vc) = &cfg.vision_config {
+            for (name, shape, init) in vision::weight_specs(vc, h) {
+                let n = shape.iter().product();
+                let v = match init {
+                    vision::Init::Normal(s) => normal(n, s),
+                    vision::Init::NormWeight => {
+                        normal(n, 0.1).into_iter().map(|x| x + 1.0).collect()
+                    }
+                };
+                put(format!("visual.{name}"), shape, v)?;
+            }
+        }
         Ok(w)
     }
 
@@ -1392,6 +1465,30 @@ impl Llama {
     /// Whether the model has a score head instead of an LM head.
     pub fn is_classifier(&self) -> bool {
         self.score.is_some()
+    }
+
+    /// Whether the model has a vision tower (takes images).
+    pub fn is_multimodal(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    /// Floats per patch the vision tower takes, if there is one.
+    pub fn vision_patch_dim(&self) -> Option<usize> {
+        self.vision.as_ref().map(VisionTower::patch_dim)
+    }
+
+    /// One image's LLM embeddings (`get_image_features`): its pixel values
+    /// (`[t * h * w, patch_dim]`, as the image processor returns them)
+    /// through the vision tower and merger, `[t * h * w / merge^2,
+    /// hidden]` flattened.
+    pub fn encode_image(&self, pixel_values: &[f32], grid_thw: [usize; 3]) -> Result<Vec<f32>> {
+        let v = self
+            .vision
+            .as_ref()
+            .ok_or_else(|| msg("this model has no vision tower"))?;
+        v.forward(pixel_values, grid_thw)?
+            .flatten_all()?
+            .to_vec1::<f32>()
     }
 
     /// Floats per token in `Logits::HiddenLast`/`HiddenAll` output: the
@@ -1443,7 +1540,20 @@ impl Llama {
         adapters: &[Option<usize>],
         kv: &mut KvPool,
     ) -> Result<Vec<Vec<f32>>> {
-        Ok(self.forward_core(rows, adapters, kv, None)?.0)
+        Ok(self.forward_core(rows, adapters, kv, None, &[])?.0)
+    }
+
+    /// [`forward_lora`](Self::forward_lora) for a vision-language model:
+    /// `mm[i]` gives `rows[i]` its M-RoPE positions and image embeddings
+    /// (missing entries are text).
+    pub fn forward_mm(
+        &self,
+        rows: &[RowInput],
+        adapters: &[Option<usize>],
+        mm: &[RowMm],
+        kv: &mut KvPool,
+    ) -> Result<Vec<Vec<f32>>> {
+        Ok(self.forward_core(rows, adapters, kv, None, mm)?.0)
     }
 
     /// [`forward_lora`](Self::forward_lora), also returning per row the
@@ -1455,7 +1565,7 @@ impl Llama {
         adapters: &[Option<usize>],
         kv: &mut KvPool,
     ) -> Result<RowsAndHidden> {
-        let (out, h) = self.forward_core(rows, adapters, kv, None)?;
+        let (out, h) = self.forward_core(rows, adapters, kv, None, &[])?;
         Ok((out, split_rows(rows, h, self.cfg.hidden_size)?))
     }
 
@@ -1472,8 +1582,99 @@ impl Llama {
         if self.eagle_fc.is_none() {
             return Err(candle_core::Error::Msg("not an EAGLE head".into()));
         }
-        let (out, h) = self.forward_core(rows, &[], kv, Some(aux))?;
+        let (out, h) = self.forward_core(rows, &[], kv, Some(aux), &[])?;
         Ok((out, split_rows(rows, h, self.cfg.hidden_size)?))
+    }
+
+    /// M-RoPE's cos and sin per token (`apply_multimodal_rotary_pos_emb`):
+    /// the first `section[0]` frequency pairs turn by the temporal
+    /// position, the next `section[1]` by the height and the rest by the
+    /// width position. Text tokens have the same position on every axis,
+    /// which is the ordinary rotary embedding.
+    fn mrope_cos_sin(
+        &self,
+        rows: &[RowInput],
+        mm: &[RowMm],
+        flat: &[u32],
+        section: [usize; 3],
+    ) -> Result<(Tensor, Tensor)> {
+        let total = flat.len();
+        let mut axes = [
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+            Vec::with_capacity(total),
+        ];
+        let mut off = 0;
+        for (i, r) in rows.iter().enumerate() {
+            let n = r.tokens.len();
+            match mm.get(i).and_then(|m| m.positions) {
+                Some(p) => {
+                    if p.len() != n {
+                        return Err(msg(format!(
+                            "a row has {n} tokens and {} M-RoPE positions",
+                            p.len()
+                        )));
+                    }
+                    for x in p {
+                        for (a, v) in axes.iter_mut().zip(x) {
+                            a.push(*v);
+                        }
+                    }
+                }
+                None => {
+                    for a in axes.iter_mut() {
+                        a.extend_from_slice(&flat[off..off + n]);
+                    }
+                }
+            }
+            off += n;
+        }
+        let mut cos = Vec::with_capacity(3);
+        let mut sin = Vec::with_capacity(3);
+        let mut from = 0;
+        for (a, &width) in axes.into_iter().zip(&section) {
+            let p = Tensor::from_vec(a, total, &self.device)?;
+            cos.push(self.cos.index_select(&p, 0)?.narrow(1, from, width)?);
+            sin.push(self.sin.index_select(&p, 0)?.narrow(1, from, width)?);
+            from += width;
+        }
+        Ok((
+            Tensor::cat(&cos, 1)?.contiguous()?,
+            Tensor::cat(&sin, 1)?.contiguous()?,
+        ))
+    }
+
+    /// The token embeddings `[total, hidden]` with each row's image
+    /// embedding runs written over them (`embed_mm_inputs`).
+    fn replace_embeds(&self, h: Tensor, rows: &[RowInput], mm: &[RowMm]) -> Result<Tensor> {
+        let hidden = self.cfg.hidden_size;
+        let mut parts = Vec::new();
+        let mut off = 0;
+        for (i, r) in rows.iter().enumerate() {
+            let n = r.tokens.len();
+            let mut at = 0;
+            let mut runs: Vec<&(usize, &[f32])> = mm
+                .get(i)
+                .map(|m| m.embeds.iter().collect())
+                .unwrap_or_default();
+            runs.sort_by_key(|(s, _)| *s);
+            for &&(s, e) in &runs {
+                let k = e.len() / hidden;
+                if e.len() % hidden != 0 || s < at || s + k > n {
+                    return Err(msg("an embedding run does not fit its row"));
+                }
+                if s > at {
+                    parts.push(h.narrow(0, off + at, s - at)?);
+                }
+                parts.push(Tensor::from_slice(e, (k, hidden), &self.device)?);
+                at = s + k;
+            }
+            if n > at {
+                parts.push(h.narrow(0, off + at, n - at)?);
+            }
+            off += n;
+        }
+        Tensor::cat(&parts, 0)
     }
 
     fn forward_core(
@@ -1482,6 +1683,7 @@ impl Llama {
         adapters: &[Option<usize>],
         kv: &mut KvPool,
         aux: Option<&[f32]>,
+        mm: &[RowMm],
     ) -> Result<(Vec<Vec<f32>>, Option<Tensor>)> {
         let cfg = &self.cfg;
         let mut spans: Vec<(Option<&LoraAdapter>, usize, usize)> = Vec::new();
@@ -1526,9 +1728,16 @@ impl Llama {
             return Ok((rows.iter().map(|_| Vec::new()).collect(), None));
         }
         let ids = Tensor::from_vec(ids, total, &self.device)?;
-        let pos = Tensor::from_vec(positions, total, &self.device)?;
-        let cos = self.cos.index_select(&pos, 0)?;
-        let sin = self.sin.index_select(&pos, 0)?;
+        let pos = Tensor::from_vec(positions.clone(), total, &self.device)?;
+        let (cos, sin) = match self.mrope {
+            Some(sec) if mm.iter().any(|m| m.positions.is_some()) => {
+                self.mrope_cos_sin(rows, mm, &positions, sec)?
+            }
+            _ => (
+                self.cos.index_select(&pos, 0)?,
+                self.sin.index_select(&pos, 0)?,
+            ),
+        };
         let local = match &self.local_rope {
             Some((c, s)) => Some((c.index_select(&pos, 0)?, s.index_select(&pos, 0)?)),
             None => None,
@@ -1546,6 +1755,9 @@ impl Llama {
         let mut h = self.embed.forward(&ids)?;
         if let Some(s) = cfg.embed_scale() {
             h = (h * s)?;
+        }
+        if mm.iter().any(|m| !m.embeds.is_empty()) {
+            h = self.replace_embeds(h, rows, mm)?;
         }
         if let Some(fc) = &self.eagle_fc {
             let aux = aux.ok_or_else(|| {

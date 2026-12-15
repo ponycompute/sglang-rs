@@ -24,7 +24,7 @@ use lora_registry::{read_adapter, LoraRegistry};
 use sglang_grammar::{GrammarBackend, GrammarConfig, GrammarSpec};
 pub use sglang_model::KvDtype;
 use sglang_model::{Device, Llama, LoraAdapter, ModelConfig};
-use sglang_multimodal::{expand_image_tokens, mrope_positions, ImageItem, MultimodalInputs};
+use sglang_multimodal::{expand_image_tokens, mrope_positions, MediaItem, MultimodalInputs};
 use sglang_sampling::{
     check_finish, stop_tokens, CustomLogitProcessor, FinishReason, SamplingParams, SplitMix64,
     WatermarkSettings,
@@ -134,7 +134,7 @@ pub struct GenerateRequest {
     /// Each run of the model's image token in `input_ids` is one image's
     /// placeholder and is expanded to that image's token count (as
     /// SGLang's processor matches `<|vision_start|>(<|image_pad|>)+`).
-    pub images: Vec<ImageItem>,
+    pub images: Vec<MediaItem>,
 }
 
 /// The radix-cache namespace of `extra_key` and `cache_salt`.
@@ -838,7 +838,7 @@ impl Engine {
             lora: lora.map(|l| l.slot),
             params: params.clone(),
             mm: mm.map(|m| MmInit {
-                images: m.inputs.images,
+                images: m.inputs.items,
                 spans: m.inputs.offsets,
                 positions: m.positions,
                 delta: m.delta,
@@ -914,7 +914,7 @@ impl Engine {
             ids,
             PreparedImages {
                 inputs: MultimodalInputs {
-                    images: req.images.clone(),
+                    items: req.images.clone(),
                     offsets: spans,
                 },
                 positions,

@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use sglang_engine::{GenerateRequest, Pooling, PromptLogprob, RequestOutput, SampledToken};
 use sglang_function_call::{format_by_name, parse_complete, CallDelta, Tool, ToolCallParser};
 use sglang_grammar::GrammarSpec;
-use sglang_multimodal::{expand_image_tokens, load_image, ImageItem, Qwen2VlImageProcessor};
+use sglang_multimodal::{expand_image_tokens, load_image, MediaItem, Qwen2VlImageProcessor};
 use sglang_reasoning::ReasoningParser;
 use sglang_sampling::{
     CustomLogitProcessor, FinishReason, SamplingParams, WatermarkRequest, WatermarkServerConfig,
@@ -107,7 +107,7 @@ pub const IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>
 
 /// Loads and preprocesses a prompt's images (SGLang's `load_mm_data` and
 /// the image processor).
-fn load_images(s: &ServerState, srcs: &[String]) -> Result<Vec<ImageItem>> {
+fn load_images(s: &ServerState, srcs: &[String]) -> Result<Vec<MediaItem>> {
     if srcs.is_empty() {
         return Ok(Vec::new());
     }
@@ -119,7 +119,7 @@ fn load_images(s: &ServerState, srcs: &[String]) -> Result<Vec<ImageItem>> {
         .map(|src| {
             let img = load_image(src).map_err(AppError::bad)?;
             let out = v.processor.preprocess(&img).map_err(AppError::bad)?;
-            Ok(ImageItem::new(out.pixel_values, out.grid_thw))
+            Ok(MediaItem::new(out.pixel_values, out.grid_thw))
         })
         .collect()
 }
@@ -798,7 +798,7 @@ async fn generate_inner(
     if image_srcs.iter().any(|l| !l.is_empty()) && body.session_params.is_some() {
         return Err(AppError::bad("images in sessions are not supported"));
     }
-    let images: Vec<Vec<ImageItem>> = image_srcs
+    let images: Vec<Vec<MediaItem>> = image_srcs
         .iter()
         .map(|l| load_images(&s, l))
         .collect::<Result<_>>()?;
@@ -1913,7 +1913,7 @@ fn chat_engine_requests(
     ids: Vec<u32>,
     params: SamplingParams,
     constraint: Option<GrammarSpec>,
-    images: Vec<ImageItem>,
+    images: Vec<MediaItem>,
 ) -> Result<Vec<GenerateRequest>> {
     let routing_key = routing_key_header(headers);
     let routed_dp_rank = dp_rank_header(headers)?.or(req.extras.routed_dp_rank);

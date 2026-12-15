@@ -9,7 +9,7 @@ use sglang_grammar::{Grammar, TokenBitmask};
 use std::sync::Arc;
 
 use sglang_model::{KvDtype, KvPool, Llama, Logits, LoraAdapter, RowInput, RowMm};
-use sglang_multimodal::ImageItem;
+use sglang_multimodal::MediaItem;
 use sglang_sampling::{
     apply_logit_bias, sample_watermarked, CustomLogitProcessor, PenaltyState, SamplingParams,
     SplitMix64, Watermark, WatermarkSettings,
@@ -64,7 +64,7 @@ pub(crate) struct SamplerInit {
 /// A request's images as the runner needs them (SGLang's
 /// `MultimodalInputs` on the scheduler side).
 pub(crate) struct MmInit {
-    pub images: Vec<ImageItem>,
+    pub images: Vec<MediaItem>,
     /// The prompt positions of each image's tokens.
     pub spans: Vec<std::ops::Range<usize>>,
     /// M-RoPE position of each prompt token.

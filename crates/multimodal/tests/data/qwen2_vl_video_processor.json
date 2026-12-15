@@ -1,0 +1,201 @@
+{
+ "transformers": "4.57.6",
+ "torch": "2.10.0",
+ "torchvision": "0.25.0",
+ "pillow": "12.2.0",
+ "cpu_capability": "DEFAULT",
+ "cases": [
+  {
+   "name": "odd_frames_upscaled",
+   "frames": [
+    "video_50x38_0.png",
+    "video_50x38_1.png",
+    "video_50x38_2.png",
+    "video_50x38_3.png",
+    "video_50x38_4.png"
+   ],
+   "kwargs": {
+    "min_pixels": 3136,
+    "max_pixels": 12845056
+   },
+   "num_frames": 5,
+   "decoded_sha256": "3f5d9edf9e45eaf82132f6dc8ad270615d251f6d3bea9f63eda89cf5a4cfa3fb",
+   "grid_thw": [
+    3,
+    4,
+    6
+   ],
+   "resized_hw": [
+    56,
+    84
+   ],
+   "resized_sha256": "cc702a072728ec71215901744cd5a43a0e98097e09615e3623d590e2971b7969",
+   "pixel_values_shape": [
+    72,
+    1176
+   ],
+   "pixel_values_sha256": "16f54fc5d3bebad4bc70da425dba7e760935fc4582183d155c2de8962659ab5c",
+   "pixel_values_head": [
+    -0.12804196774959564,
+    -0.055049829185009,
+    0.047139156609773636,
+    -0.09884510934352875,
+    -0.12804196774959564,
+    0.13472971320152283,
+    0.10553286224603653,
+    -0.09884510934352875
+   ],
+   "pixel_values_sum": -14823.030445364304
+  },
+  {
+   "name": "video_defaults",
+   "frames": [
+    "video_50x38_0.png",
+    "video_50x38_1.png",
+    "video_50x38_2.png",
+    "video_50x38_3.png"
+   ],
+   "kwargs": {},
+   "num_frames": 4,
+   "decoded_sha256": "e1f6eb12352e4fad9c5962704e05c049d8d8e76b4c72d6eef94df41398af9a04",
+   "grid_thw": [
+    2,
+    20,
+    26
+   ],
+   "resized_hw": [
+    280,
+    364
+   ],
+   "resized_sha256": "99283cfdcb50341d26ca958b720056ec480ea9b753a5ab3476a519f304e0c17e",
+   "pixel_values_shape": [
+    1040,
+    1176
+   ],
+   "pixel_values_sha256": "9074122aa01d032f032748d696fcd633fb939ec20a3d18bdb5cca1cc076827f1",
+   "pixel_values_head": [
+    -0.1134435310959816,
+    -0.1134435310959816,
+    -0.1134435310959816,
+    -0.09884510934352875,
+    -0.0842466801404953,
+    -0.06964825838804245,
+    -0.040451403707265854,
+    -0.011254549957811832
+   ],
+   "pixel_values_sum": -95243.99257387547
+  },
+  {
+   "name": "downscaled_rgba",
+   "frames": [
+    "video_90x64_0.png",
+    "video_90x64_1.png",
+    "video_90x64_2.png",
+    "video_90x64_3.png"
+   ],
+   "kwargs": {
+    "max_pixels": 3136
+   },
+   "num_frames": 4,
+   "decoded_sha256": "e0bc1a74aca203ba6d4a5cb137058a70df024bd59c9a25e6209ded29132c5c06",
+   "grid_thw": [
+    2,
+    2,
+    4
+   ],
+   "resized_hw": [
+    28,
+    56
+   ],
+   "resized_sha256": "75178cca24e7c2d3b952d341590396d5056bcee0c505f27a49d1ec9439048e69",
+   "pixel_values_shape": [
+    16,
+    1176
+   ],
+   "pixel_values_sha256": "de7c184a8ea8bc39d60a804c33fa8df88e3f56a46e0767dd73afc4f12cb17bc2",
+   "pixel_values_head": [
+    -1.631679892539978,
+    -1.6900736093521118,
+    -1.587884545326233,
+    -1.631679892539978,
+    -1.5294909477233887,
+    -1.2959160804748535,
+    -1.0331443548202515,
+    -0.8579632639884949
+   ],
+   "pixel_values_sum": -2936.895474983845
+  },
+  {
+   "name": "one_frame",
+   "frames": [
+    "video_90x64_0.png"
+   ],
+   "kwargs": {
+    "min_pixels": 3136
+   },
+   "num_frames": 1,
+   "decoded_sha256": "a023f2937c4ea314478427eb5e787e29fa8cce4a78e7a3515eec79e185fb4c3d",
+   "grid_thw": [
+    1,
+    4,
+    6
+   ],
+   "resized_hw": [
+    56,
+    84
+   ],
+   "resized_sha256": "bb23976f866601b3ead472cbe344225a78a7e8a282e8699a166fc6c62eb7b225",
+   "pixel_values_shape": [
+    24,
+    1176
+   ],
+   "pixel_values_sha256": "1d33f3f8918bb5b74d236d2cb71b2370cbb58f3f29d345a8a0ff8d6c94fd71d7",
+   "pixel_values_head": [
+    -1.4710972309112549,
+    -1.7776641845703125,
+    -1.7192704677581787,
+    -1.5294909477233887,
+    -1.558687686920166,
+    -1.6024830341339111,
+    -1.631679892539978,
+    -1.5002940893173218
+   ],
+   "pixel_values_sum": -9195.095970718656
+  },
+  {
+   "name": "gif",
+   "frames": "anim_40x30.gif",
+   "kwargs": {
+    "min_pixels": 3136
+   },
+   "num_frames": 3,
+   "decoded_sha256": "e8d97a1bc086ec69885564bbd34e33a1d134d8899c9bd5fcc5c77e9b13f0bd03",
+   "grid_thw": [
+    2,
+    4,
+    6
+   ],
+   "resized_hw": [
+    56,
+    84
+   ],
+   "resized_sha256": "361357f3927115921b519a05aa95cb31621d84e1677ca5ff9109509e2c441029",
+   "pixel_values_shape": [
+    48,
+    1176
+   ],
+   "pixel_values_sha256": "0e97bcb9f18fce3ae16c8f195ebe3b116aaa5ff504e766925b8f982888312d10",
+   "pixel_values_head": [
+    -0.5659947395324707,
+    -0.5805931687355042,
+    -0.5805931687355042,
+    -0.5513963103294373,
+    -0.49300262331962585,
+    -0.4492073357105255,
+    -0.49300262331962585,
+    -0.5221994519233704
+   ],
+   "pixel_values_sum": -9689.118906503776
+  }
+ ]
+}

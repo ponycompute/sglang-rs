@@ -1528,7 +1528,7 @@ fn greedy_generation_matches_transformers_on_pytorch() {
 // Images (Qwen2-VL)
 
 use sglang_model::{Logits, RowInput};
-use sglang_multimodal::ImageItem;
+use sglang_multimodal::MediaItem;
 use sglang_tokenizer::testing::vision_test_tokenizer;
 
 fn vl_config(tok: &sglang_tokenizer::Tokenizer) -> ModelConfig {
@@ -1557,7 +1557,7 @@ fn vl_engine(cfg: impl FnOnce(&mut EngineConfig)) -> Engine {
 }
 
 /// A synthetic preprocessed image (1176 floats per patch).
-fn image(seed: u64, grid: [usize; 3]) -> ImageItem {
+fn image(seed: u64, grid: [usize; 3]) -> MediaItem {
     let n = grid.iter().product::<usize>() * 1176;
     let mut x = seed;
     let px = (0..n)
@@ -1568,12 +1568,12 @@ fn image(seed: u64, grid: [usize; 3]) -> ImageItem {
             ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
         })
         .collect();
-    ImageItem::new(px, grid)
+    MediaItem::new(px, grid)
 }
 
 const IMG: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
-fn vl_req(e: &Engine, prompt: &str, images: Vec<ImageItem>, max: usize) -> GenerateRequest {
+fn vl_req(e: &Engine, prompt: &str, images: Vec<MediaItem>, max: usize) -> GenerateRequest {
     GenerateRequest {
         images,
         ..req(e, prompt, greedy(max))

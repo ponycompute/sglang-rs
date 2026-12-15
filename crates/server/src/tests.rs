@@ -3272,3 +3272,58 @@ async fn ergo_chat_errors_follow_sglang() {
         "Ergo tokenizer has no CONTROL pieces; completion only."
     );
 }
+
+#[tokio::test]
+async fn chat_takes_unset_sampling_params_from_generation_config() {
+    let d = SamplingDefaults::from_generation_config(
+        r#"{"do_sample": true, "temperature": 0.0, "top_p": 0.8, "top_k": 20,
+            "repetition_penalty": 2.0, "min_p": null}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        d,
+        SamplingDefaults {
+            temperature: Some(0.0),
+            top_p: Some(0.8),
+            top_k: Some(20),
+            min_p: None,
+            repetition_penalty: Some(2.0),
+        }
+    );
+    let app = router(Arc::new(
+        state_custom(test_tokenizer(), PLAIN_CHAT_TEMPLATE, None, None).with_sampling_defaults(d),
+    ));
+    let msgs = json!([{"role": "user", "content": "the the the the hello"}]);
+    let chat = |extra: Value| {
+        let mut b = json!({"messages": msgs, "max_tokens": 24, "ignore_eos": true});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+    let text = |v: &Value| {
+        v["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // Nothing set: the model's greedy temperature and its penalty.
+    let (s, a) = post(&app, "/v1/chat/completions", chat(json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    // The same values written out give the same text.
+    let (_, b) = post(
+        &app,
+        "/v1/chat/completions",
+        chat(json!({"temperature": 0.0, "top_p": 0.8, "top_k": 20, "repetition_penalty": 2.0})),
+    )
+    .await;
+    assert_eq!(text(&a), text(&b));
+    // A request's own value wins over the model's.
+    let (_, c) = post(
+        &app,
+        "/v1/chat/completions",
+        chat(json!({"repetition_penalty": 1.0})),
+    )
+    .await;
+    assert_ne!(text(&a), text(&c));
+}

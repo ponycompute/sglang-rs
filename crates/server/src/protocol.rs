@@ -17,6 +17,40 @@ pub enum Prompt {
     IdLists(Vec<Vec<u32>>),
 }
 
+/// Chat sampling defaults from the model's `generation_config.json`
+/// (SGLang's `--sampling-defaults model`, its default): a chat request that
+/// leaves one of these unset gets the model's value before OpenAI's
+/// (`ModelConfig.get_default_sampling_params`, `to_sampling_params`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SamplingDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<i64>,
+    pub min_p: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+}
+
+impl SamplingDefaults {
+    /// The keys SGLang reads from a `generation_config.json` text; keys
+    /// that are absent or null stay unset.
+    pub fn from_generation_config(json: &str) -> Result<Self, String> {
+        let v: Value =
+            serde_json::from_str(json).map_err(|e| format!("generation_config.json: {e}"))?;
+        let f = |k: &str| v.get(k).and_then(Value::as_f64);
+        Ok(SamplingDefaults {
+            temperature: f("temperature").map(|x| x as f32),
+            top_p: f("top_p").map(|x| x as f32),
+            top_k: f("top_k").map(|x| x as i64),
+            min_p: f("min_p").map(|x| x as f32),
+            repetition_penalty: f("repetition_penalty").map(|x| x as f32),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// SGLang-specific sampling extras accepted on the OpenAI endpoints.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Extras {

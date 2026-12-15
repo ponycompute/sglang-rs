@@ -65,6 +65,9 @@ pub struct ServerState {
     pub ergo: bool,
     /// How `/v1/embeddings` and `/encode` pool hidden states.
     pub embedding_pooling: Pooling,
+    /// Chat sampling defaults from `generation_config.json`
+    /// (`--sampling-defaults model`).
+    pub sampling_defaults: SamplingDefaults,
     /// Set for a sequence-classification or reward model: `/v1/classify`
     /// works, and embeddings are the raw head scores (not normalized).
     pub classifier: Option<Classifier>,
@@ -172,6 +175,7 @@ impl ServerState {
             reasoning_parser: None,
             ergo: false,
             embedding_pooling: Pooling::Last,
+            sampling_defaults: SamplingDefaults::default(),
             classifier: None,
             metrics: None,
             enable_custom_logit_processor: false,
@@ -289,6 +293,12 @@ impl ServerState {
     }
 
     /// Sets how embeddings are pooled.
+    /// Chat sampling defaults for requests that leave them unset.
+    pub fn with_sampling_defaults(mut self, d: SamplingDefaults) -> Self {
+        self.sampling_defaults = d;
+        self
+    }
+
     pub fn with_embedding_pooling(mut self, pooling: Pooling) -> Self {
         self.embedding_pooling = pooling;
         self
@@ -1874,18 +1884,24 @@ pub(crate) fn chat_prompt_ids(
         .map_err(compat::ChatError::bad)
 }
 
-/// A chat body's sampling parameters.
-fn chat_params(req: &ChatRequest) -> SamplingParams {
+/// A chat body's sampling parameters: the request's values, then the
+/// model's `generation_config.json` defaults, then OpenAI's.
+fn chat_params(s: &ServerState, req: &ChatRequest) -> SamplingParams {
+    let d = &s.sampling_defaults;
+    let mut extras = req.extras.clone();
+    extras.top_k = extras.top_k.or(d.top_k);
+    extras.min_p = extras.min_p.or(d.min_p);
+    extras.repetition_penalty = extras.repetition_penalty.or(d.repetition_penalty);
     openai_params(
         req.max_completion_tokens.or(req.max_tokens),
-        req.temperature,
-        req.top_p,
+        req.temperature.or(d.temperature),
+        req.top_p.or(d.top_p),
         req.stop.clone(),
         req.presence_penalty,
         req.frequency_penalty,
         req.logit_bias.clone(),
         req.seed,
-        &req.extras,
+        &extras,
     )
 }
 
@@ -1958,7 +1974,7 @@ async fn chat_completions(
         None => response_format_constraint(&req.response_format)?,
     };
     let n = req.n.unwrap_or(1).max(1);
-    let mut params = chat_params(&req);
+    let mut params = chat_params(&s, &req);
     if tools.format.is_some() {
         // Tool-call markers are often special tokens.
         params.skip_special_tokens = false;

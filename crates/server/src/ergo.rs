@@ -246,7 +246,7 @@ pub(crate) async fn chat_completions(
     req: ChatRequest,
 ) -> Result<Response> {
     let chat = Arc::new(ErgoChat::new(&s, &req)?);
-    let mut params = chat_params(&req);
+    let mut params = chat_params(&s, &req);
     if chat.tools_active {
         // As SGLang does for any request whose tools are in play.
         params.skip_special_tokens = false;

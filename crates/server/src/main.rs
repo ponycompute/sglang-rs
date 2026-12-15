@@ -1,4 +1,5 @@
 //! `sglang-rs`: serve a model over HTTP, like `python -m sglang.launch_server`.
+#![recursion_limit = "256"]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use sglang_engine::{Engine, EngineConfig, NgramConfig};
 use sglang_grammar::{Backend, GrammarConfig};
 use sglang_model::{Device, Llama, ModelConfig};
 use sglang_scheduler::{PriorityConfig, SchedulePolicy};
+use sglang_server::protocol::SamplingDefaults;
 use sglang_server::{router, EngineHandle, LoadBalanceMethod, ServerState, PLAIN_CHAT_TEMPLATE};
 use sglang_tokenizer::{ChatTemplate, Tokenizer};
 
@@ -198,6 +200,12 @@ struct Args {
     /// backends (flashinfer, fa3, triton, ...) are not available.
     #[arg(long, default_value = "auto")]
     attention_backend: String,
+    /// model: chat requests that leave temperature, top_p, top_k, min_p or
+    /// repetition_penalty unset take them from the model's
+    /// generation_config.json (SGLang's default); openai: OpenAI's
+    /// constants.
+    #[arg(long, default_value = "model")]
+    sampling_defaults: String,
     /// KV cache storage: auto (f32), bf16 / bfloat16, fp8_e4m3, fp8_e5m2.
     /// Values are rounded when stored; attention runs in f32.
     #[arg(long, default_value = "auto")]
@@ -620,6 +628,7 @@ fn main() -> Result<(), String> {
         "speculative_num_steps": a.speculative_num_steps,
         "speculative_eagle_topk": a.speculative_eagle_topk.unwrap_or(1),
         "attention_backend": a.attention_backend,
+        "sampling_defaults": a.sampling_defaults,
         "grammar_backend": a.grammar_backend,
         "tool_call_parser": a.tool_call_parser,
         "reasoning_parser": a.reasoning_parser,
@@ -799,6 +808,21 @@ fn main() -> Result<(), String> {
             .map_err(|_| "the engine thread stopped".to_string())??;
     }
 
+    let sampling_defaults = match (a.sampling_defaults.as_str(), &a.model_path) {
+        ("openai", _) | ("model", None) => SamplingDefaults::default(),
+        ("model", Some(dir)) => match std::fs::read_to_string(dir.join("generation_config.json")) {
+            Ok(json) => SamplingDefaults::from_generation_config(&json)?,
+            Err(_) => SamplingDefaults::default(),
+        },
+        (other, _) => {
+            return Err(format!(
+                "unknown --sampling-defaults {other} (model or openai)"
+            ))
+        }
+    };
+    if !sampling_defaults.is_empty() {
+        eprintln!("Using default chat sampling params from model generation config: {sampling_defaults:?}");
+    }
     let mut state = ServerState::new(
         engine,
         tokenizer,
@@ -816,6 +840,7 @@ fn main() -> Result<(), String> {
     .with_custom_logit_processor(a.enable_custom_logit_processor)
     .with_watermark(watermark)
     .with_metrics(metrics)
+    .with_sampling_defaults(sampling_defaults)
     .with_response_store(a.enable_response_store)
     .with_streaming_session(a.enable_streaming_session)
     .with_vision(vision)

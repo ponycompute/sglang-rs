@@ -185,3 +185,21 @@ transformers and the other heavy packages with inert modules, and loads
 `sglang/__init__.py`. Only the parser code runs for real. `ergo.py` also
 stubs the three modules `serving_ergo.py` imports only for its adapter
 methods (`protocol`, `core_types`, `runtime_context`), which it does not run.
+
+## Real checkpoints
+
+`tools/reference/real_checkpoint.py` runs a served checkpoint against
+`transformers` (float32, eager) on four chat prompts, 48 greedy tokens
+each. Run on 2026-12-15 on an M4:
+
+| Checkpoint | Device | Tokens | Largest log-prob difference |
+|---|---|---|---|
+| HuggingFaceTB/SmolLM2-135M-Instruct (Llama) | CPU, Metal | all equal | 5.8e-5 |
+| Qwen/Qwen2.5-0.5B-Instruct (Qwen2, tied embeddings, q/k/v bias) | CPU, Metal | all equal | 1.4e-4 |
+
+The prompt log-probabilities of a 17-token text also agree within 2e-4
+for Qwen2.5-0.5B. These runs found one difference, now fixed: SGLang takes
+chat sampling defaults from `generation_config.json`
+(`--sampling-defaults model`), which sglang-rs had not ported. No larger,
+vision-language, EAGLE or Ergo checkpoint was run (disk space).
+

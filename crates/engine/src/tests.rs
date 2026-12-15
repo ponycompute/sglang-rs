@@ -1738,6 +1738,114 @@ fn image_requests_match_the_model_with_chunks_and_overlap() {
     assert_eq!(ids(&plain), ids(&got), "n-gram speculation");
 }
 
+/// A Qwen2-VL target over a 12-token vocabulary (6 `<|vision_start|>`, 7
+/// `<|vision_end|>`, 8 `<|image_pad|>`, 9 `<|video_pad|>`): small enough that
+/// a random EAGLE head's drafts are often accepted.
+fn small_vl_engine(
+    head: Option<(&str, bool)>,
+    spec: (usize, usize, usize),
+    chunk: Option<usize>,
+) -> Engine {
+    let cfg = ModelConfig::from_value(serde_json::json!({
+        "architectures": ["Qwen2VLForConditionalGeneration"], "vocab_size": 12,
+        "hidden_size": 64, "intermediate_size": 96, "num_hidden_layers": 4,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 256, "use_sliding_window": false,
+        "vision_start_token_id": 6, "vision_end_token_id": 7, "image_token_id": 8,
+        "video_token_id": 9, "rope_scaling": {"type": "mrope", "mrope_section": [2, 3, 3]},
+        "vision_config": {"depth": 1, "embed_dim": 32, "hidden_size": 64, "mlp_ratio": 2,
+            "num_heads": 2, "patch_size": 14, "spatial_merge_size": 2, "temporal_patch_size": 2}
+    }))
+    .unwrap();
+    let dev = sglang_model::test_device();
+    let model = Llama::random(&cfg, 11, &dev).unwrap();
+    let tok = Arc::new(test_tokenizer());
+    let mut c = EngineConfig::new(512);
+    c.scheduler.new_token_ratio = None;
+    c.scheduler.chunked_prefill_size = chunk;
+    let Some((arch, mrope)) = head else {
+        return Engine::new(model, tok, c).unwrap();
+    };
+    // A head's own config: a one-layer Llama, with M-RoPE when `mrope`.
+    let mut hcfg = ModelConfig::tiny(12);
+    hcfg.architectures = vec![arch.into()];
+    hcfg.num_hidden_layers = 1;
+    if mrope {
+        hcfg.rope_scaling = Some(serde_json::json!({"type": "mrope", "mrope_section": [2, 3, 3]}));
+    }
+    let head = Llama::random_eagle(&hcfg, 4, &model).unwrap();
+    assert_eq!(head.uses_mrope(), mrope);
+    let (topk, steps, nodes) = spec;
+    c.speculative = Some(NgramConfig {
+        num_draft_tokens: nodes,
+        eagle_topk: topk,
+        eagle_steps: steps,
+        ..Default::default()
+    });
+    Engine::with_draft_model(model, Some(head), tok, c).unwrap()
+}
+
+fn small_vl_requests() -> Vec<GenerateRequest> {
+    let r = |input_ids: Vec<u32>, images, videos| GenerateRequest {
+        input_ids,
+        images,
+        videos,
+        sampling_params: greedy(16),
+        ..Default::default()
+    };
+    vec![
+        r(
+            vec![1, 2, 6, 8, 7, 3, 4, 5, 0],
+            vec![image(21, [1, 4, 4])],
+            Vec::new(),
+        ),
+        r(
+            vec![3, 6, 9, 7, 1, 6, 8, 7, 2],
+            vec![image(22, [1, 2, 4])],
+            vec![video(23, [2, 4, 4])],
+        ),
+        r(vec![5, 4, 3], Vec::new(), Vec::new()),
+    ]
+}
+
+/// Images and videos with EAGLE and EAGLE3 speculation, chains and trees,
+/// whole and with chunked prefill cutting through them: the greedy tokens
+/// are the target's own. The heads see what SGLang gives them (EAGLE3: the
+/// target's image and video embeddings, M-RoPE positions when the head's
+/// config has them; EAGLE: the placeholder tokens); verification keeps the
+/// output lossless either way. Cached prompts (a prefix hit that covers
+/// whole images) give the same tokens again.
+#[test]
+fn image_and_video_requests_with_eagle_keep_the_targets_tokens() {
+    let plain = small_vl_engine(None, (1, 1, 1), None)
+        .generate(small_vl_requests())
+        .unwrap();
+    let mut accepted = 0;
+    for head in [
+        ("LlamaForCausalLMEagle", false),
+        ("LlamaForCausalLMEagle3", false),
+        ("LlamaForCausalLMEagle3", true),
+    ] {
+        for (spec, chunk) in [
+            ((1, 3, 3), None),
+            ((1, 3, 3), Some(3)),
+            ((2, 3, 5), Some(3)),
+        ] {
+            let what = format!("{head:?} spec {spec:?} chunk {chunk:?}");
+            let mut e = small_vl_engine(Some(head), spec, chunk);
+            let got = e.generate(small_vl_requests()).unwrap();
+            assert_eq!(ids(&plain), ids(&got), "{what}");
+            let again = e.generate(small_vl_requests()).unwrap();
+            assert!(again[0].cached_tokens > 0, "{what}");
+            assert_eq!(ids(&plain), ids(&again), "{what} cached");
+            let s = e.stats();
+            assert!(s.spec_accepted <= s.spec_drafts, "{what} {s:?}");
+            accepted += s.spec_accepted;
+        }
+    }
+    assert!(accepted > 0);
+}
+
 /// The prefix cache keys image tokens by the image (SGLang's pad values):
 /// the same image shares the whole prompt, another image only the text
 /// before it, and an image too short for a whole pad cycle is kept apart

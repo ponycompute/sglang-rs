@@ -458,9 +458,9 @@ pub struct Engine {
     loras: LoraRegistry,
     /// The model has a vision tower.
     multimodal: bool,
-    /// Drafts come from a draft model or an EAGLE head (which take no
-    /// images).
-    draft_model: bool,
+    /// Drafts come from a standalone draft model (which takes no images or
+    /// videos; EAGLE heads do).
+    standalone_draft: bool,
 }
 
 impl Engine {
@@ -500,7 +500,7 @@ impl Engine {
         let embed_dim = model.hidden_output_dim();
         let classifier = model.is_classifier();
         let multimodal = model.is_multimodal();
-        let draft_model = draft.is_some();
+        let standalone_draft = draft.as_ref().is_some_and(|d| !d.is_eagle());
         let mut eos = mcfg.eos_token_ids();
         if eos.is_empty() {
             eos = tokenizer.eos_token_ids();
@@ -630,7 +630,7 @@ impl Engine {
             device,
             loras: LoraRegistry::new(cfg.lora),
             multimodal,
-            draft_model,
+            standalone_draft,
         })
     }
 
@@ -901,9 +901,9 @@ impl Engine {
         if req.session_id.is_some() {
             return Err(bad("images and videos in sessions are not supported"));
         }
-        if self.draft_model {
+        if self.standalone_draft {
             return Err(bad(
-                "images and videos are not supported with a draft model or an EAGLE head",
+                "images and videos are not supported with a standalone draft model",
             ));
         }
         if req.images.iter().any(|i| i.modality != Modality::Image)

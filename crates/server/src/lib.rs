@@ -1651,10 +1651,12 @@ fn chat_messages_json(
                                 "this model's chat template does not take images or videos",
                             ))
                         }
-                        other => return Err(AppError::bad(format!(
+                        other => {
+                            return Err(AppError::bad(format!(
                             "content part type {} is not supported (text, images and videos only)",
                             other.unwrap_or("?")
-                        ))),
+                        )))
+                        }
                     }
                 }
                 if as_parts {

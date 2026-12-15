@@ -18,7 +18,7 @@ use sglang_sampling::{
 use sglang_scheduler::{CopyDirection, KvTransfer};
 
 use crate::draft::DraftModel;
-use crate::eagle::EagleDraft;
+use crate::eagle::{DraftMedia, EagleDraft};
 
 /// What proposes drafts in place of n-gram lookup.
 pub(crate) enum Drafter {
@@ -27,10 +27,16 @@ pub(crate) enum Drafter {
 }
 
 impl Drafter {
-    fn propose(&mut self, reqs: &[(u64, &[u32], usize)]) -> Result<Vec<Vec<u32>>, String> {
+    /// Linear drafts; `media[i]` gives an EAGLE head request `i`'s images
+    /// and videos (a draft model takes none: the engine refuses them).
+    fn propose(
+        &mut self,
+        reqs: &[(u64, &[u32], usize)],
+        media: &[Option<&dyn DraftMedia>],
+    ) -> Result<Vec<Vec<u32>>, String> {
         match self {
             Drafter::Model(d) => d.propose(reqs),
-            Drafter::Eagle(d) => d.propose(reqs),
+            Drafter::Eagle(d) => d.propose_with(reqs, media),
         }
     }
 
@@ -80,9 +86,36 @@ pub(crate) struct MmInit {
 struct MmState {
     init: MmInit,
     embeds: Vec<Option<Vec<f32>>>,
+    hidden: usize,
+}
+
+impl DraftMedia for MmState {
+    fn position(&self, p: usize) -> [u32; 3] {
+        MmState::position(self, p)
+    }
+
+    fn embeds(&self, s: usize, e: usize) -> Vec<(usize, &[f32])> {
+        self.runs(s, e, self.hidden)
+    }
 }
 
 impl MmState {
+    /// Encodes the items that overlap positions `s..e` and are not encoded
+    /// yet.
+    fn encode(&mut self, model: &Llama, s: usize, e: usize) -> Result<(), String> {
+        for k in 0..self.init.spans.len() {
+            let span = &self.init.spans[k];
+            if self.embeds[k].is_none() && span.start < e && s < span.end {
+                let item = &self.init.items[k];
+                let emb = model
+                    .encode_media(&item.pixel_values, item.grid_thw)
+                    .map_err(|e| e.to_string())?;
+                self.embeds[k] = Some(emb);
+            }
+        }
+        Ok(())
+    }
+
     /// The M-RoPE position of sequence position `p`.
     fn position(&self, p: usize) -> [u32; 3] {
         match self.init.positions.get(p) {
@@ -276,6 +309,7 @@ impl Runner {
                         MmState {
                             init: mm,
                             embeds: vec![None; n],
+                            hidden: self.model.config().hidden_size,
                         },
                     );
                 }
@@ -400,6 +434,23 @@ impl Runner {
                 .map(|(i, _)| i)
                 .collect();
             if !idx.is_empty() {
+                // An EAGLE3 head reads the target's input embeddings at image
+                // and video positions; a prefix-cache hit can cover a whole
+                // item the target never encoded for this request.
+                if matches!(dm, Drafter::Eagle(e) if e.reads_media_embeds()) {
+                    for &i in &idx {
+                        let r = &rows[i];
+                        if let (Some(st), Some(smp)) =
+                            (self.mm.get_mut(&r.rid), self.samplers.get(&r.rid))
+                        {
+                            st.encode(&self.model, 0, smp.history.len())?;
+                        }
+                    }
+                }
+                let media: Vec<Option<&dyn DraftMedia>> = idx
+                    .iter()
+                    .map(|&i| self.mm.get(&rows[i].rid).map(|m| m as &dyn DraftMedia))
+                    .collect();
                 let reqs: Vec<(u64, &[u32], usize)> = idx
                     .iter()
                     .map(|&i| {
@@ -414,7 +465,7 @@ impl Runner {
                 match dm {
                     Drafter::Eagle(e) if self.ngram.eagle_topk > 1 => {
                         let (k, steps) = (self.ngram.eagle_topk, self.ngram.eagle_steps);
-                        let proposed = e.propose_tree(&reqs, k, steps)?;
+                        let proposed = e.propose_tree_with(&reqs, &media, k, steps)?;
                         for (i, (d, parents)) in idx.into_iter().zip(proposed) {
                             drafts[i] = d.len();
                             rows[i].tokens.extend(d);
@@ -424,7 +475,7 @@ impl Runner {
                         }
                     }
                     _ => {
-                        let proposed = dm.propose(&reqs)?;
+                        let proposed = dm.propose(&reqs, &media)?;
                         for (i, d) in idx.into_iter().zip(proposed) {
                             drafts[i] = d.len();
                             rows[i].tokens.extend(d);
@@ -433,9 +484,9 @@ impl Runner {
                 }
             }
         }
-        // Rows of requests with images: the prompt's real token ids in place
-        // of the scheduler's pad values, the embeddings of the images the
-        // row reaches (computed once per request), and M-RoPE positions.
+        // Rows of requests with images or videos: the prompt's real token ids
+        // in place of the scheduler's pad values, the embeddings of the items
+        // the row reaches (computed once per request), and M-RoPE positions.
         let vocab = self.model.config().vocab_size;
         let hidden = self.model.config().hidden_size;
         let mut mm_positions: Vec<Option<Vec<[u32; 3]>>> = vec![None; rows.len()];
@@ -454,18 +505,20 @@ impl Runner {
                     }
                 }
             }
-            for k in 0..st.init.spans.len() {
-                let span = &st.init.spans[k];
-                if st.embeds[k].is_none() && span.start < e && s < span.end {
-                    let img = &st.init.items[k];
-                    let emb = self
-                        .model
-                        .encode_media(&img.pixel_values, img.grid_thw)
-                        .map_err(|e| e.to_string())?;
-                    st.embeds[k] = Some(emb);
+            st.encode(&self.model, s, e)?;
+            mm_positions[i] = Some(match &trees[i] {
+                // A tree token sits at the row's start plus its depth.
+                Some(parents) => {
+                    let mut depth = vec![0usize; parents.len()];
+                    for (j, p) in parents.iter().enumerate() {
+                        if let Some(p) = *p {
+                            depth[j] = depth[p] + 1;
+                        }
+                    }
+                    depth.iter().map(|d| st.position(s + d)).collect()
                 }
-            }
-            mm_positions[i] = Some((s..e).map(|p| st.position(p)).collect());
+                None => (s..e).map(|p| st.position(p)).collect(),
+            });
         }
         let mm_rows: Vec<RowMm> = rows
             .iter()
@@ -500,20 +553,20 @@ impl Runner {
             .iter()
             .map(|r| self.samplers.get(&r.rid).and_then(|s| s.lora))
             .collect();
-        let (logits, hidden) = if mm_positions.iter().any(Option::is_some) {
-            // Image requests run without draft models or EAGLE heads.
+        let (logits, hidden) = if matches!(self.draft, Some(Drafter::Eagle(_))) {
+            // An EAGLE head drafts from the target's hidden states.
+            let (l, h) = self
+                .model
+                .forward_mm_with_hidden(&inputs, &adapters, &mm_rows, &mut self.kv)
+                .map_err(|e| e.to_string())?;
+            (l, Some(h))
+        } else if mm_positions.iter().any(Option::is_some) {
+            // Image and video requests run without draft models.
             let l = self
                 .model
                 .forward_mm(&inputs, &adapters, &mm_rows, &mut self.kv)
                 .map_err(|e| e.to_string())?;
             (l, None)
-        } else if matches!(self.draft, Some(Drafter::Eagle(_))) {
-            // An EAGLE head drafts from the target's hidden states.
-            let (l, h) = self
-                .model
-                .forward_with_hidden(&inputs, &adapters, &mut self.kv)
-                .map_err(|e| e.to_string())?;
-            (l, Some(h))
         } else {
             let l = self
                 .model

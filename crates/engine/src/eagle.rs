@@ -24,10 +24,67 @@
 //! (a prefix-cache hit) have no hidden state; the head sees zeros there,
 //! which only lowers acceptance. SGLang instead keeps draft KV in the
 //! shared cache.
+//!
+//! Requests with images or videos: as SGLang's `LlamaForCausalLMEagle3`,
+//! an EAGLE3 head reads the target's input embeddings at image and video
+//! positions (`forward_batch.mm_input_embeds`, shifted one position as the
+//! tokens are) and, when its own config has an `mrope_section`, the
+//! request's M-RoPE positions (`forward_batch.mrope_positions`); later
+//! positions sit at `index + delta` on every axis. An EAGLE (1/2) head
+//! (`LlamaForCausalLMEagle`, `Qwen2ForCausalLMEagle`) embeds the token ids,
+//! which at those positions are the placeholder token (SGLang writes the
+//! placeholder ids back over the pad values before the draft runs), with
+//! plain positions.
 
 use std::collections::HashMap;
 
-use sglang_model::{KvPool, Llama, Logits, RowInput};
+use sglang_model::{KvPool, Llama, Logits, RowInput, RowMm};
+
+/// What an EAGLE head reads of a request with images or videos (the
+/// runner's per-request state).
+pub(crate) trait DraftMedia {
+    /// The M-RoPE position of sequence position `p`.
+    fn position(&self, p: usize) -> [u32; 3];
+    /// The target's input embeddings at the image and video positions in
+    /// `s..e`, as runs (offset from `s`, rows).
+    fn embeds(&self, s: usize, e: usize) -> Vec<(usize, &[f32])>;
+}
+
+/// The multimodal part of a fed row of `n` tokens at positions `start..`:
+/// M-RoPE positions when the head uses them and, for real (not drafted)
+/// tokens of a head that reads them, the target's input embeddings of the
+/// tokens fed, those at `start + 1..` (the head reads the token after each
+/// position).
+type FeedMm<'m> = (Option<Vec<[u32; 3]>>, Vec<(usize, &'m [f32])>);
+
+fn feed_mm<'m>(
+    (mrope, embeds): (bool, bool),
+    media: Option<&'m dyn DraftMedia>,
+    start: usize,
+    n: usize,
+    real: bool,
+) -> FeedMm<'m> {
+    let Some(m) = media else {
+        return (None, Vec::new());
+    };
+    let pos = mrope.then(|| (start..start + n).map(|p| m.position(p)).collect());
+    let runs = if embeds && real {
+        m.embeds(start + 1, start + 1 + n)
+    } else {
+        Vec::new()
+    };
+    (pos, runs)
+}
+
+fn row_mms<'a>(feeds: &'a [FeedMm<'a>]) -> Vec<RowMm<'a>> {
+    feeds
+        .iter()
+        .map(|(p, e)| RowMm {
+            positions: p.as_deref(),
+            embeds: e.clone(),
+        })
+        .collect()
+}
 
 #[derive(Default)]
 struct EagleSeq {
@@ -49,6 +106,10 @@ pub(crate) struct EagleDraft {
     width: usize,
     /// Floats per position of the head's own output hidden states.
     out_width: usize,
+    /// With images or videos: whether the head takes M-RoPE positions and
+    /// the target's input embeddings (both: an EAGLE3 head; positions only
+    /// when its config has an `mrope_section`).
+    media: (bool, bool),
 }
 
 impl EagleDraft {
@@ -56,7 +117,9 @@ impl EagleDraft {
         let kv = model.new_kv_pool(capacity);
         let width = model.eagle_input_width();
         let out_width = model.config().hidden_size;
+        let e3 = model.is_eagle3();
         EagleDraft {
+            media: (e3 && model.uses_mrope(), e3),
             model,
             kv,
             free: (0..capacity).rev().collect(),
@@ -64,6 +127,12 @@ impl EagleDraft {
             width,
             out_width,
         }
+    }
+
+    /// Whether the head reads the target's input embeddings at image and
+    /// video positions.
+    pub fn reads_media_embeds(&self) -> bool {
+        self.media.1
     }
 
     pub fn set_deterministic(&mut self, on: bool) {
@@ -102,7 +171,19 @@ impl EagleDraft {
 
     /// Up to `n` greedy drafts after each `history`, batched across
     /// requests. A request that cannot get draft slots gets no drafts.
+    #[cfg(test)]
     pub fn propose(&mut self, reqs: &[(u64, &[u32], usize)]) -> Result<Vec<Vec<u32>>, String> {
+        self.propose_with(reqs, &[])
+    }
+
+    /// [`propose`](Self::propose) with each request's images and videos
+    /// (`media[i]` for `reqs[i]`; missing entries are text).
+    pub fn propose_with(
+        &mut self,
+        reqs: &[(u64, &[u32], usize)],
+        media: &[Option<&dyn DraftMedia>],
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let media_of = |i: usize| media.get(i).copied().flatten();
         let (w, ow) = (self.width, self.out_width);
         let mut out = vec![Vec::new(); reqs.len()];
         // (index, start position, tokens to feed, their hidden inputs)
@@ -155,9 +236,15 @@ impl EagleDraft {
                 })
                 .collect();
             let aux: Vec<f32> = active.iter().flat_map(|a| a.3.iter().copied()).collect();
+            let feeds: Vec<FeedMm> = active
+                .iter()
+                .map(|(i, start, toks, _)| {
+                    feed_mm(self.media, media_of(*i), *start, toks.len(), round == 0)
+                })
+                .collect();
             let (logits, hidden) = self
                 .model
-                .forward_eagle(&inputs, &aux, &mut self.kv)
+                .forward_eagle_mm(&inputs, &aux, &row_mms(&feeds), &mut self.kv)
                 .map_err(|e| format!("EAGLE head: {e}"))?;
             let mut next = Vec::with_capacity(active.len());
             for (((i, start, toks, _), l), h) in active.into_iter().zip(logits).zip(hidden) {
@@ -258,14 +345,17 @@ struct Feed {
 
 impl EagleDraft {
     /// Token trees of up to `reqs[i].2` drafts after each history, grown
-    /// `steps` levels deep with `topk` branches. A request that cannot get
-    /// draft slots gets no drafts.
-    pub fn propose_tree(
+    /// `steps` levels deep with `topk` branches, with each request's images
+    /// and videos (`media[i]`, as in [`propose_with`](Self::propose_with)).
+    /// A request that cannot get draft slots gets no drafts.
+    pub fn propose_tree_with(
         &mut self,
         reqs: &[(u64, &[u32], usize)],
+        media: &[Option<&dyn DraftMedia>],
         topk: usize,
         steps: usize,
     ) -> Result<Vec<DraftTree>, String> {
+        let media_of = |i: usize| media.get(i).copied().flatten();
         let (w, ow) = (self.width, self.out_width);
         let mut out: Vec<DraftTree> = vec![(Vec::new(), Vec::new()); reqs.len()];
         // Feed each request's unseen real positions, as in `propose`.
@@ -319,9 +409,13 @@ impl EagleDraft {
             })
             .collect();
         let aux: Vec<f32> = first.iter().flat_map(|a| a.3.iter().copied()).collect();
+        let feeds: Vec<FeedMm> = first
+            .iter()
+            .map(|(i, start, toks, _)| feed_mm(self.media, media_of(*i), *start, toks.len(), true))
+            .collect();
         let (logits, hidden) = self
             .model
-            .forward_eagle(&inputs, &aux, &mut self.kv)
+            .forward_eagle_mm(&inputs, &aux, &row_mms(&feeds), &mut self.kv)
             .map_err(|e| format!("EAGLE head: {e}"))?;
         let mut growth: Vec<Growth> = (0..reqs.len()).map(|_| Growth::default()).collect();
         // The growing branches of every request, request by request.
@@ -374,9 +468,14 @@ impl EagleDraft {
                 .iter()
                 .flat_map(|f| f.hidden.iter().copied())
                 .collect();
+            let branch_mm: Vec<FeedMm> = feeds
+                .iter()
+                .zip(&kvs)
+                .map(|(f, kv)| feed_mm(self.media, media_of(f.req), kv.len() - 1, 1, false))
+                .collect();
             let (logits, hidden) = self
                 .model
-                .forward_eagle(&inputs, &aux, &mut self.kv)
+                .forward_eagle_mm(&inputs, &aux, &row_mms(&branch_mm), &mut self.kv)
                 .map_err(|e| format!("EAGLE head: {e}"))?;
             let mut tops: Vec<Vec<Vec<(f32, u32)>>> = vec![Vec::new(); reqs.len()];
             let mut outs: Vec<Vec<f32>> = Vec::with_capacity(feeds.len());
@@ -557,6 +656,192 @@ mod tests {
         assert!(out[0].is_empty());
         // A one-token history has nothing to feed.
         assert!(d.propose(&[(3, &[1], 2)]).unwrap()[0].is_empty());
+    }
+
+    /// One image's worth of a request, as the runner gives it.
+    struct TestMedia {
+        positions: Vec<[u32; 3]>,
+        delta: i64,
+        span: std::ops::Range<usize>,
+        rows: Vec<f32>,
+        hidden: usize,
+    }
+
+    impl DraftMedia for TestMedia {
+        fn position(&self, p: usize) -> [u32; 3] {
+            match self.positions.get(p) {
+                Some(x) => *x,
+                None => [(p as i64 + self.delta) as u32; 3],
+            }
+        }
+
+        fn embeds(&self, s: usize, e: usize) -> Vec<(usize, &[f32])> {
+            let (a, b) = (self.span.start.max(s), self.span.end.min(e));
+            let h = self.hidden;
+            if a < b {
+                let r = &self.rows[(a - self.span.start) * h..(b - self.span.start) * h];
+                vec![(a - s, r)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    fn noise(n: usize, seed: u64) -> Vec<f32> {
+        let mut x = seed;
+        (0..n)
+            .map(|_| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((x >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+            })
+            .collect()
+    }
+
+    /// The drafts and first logits of a head run from scratch with explicit
+    /// M-RoPE positions and input embeddings (or neither).
+    fn reference_mm(
+        head: &Llama,
+        history: &[u32],
+        aux: &[f32],
+        media: &TestMedia,
+        (mrope, embeds): (bool, bool),
+        n: usize,
+    ) -> (Vec<u32>, Vec<f32>) {
+        let w = head.config().hidden_size;
+        let mut kv = head.new_kv_pool(64);
+        let last = history.len() - 1;
+        let slots: Vec<usize> = (0..last + n).collect();
+        let pos: Vec<[u32; 3]> = (0..last).map(|p| media.position(p)).collect();
+        let first = RowMm {
+            positions: mrope.then_some(&pos[..]),
+            embeds: if embeds {
+                media.embeds(1, last + 1)
+            } else {
+                Vec::new()
+            },
+        };
+        let row = RowInput {
+            tokens: &history[1..],
+            start: 0,
+            kv_indices: &slots[..last],
+            logits: Logits::Last,
+            tree: None,
+        };
+        let (l, h) = head
+            .forward_eagle_mm(&[row], aux, &[first], &mut kv)
+            .unwrap();
+        let first_logits = l[0].clone();
+        let mut out = vec![head.draft_token(argmax(&l[0]))];
+        let mut g = h[0][h[0].len() - w..].to_vec();
+        for j in 1..n {
+            let at = last + j - 1;
+            let p = [media.position(at)];
+            let mm = RowMm {
+                positions: mrope.then_some(&p[..]),
+                embeds: Vec::new(),
+            };
+            let row = RowInput {
+                tokens: &out[j - 1..j],
+                start: at,
+                kv_indices: &slots[..at + 1],
+                logits: Logits::Last,
+                tree: None,
+            };
+            let (l, h) = head.forward_eagle_mm(&[row], &g, &[mm], &mut kv).unwrap();
+            out.push(head.draft_token(argmax(&l[0])));
+            g = h[0].clone();
+        }
+        (out, first_logits)
+    }
+
+    /// As SGLang's heads read a request with an image: an EAGLE3 head the
+    /// target's input embeddings of the tokens it is fed (position `p`
+    /// reads the token at `p + 1`) and, when its config has an
+    /// `mrope_section`, the request's M-RoPE positions, drafted tokens at
+    /// `p + delta`; an EAGLE head neither. Chains and (top-1) trees agree.
+    #[test]
+    fn heads_read_images_as_sglang_does() {
+        let dev = sglang_model::test_device();
+        let mut tcfg = ModelConfig::tiny(64);
+        tcfg.num_hidden_layers = 4;
+        let target = Llama::random(&tcfg, 3, &dev).unwrap();
+        let head = |arch: &str, mrope: bool| {
+            let mut c = ModelConfig::tiny(64);
+            c.architectures = vec![arch.into()];
+            c.num_hidden_layers = 1;
+            if mrope {
+                c.rope_scaling =
+                    Some(serde_json::json!({"type": "mrope", "mrope_section": [2, 3, 3]}));
+            }
+            Llama::random_eagle(&c, 9, &target).unwrap()
+        };
+        // Two text tokens, an image of four (a 2x2 merged grid), two text
+        // tokens, then the token sampled after the prompt.
+        let history: Vec<u32> = vec![5, 6, 9, 9, 9, 9, 7, 8, 11];
+        let last = history.len() - 1;
+        let media = TestMedia {
+            positions: vec![
+                [0; 3],
+                [1; 3],
+                [2, 2, 2],
+                [2, 2, 3],
+                [2, 3, 2],
+                [2, 3, 3],
+                [4; 3],
+                [5; 3],
+            ],
+            delta: 6 - 8,
+            span: 2..6,
+            rows: noise(4 * 64, 7),
+            hidden: 64,
+        };
+        let text = TestMedia {
+            positions: Vec::new(),
+            delta: 0,
+            span: 0..0,
+            rows: Vec::new(),
+            hidden: 64,
+        };
+        for (arch, mrope, reads) in [
+            ("LlamaForCausalLMEagle3", true, (true, true)),
+            ("LlamaForCausalLMEagle3", false, (false, true)),
+            ("LlamaForCausalLMEagle", false, (false, false)),
+        ] {
+            let h = head(arch, mrope);
+            let aux = noise(last * h.eagle_input_width(), 11);
+            let (want, logits) = reference_mm(&h, &history, &aux, &media, reads, 3);
+            let mut d = EagleDraft::new(head(arch, mrope), 64);
+            d.record(1, 0, last, &aux);
+            let got = d
+                .propose_with(&[(1, &history, 3)], &[Some(&media)])
+                .unwrap();
+            assert_eq!(got[0], want, "{arch} {mrope}");
+            let mut d = EagleDraft::new(head(arch, mrope), 64);
+            d.record(1, 0, last, &aux);
+            let (tree, parents) = d
+                .propose_tree_with(&[(1, &history, 3)], &[Some(&media)], 1, 3)
+                .unwrap()
+                .remove(0);
+            assert_eq!(
+                (tree, parents),
+                (want.clone(), vec![0, 1, 2]),
+                "{arch} tree"
+            );
+            // What the head reads changes its output; an EAGLE head reads
+            // the same as for text.
+            let (plain, plain_logits) = reference_mm(&h, &history, &aux, &text, (false, false), 3);
+            let diff = logits
+                .iter()
+                .zip(&plain_logits)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            match reads {
+                (false, false) => assert_eq!((want, diff), (plain, 0.0), "{arch}"),
+                _ => assert!(diff > 1e-3, "{arch} {mrope}: {diff}"),
+            }
+        }
     }
 
     /// The tree SGLang's own `select_top_k_tokens` and

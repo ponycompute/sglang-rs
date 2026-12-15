@@ -2286,6 +2286,7 @@ dependencies = [
  "sglang-function-call",
  "sglang-grammar",
  "sglang-model",
+ "sglang-multimodal",
  "sglang-reasoning",
  "sglang-sampling",
  "sglang-scheduler",

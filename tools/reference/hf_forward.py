@@ -2,6 +2,11 @@
 written from Hugging Face `transformers` modeling code (Llama, Mistral,
 Qwen2/3, Gemma 1/2/3, Phi-3, Mixtral, Qwen2-MoE, Qwen3-MoE).
 
+An EAGLE (1/2) head (`*ForCausalLMEagle`, as SGLang's llama_eagle.py)
+reads `aux.json` beside the tokens: one hidden state per token, fed
+through `fc(cat(embedding, aux))`; its first layer has no input norm and
+it has no final norm. Its output also holds those hidden states.
+
 Usage: python3 hf_forward.py MODEL_DIR TOKENS_JSON OUT_JSON
 
 MODEL_DIR holds config.json and model.safetensors (read without the
@@ -11,6 +16,7 @@ as the test fixtures in crates/model/tests/data/.
 
 import json
 import math
+import os
 import struct
 import sys
 
@@ -128,8 +134,12 @@ def is_moe(cfg, fam, i):
     return False
 
 
-def forward(cfg, W, tokens):
-    fam = FAMILIES[cfg["architectures"][0]]
+def forward(cfg, W, tokens, aux=None):
+    arch = cfg["architectures"][0]
+    eagle = arch.endswith("ForCausalLMEagle")
+    if eagle:
+        arch = arch[: -len("Eagle")]
+    fam = FAMILIES[arch]
     gemma = fam in ("gemma", "gemma2", "gemma3")
     H = cfg["hidden_size"]
     nh = cfg["num_attention_heads"]
@@ -140,7 +150,7 @@ def forward(cfg, W, tokens):
     pos = np.arange(T, dtype=np.float64)
     act = cfg.get("hidden_act") or cfg.get("hidden_activation") or ("gelu_pytorch_tanh" if gemma else "silu")
     act = gelu_tanh if act.startswith("gelu") else silu
-    bias = cfg.get("attention_bias", False) or fam == "llama" and cfg["architectures"][0] == "Qwen2ForCausalLM" or fam == "qwen2_moe"
+    bias = cfg.get("attention_bias", False) or fam == "llama" and arch == "Qwen2ForCausalLM" or fam == "qwen2_moe"
     inv_global = inv_freq(d, cfg.get("rope_theta", 10000.0), cfg.get("rope_scaling"))
     inv_local = inv_freq(d, cfg.get("rope_local_base_freq", 10000.0), None)
     if fam in ("gemma2", "gemma3") and cfg.get("query_pre_attn_scalar"):
@@ -158,9 +168,15 @@ def forward(cfg, W, tokens):
     h = W["model.embed_tokens.weight"][tokens]
     if gemma:
         h = h * math.sqrt(H)
+    if eagle:
+        h = np.concatenate([h, np.asarray(aux, dtype=np.float64)], axis=1)
+        h = lin(h, "model.fc", "model.fc.bias" in W)
     for i in range(cfg["num_hidden_layers"]):
         p = f"model.layers.{i}"
-        x = rms_norm(h, W[p + ".input_layernorm.weight"], eps, gemma)
+        if eagle and i == 0:
+            x = h
+        else:
+            x = rms_norm(h, W[p + ".input_layernorm.weight"], eps, gemma)
         if fam == "phi3":
             qkv = lin(x, p + ".self_attn.qkv_proj")
             q, k, v = qkv[:, : nh * d], qkv[:, nh * d : (nh + nkv) * d], qkv[:, (nh + nkv) * d :]
@@ -239,7 +255,8 @@ def forward(cfg, W, tokens):
             h = h + o
             x = rms_norm(h, W[p + ".post_attention_layernorm.weight"], eps, gemma)
             h = h + mlp(x)
-    h = rms_norm(h, W["model.norm.weight"], eps, gemma)
+    if not eagle:
+        h = rms_norm(h, W["model.norm.weight"], eps, gemma)
     head = W.get("lm_head.weight", W["model.embed_tokens.weight"])
     if cfg.get("tie_word_embeddings"):
         head = W["model.embed_tokens.weight"]
@@ -247,7 +264,7 @@ def forward(cfg, W, tokens):
     if cfg.get("final_logit_softcapping") is not None:
         c = cfg["final_logit_softcapping"]
         logits = np.tanh(logits / c) * c
-    return logits
+    return logits, h
 
 
 def main():
@@ -255,8 +272,13 @@ def main():
     cfg = json.load(open(f"{model_dir}/config.json"))
     W = load_safetensors(f"{model_dir}/model.safetensors")
     tokens = json.load(open(tokens_path))
-    logits = forward(cfg, W, tokens)
-    json.dump({"tokens": tokens, "logits": [[round(float(x), 6) for x in r] for r in logits]}, open(out_path, "w"))
+    aux_path = f"{model_dir}/aux.json"
+    aux = json.load(open(aux_path)) if os.path.exists(aux_path) else None
+    logits, h = forward(cfg, W, tokens, aux)
+    out = {"tokens": tokens, "logits": [[round(float(x), 6) for x in r] for r in logits]}
+    if aux is not None:
+        out["hidden"] = [[round(float(x), 6) for x in r] for r in h]
+    json.dump(out, open(out_path, "w"))
 
 
 if __name__ == "__main__":

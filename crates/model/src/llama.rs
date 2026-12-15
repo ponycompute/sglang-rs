@@ -117,7 +117,15 @@ pub struct Llama {
     deterministic: bool,
     /// Loaded LoRA adapters by slot; rows pick one in `forward_lora`.
     adapters: Vec<Option<Arc<LoraAdapter>>>,
+    /// An EAGLE draft head's `fc` (`[hidden, 2 * hidden]`): the input is
+    /// `fc(cat(embedding, target hidden))`, the first layer has no input
+    /// norm and the output has no final norm (SGLang:
+    /// `LlamaForCausalLMEagle`).
+    eagle_fc: Option<Linear>,
 }
+
+/// Per-row outputs and per-row hidden states, each flattened.
+pub type RowsAndHidden = (Vec<Vec<f32>>, Vec<Vec<f32>>);
 
 /// Consecutive tokens of the packed batch that share an adapter:
 /// `(adapter, offset, length)`.
@@ -323,7 +331,124 @@ impl Llama {
             local_rope,
             deterministic: false,
             adapters: Vec::new(),
+            eagle_fc: None,
         })
+    }
+
+    /// Loads an EAGLE draft head from its checkpoint tensors (names as in
+    /// the EAGLE releases: `fc.*`, `layers.N.*`, optionally `embed_tokens`
+    /// and `lm_head`). As in SGLang's EAGLE worker, the embedding and LM
+    /// head are the target's.
+    pub fn eagle_from_tensors(
+        tensors: HashMap<String, Tensor>,
+        cfg: &ModelConfig,
+        target: &Llama,
+    ) -> Result<Self> {
+        let h = cfg.hidden_size;
+        if h != target.cfg.hidden_size || cfg.vocab_size != target.cfg.vocab_size {
+            return Err(candle_core::Error::Msg(format!(
+                "the EAGLE head (hidden {h}, vocab {}) does not match the target (hidden {}, vocab {})",
+                cfg.vocab_size, target.cfg.hidden_size, target.cfg.vocab_size
+            )));
+        }
+        let Some(lm_head) = &target.lm_head else {
+            return Err(candle_core::Error::Msg(
+                "the target has no LM head to share".into(),
+            ));
+        };
+        let device = target.device.clone();
+        let mut w = HashMap::new();
+        for (name, t) in tensors {
+            let name = name.strip_prefix("model.").unwrap_or(&name).to_string();
+            if name.starts_with("lm_head") || name.starts_with("embed_tokens") {
+                continue;
+            }
+            w.insert(format!("model.{name}"), t.to_device(&device)?);
+        }
+        let take = |w: &mut HashMap<String, Tensor>, name: &str| {
+            w.remove(&format!("model.{name}"))
+                .ok_or_else(|| candle_core::Error::Msg(format!("EAGLE checkpoint has no {name}")))
+        };
+        let fc_w = take(&mut w, "fc.weight")?;
+        let fc_b = w.remove("model.fc.bias");
+        let ones = Tensor::ones(h, DType::F32, &device)?;
+        // Unused: the first layer's input norm and the final norm.
+        w.entry("model.layers.0.input_layernorm.weight".into())
+            .or_insert_with(|| ones.clone());
+        w.insert("model.norm.weight".into(), ones);
+        w.insert(
+            "model.embed_tokens.weight".into(),
+            target.embed.embeddings().clone(),
+        );
+        w.insert("lm_head.weight".into(), lm_head.weight().clone());
+        let mut c = cfg.clone();
+        c.architectures = vec![base_architecture_of(cfg)];
+        c.tie_word_embeddings = false;
+        let mut m = Self::load(VarBuilder::from_tensors(w, DType::F32, &device), &c)?;
+        m.eagle_fc = Some(Linear::new(fc_w, fc_b));
+        Ok(m)
+    }
+
+    /// Loads an EAGLE head from a directory (`config.json` and
+    /// `*.safetensors`); see [`Llama::eagle_from_tensors`].
+    pub fn eagle_from_dir(dir: &Path, target: &Llama) -> Result<Self> {
+        let cfg: ModelConfig = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)
+            .map_err(|e| candle_core::Error::Msg(format!("config.json: {e}")))?;
+        if !cfg.is_eagle() {
+            return Err(candle_core::Error::Msg(format!(
+                "not an EAGLE head: {:?} (EAGLE3 heads are not ported)",
+                cfg.architectures
+            )));
+        }
+        let mut tensors = HashMap::new();
+        for e in std::fs::read_dir(dir)? {
+            let p = e?.path();
+            if p.extension().is_some_and(|x| x == "safetensors") {
+                tensors.extend(candle_core::safetensors::load(&p, &target.device)?);
+            }
+        }
+        Self::eagle_from_tensors(tensors, &cfg, target)
+    }
+
+    /// A randomly initialised EAGLE head with `cfg`'s layer shapes, for
+    /// tests.
+    pub fn random_eagle(cfg: &ModelConfig, seed: u64, target: &Llama) -> Result<Self> {
+        let w = Self::random_eagle_weights(cfg, seed, &target.device)?;
+        Self::eagle_from_tensors(w, cfg, target)
+    }
+
+    /// The weights [`Llama::random_eagle`] uses: `cfg`'s layers plus
+    /// `model.fc.*`.
+    pub fn random_eagle_weights(
+        cfg: &ModelConfig,
+        seed: u64,
+        device: &Device,
+    ) -> Result<HashMap<String, Tensor>> {
+        let mut base = cfg.clone();
+        base.architectures = vec![base_architecture_of(cfg)];
+        let mut w = Self::random_weights(&base, seed, device)?;
+        let h = cfg.hidden_size;
+        let mut rng = seed ^ 0x5eed_ea61e;
+        let fc: Vec<f32> = (0..h * 2 * h)
+            .map(|_| {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((rng >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0 * (1.0 / h as f32).sqrt()
+            })
+            .collect();
+        w.insert(
+            "model.fc.weight".into(),
+            Tensor::from_vec(fc, (h, 2 * h), device)?,
+        );
+        let bias: Vec<f32> = (0..h).map(|i| ((i * 7 % 11) as f32 - 5.0) * 0.01).collect();
+        w.insert("model.fc.bias".into(), Tensor::from_vec(bias, h, device)?);
+        Ok(w)
+    }
+
+    /// Whether this is an EAGLE draft head.
+    pub fn is_eagle(&self) -> bool {
+        self.eagle_fc.is_some()
     }
 
     /// Turns batch-invariant execution on or off.
@@ -734,6 +859,46 @@ impl Llama {
         adapters: &[Option<usize>],
         kv: &mut KvPool,
     ) -> Result<Vec<Vec<f32>>> {
+        Ok(self.forward_core(rows, adapters, kv, None)?.0)
+    }
+
+    /// [`forward_lora`](Self::forward_lora), also returning per row the
+    /// final hidden states (after the last norm) of every new token,
+    /// `[n, hidden]` flattened: what an EAGLE head drafts from.
+    pub fn forward_with_hidden(
+        &self,
+        rows: &[RowInput],
+        adapters: &[Option<usize>],
+        kv: &mut KvPool,
+    ) -> Result<RowsAndHidden> {
+        let (out, h) = self.forward_core(rows, adapters, kv, None)?;
+        Ok((out, split_rows(rows, h, self.cfg.hidden_size)?))
+    }
+
+    /// An EAGLE head's pass: `aux` holds one target (or previous draft)
+    /// hidden state per new token, in row order. Returns the logits asked
+    /// for and, per row, the head's output hidden states for every new
+    /// token (the next step's `aux`).
+    pub fn forward_eagle(
+        &self,
+        rows: &[RowInput],
+        aux: &[f32],
+        kv: &mut KvPool,
+    ) -> Result<RowsAndHidden> {
+        if self.eagle_fc.is_none() {
+            return Err(candle_core::Error::Msg("not an EAGLE head".into()));
+        }
+        let (out, h) = self.forward_core(rows, &[], kv, Some(aux))?;
+        Ok((out, split_rows(rows, h, self.cfg.hidden_size)?))
+    }
+
+    fn forward_core(
+        &self,
+        rows: &[RowInput],
+        adapters: &[Option<usize>],
+        kv: &mut KvPool,
+        aux: Option<&[f32]>,
+    ) -> Result<(Vec<Vec<f32>>, Option<Tensor>)> {
         let cfg = &self.cfg;
         let mut spans: Vec<(Option<&LoraAdapter>, usize, usize)> = Vec::new();
         {
@@ -772,7 +937,7 @@ impl Llama {
         }
         let total = ids.len();
         if total == 0 {
-            return Ok(rows.iter().map(|_| Vec::new()).collect());
+            return Ok((rows.iter().map(|_| Vec::new()).collect(), None));
         }
         let ids = Tensor::from_vec(ids, total, &self.device)?;
         let pos = Tensor::from_vec(positions, total, &self.device)?;
@@ -791,8 +956,25 @@ impl Llama {
         if cfg.is_gemma() {
             h = (h * (cfg.hidden_size as f64).sqrt())?;
         }
+        if let Some(fc) = &self.eagle_fc {
+            let aux = aux.ok_or_else(|| {
+                candle_core::Error::Msg("an EAGLE head needs hidden states".into())
+            })?;
+            if aux.len() != total * cfg.hidden_size {
+                return Err(candle_core::Error::Msg(format!(
+                    "EAGLE input: {} floats for {total} tokens",
+                    aux.len()
+                )));
+            }
+            let aux = Tensor::from_slice(aux, (total, cfg.hidden_size), &self.device)?;
+            h = self.lin(fc, &Tensor::cat(&[&h, &aux], 1)?)?;
+        }
         for (li, layer) in self.layers.iter().enumerate() {
-            let x = candle_nn::ops::rms_norm(&h, &layer.input_norm, eps)?;
+            let x = if li == 0 && self.eagle_fc.is_some() {
+                h.clone()
+            } else {
+                candle_nn::ops::rms_norm(&h, &layer.input_norm, eps)?
+            };
             let (cos, sin) = match (&local, layer.local_rope) {
                 (Some((c, s)), true) => (c, s),
                 _ => (&cos, &sin),
@@ -910,7 +1092,11 @@ impl Llama {
             };
             h = (h + self.mlp(&layer.mlp, &x, gelu, (li, &spans))?)?;
         }
-        let h = candle_nn::ops::rms_norm(&h, &self.norm, eps)?;
+        let h = if self.eagle_fc.is_some() {
+            h
+        } else {
+            candle_nn::ops::rms_norm(&h, &self.norm, eps)?
+        };
 
         let mut out = Vec::with_capacity(rows.len());
         let mut off = 0;
@@ -950,8 +1136,34 @@ impl Llama {
             });
             off += n;
         }
-        Ok(out)
+        Ok((out, Some(h)))
     }
+}
+
+/// The architecture an EAGLE head's layers follow.
+fn base_architecture_of(cfg: &ModelConfig) -> String {
+    cfg.architectures
+        .first()
+        .map(|a| crate::base_architecture(a))
+        .unwrap_or_else(|| "LlamaForCausalLM".into())
+}
+
+/// Splits `[total, width]` hidden states into flattened per-row blocks.
+fn split_rows(rows: &[RowInput], h: Option<Tensor>, width: usize) -> Result<Vec<Vec<f32>>> {
+    let Some(h) = h else {
+        return Ok(rows.iter().map(|_| Vec::new()).collect());
+    };
+    let all = h.flatten_all()?.to_vec1::<f32>()?;
+    let mut off = 0;
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let n = r.tokens.len() * width;
+            let v = all[off..off + n].to_vec();
+            off += n;
+            v
+        })
+        .collect())
 }
 
 /// cos/sin tables `[max_positions, head_dim / 2]` for the non-interleaved

@@ -1083,3 +1083,54 @@ fn hicache_reuses_evicted_prefixes_with_the_same_tokens() {
         assert_eq!(ids(&want), ids(&hi), "overlap {overlap}");
     }
 }
+
+fn eagle_engine(kv: usize, cfg: impl FnOnce(&mut EngineConfig)) -> Engine {
+    let tok = Arc::new(test_tokenizer());
+    let mcfg = ModelConfig::tiny(tok.vocab_size());
+    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let mut ecfg = mcfg.clone();
+    ecfg.architectures = vec!["LlamaForCausalLMEagle".into()];
+    ecfg.num_hidden_layers = 1;
+    let head = Llama::random_eagle(&ecfg, 4, &model).unwrap();
+    let mut c = EngineConfig::new(kv);
+    c.scheduler.new_token_ratio = None;
+    c.speculative = Some(NgramConfig::default());
+    cfg(&mut c);
+    Engine::with_draft_model(model, Some(head), tok, c).unwrap()
+}
+
+#[test]
+fn eagle_speculation_gives_the_same_greedy_tokens() {
+    let plain = run(|_| {}, greedy(24));
+    for chunk in [None, Some(5)] {
+        let mut e = eagle_engine(512, |c| c.scheduler.chunked_prefill_size = chunk);
+        let reqs = PROMPTS.iter().map(|p| req(&e, p, greedy(24))).collect();
+        let spec = e.generate(reqs).unwrap();
+        assert_eq!(ids(&plain), ids(&spec), "chunk {chunk:?}");
+        let s = e.stats();
+        assert!(s.spec_drafts > 0, "{s:?}");
+        assert!(s.spec_accepted <= s.spec_drafts);
+        // Again with every prompt cached: the head sees no target hidden
+        // states for the cached part, and the tokens stay the same.
+        let reqs = PROMPTS.iter().map(|p| req(&e, p, greedy(24))).collect();
+        let again = e.generate(reqs).unwrap();
+        assert!(again.iter().any(|c| c.cached_tokens > 0));
+        assert_eq!(ids(&plain), ids(&again));
+    }
+}
+
+#[test]
+fn eagle_speculation_keeps_seeded_sampling_valid() {
+    let params = SamplingParams {
+        temperature: 0.7,
+        max_new_tokens: Some(16),
+        ignore_eos: true,
+        sampling_seed: Some(3),
+        ..Default::default()
+    };
+    let mut e = eagle_engine(512, |_| {});
+    let reqs = PROMPTS.iter().map(|p| req(&e, p, params.clone())).collect();
+    for c in e.generate(reqs).unwrap() {
+        assert_eq!(c.token_ids.len(), 16);
+    }
+}

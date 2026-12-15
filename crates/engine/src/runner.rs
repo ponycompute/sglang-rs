@@ -17,6 +17,29 @@ use sglang_sampling::{
 use sglang_scheduler::{CopyDirection, KvCopy};
 
 use crate::draft::DraftModel;
+use crate::eagle::EagleDraft;
+
+/// What proposes drafts in place of n-gram lookup.
+pub(crate) enum Drafter {
+    Model(DraftModel),
+    Eagle(EagleDraft),
+}
+
+impl Drafter {
+    fn propose(&mut self, reqs: &[(u64, &[u32], usize)]) -> Result<Vec<Vec<u32>>, String> {
+        match self {
+            Drafter::Model(d) => d.propose(reqs),
+            Drafter::Eagle(d) => d.propose(reqs),
+        }
+    }
+
+    fn free(&mut self, rid: u64) {
+        match self {
+            Drafter::Model(d) => d.free(rid),
+            Drafter::Eagle(d) => d.free(rid),
+        }
+    }
+}
 use crate::ngram::{self, NgramConfig};
 
 /// What a new request brings to the runner.
@@ -144,7 +167,7 @@ pub(crate) struct Runner {
     last_token: HashMap<u64, u32>,
     ngram: NgramConfig,
     /// Proposes drafts in place of n-gram lookup when set.
-    draft: Option<DraftModel>,
+    draft: Option<Drafter>,
     mask_vocab: usize,
     /// The hierarchical cache's host pool.
     host: Option<KvPool>,
@@ -155,7 +178,7 @@ impl Runner {
         model: Llama,
         kv_capacity: usize,
         ngram: NgramConfig,
-        draft: Option<DraftModel>,
+        draft: Option<Drafter>,
         mask_vocab: usize,
         host_capacity: Option<usize>,
     ) -> Self {
@@ -316,10 +339,20 @@ impl Runner {
             .iter()
             .map(|r| self.samplers.get(&r.rid).and_then(|s| s.lora))
             .collect();
-        let logits = self
-            .model
-            .forward_lora(&inputs, &adapters, &mut self.kv)
-            .map_err(|e| e.to_string())?;
+        // An EAGLE head drafts from the target's hidden states.
+        let (logits, hidden) = if matches!(self.draft, Some(Drafter::Eagle(_))) {
+            let (l, h) = self
+                .model
+                .forward_with_hidden(&inputs, &adapters, &mut self.kv)
+                .map_err(|e| e.to_string())?;
+            (l, Some(h))
+        } else {
+            let l = self
+                .model
+                .forward_lora(&inputs, &adapters, &mut self.kv)
+                .map_err(|e| e.to_string())?;
+            (l, None)
+        };
         let vocab = self.model.config().vocab_size;
 
         let mut out = Vec::with_capacity(rows.len());
@@ -384,6 +417,16 @@ impl Runner {
                 }
             }
             res.grammar_failed = s.failed;
+            if let (Some(Drafter::Eagle(e)), Some(h)) = (self.draft.as_mut(), hidden.as_ref()) {
+                // Hidden states of the positions whose tokens are now
+                // known: every prefill token, and in a verify row the last
+                // token plus the accepted drafts.
+                let n = match r.kind {
+                    RowKind::Verify { .. } => res.tokens.len().min(r.tokens.len()),
+                    _ => r.tokens.len(),
+                };
+                e.record(r.rid, r.start, n, &h[out.len()]);
+            }
             if let Some(t) = res.tokens.last() {
                 self.last_token.insert(r.rid, t.token);
             }

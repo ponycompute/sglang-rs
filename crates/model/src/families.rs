@@ -206,3 +206,204 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
         .map(|(x, y)| (x - y).abs())
         .fold(0.0, f32::max)
 }
+
+/// The EAGLE head case: a Llama target and a two-layer `LlamaForCausalLMEagle`
+/// head over it.
+fn eagle_case() -> (Value, Value) {
+    let target = json!({
+        "architectures": ["LlamaForCausalLM"], "vocab_size": 64, "hidden_size": 32,
+        "intermediate_size": 48, "num_hidden_layers": 2, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+        "max_position_embeddings": 64, "tie_word_embeddings": false
+    });
+    let mut head = target.clone();
+    head["architectures"] = json!(["LlamaForCausalLMEagle"]);
+    (target, head)
+}
+
+/// A fixed hidden state per token, as the target would hand the head.
+fn eagle_aux(n: usize, h: usize) -> Vec<f32> {
+    (0..n * h)
+        .map(|i| ((i as f32) * 0.37).sin() * 0.8)
+        .collect()
+}
+
+fn eagle_models() -> (Llama, Llama, ModelConfig) {
+    let (t, e) = eagle_case();
+    let tc: ModelConfig = serde_json::from_value(t).unwrap();
+    let ec: ModelConfig = serde_json::from_value(e).unwrap();
+    let target = Llama::random(&tc, SEED, &Device::Cpu).unwrap();
+    let head = Llama::random_eagle(&ec, SEED + 1, &target).unwrap();
+    (target, head, ec)
+}
+
+#[test]
+#[ignore]
+fn dump_reference_eagle() {
+    let dir = std::path::PathBuf::from(std::env::var("SGLANG_RS_REF_DIR").unwrap());
+    let (t, e) = eagle_case();
+    let tc: ModelConfig = serde_json::from_value(t).unwrap();
+    let ec: ModelConfig = serde_json::from_value(e.clone()).unwrap();
+    let tw = Llama::random_weights(&tc, SEED, &Device::Cpu).unwrap();
+    let mut w = Llama::random_eagle_weights(&ec, SEED + 1, &Device::Cpu).unwrap();
+    // The head runs on the target's embedding and LM head.
+    w.remove("model.norm.weight");
+    w.insert(
+        "model.embed_tokens.weight".into(),
+        tw["model.embed_tokens.weight"].clone(),
+    );
+    w.insert("lm_head.weight".into(), tw["lm_head.weight"].clone());
+    let d = dir.join("eagle");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("config.json"), e.to_string()).unwrap();
+    candle_core::safetensors::save(&w, d.join("model.safetensors")).unwrap();
+    std::fs::write(d.join("tokens.json"), json!(TOKENS).to_string()).unwrap();
+    let h = ec.hidden_size;
+    let aux = eagle_aux(TOKENS.len(), h);
+    let rows: Vec<Vec<f32>> = aux.chunks(h).map(|c| c.to_vec()).collect();
+    std::fs::write(d.join("aux.json"), json!(rows).to_string()).unwrap();
+}
+
+#[test]
+fn eagle_head_matches_the_reference_forward() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let fixture: Value =
+        serde_json::from_slice(&std::fs::read(data.join("eagle.json")).unwrap()).unwrap();
+    let flat = |k: &str| -> Vec<f32> {
+        fixture[k]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| {
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_f64().unwrap() as f32)
+            })
+            .collect()
+    };
+    let (want_logits, want_hidden) = (flat("logits"), flat("hidden"));
+    let (_target, head, cfg) = eagle_models();
+    assert!(head.is_eagle());
+    let h = cfg.hidden_size;
+    let n = TOKENS.len();
+    let aux = eagle_aux(n, h);
+    let slots: Vec<usize> = (5..5 + n).collect();
+    let mut kv = head.new_kv_pool(64);
+    let (l, hid) = head
+        .forward_eagle(
+            &[RowInput {
+                tokens: &TOKENS,
+                start: 0,
+                kv_indices: &slots,
+                logits: Logits::All,
+            }],
+            &aux,
+            &mut kv,
+        )
+        .unwrap();
+    let diff = max_diff(&l[0], &want_logits);
+    assert!(diff < 2e-3, "eagle logits differ by {diff}");
+    let diff = max_diff(&hid[0], &want_hidden);
+    assert!(diff < 2e-3, "eagle hidden differs by {diff}");
+
+    // Prefill then one-token steps, as drafting runs it.
+    let mut kv = head.new_kv_pool(64);
+    let mut l2 = Vec::new();
+    let mut h2 = Vec::new();
+    for (s, e) in [(0, 6), (6, 7), (7, 8), (8, 11)] {
+        let (l, hid) = head
+            .forward_eagle(
+                &[RowInput {
+                    tokens: &TOKENS[s..e],
+                    start: s,
+                    kv_indices: &slots[..e],
+                    logits: Logits::All,
+                }],
+                &aux[s * h..e * h],
+                &mut kv,
+            )
+            .unwrap();
+        l2.extend(l.into_iter().flatten());
+        h2.extend(hid.into_iter().flatten());
+    }
+    assert!(max_diff(&l2, &want_logits) < 2e-3);
+    assert!(max_diff(&h2, &want_hidden) < 2e-3);
+}
+
+#[test]
+fn target_hidden_states_are_the_embedding_outputs() {
+    let (target, _, _) = eagle_models();
+    let n = TOKENS.len();
+    let slots: Vec<usize> = (0..n).collect();
+    let row = |logits| RowInput {
+        tokens: &TOKENS,
+        start: 0,
+        kv_indices: &slots,
+        logits,
+    };
+    let mut kv = target.new_kv_pool(64);
+    let (l, hid) = target
+        .forward_with_hidden(&[row(Logits::All)], &[], &mut kv)
+        .unwrap();
+    let mut kv = target.new_kv_pool(64);
+    let want_h = target.forward(&[row(Logits::HiddenAll)], &mut kv).unwrap();
+    let mut kv = target.new_kv_pool(64);
+    let want_l = target.forward(&[row(Logits::All)], &mut kv).unwrap();
+    assert_eq!(hid, want_h);
+    assert_eq!(l, want_l);
+    // A plain model refuses the EAGLE pass.
+    assert!(target
+        .forward_eagle(&[row(Logits::All)], &[0.0; 0], &mut kv)
+        .is_err());
+}
+
+#[test]
+fn eagle_head_loads_from_an_eagle_checkpoint_directory() {
+    let (target, head, cfg) = eagle_models();
+    let (_, e) = eagle_case();
+    // EAGLE releases name tensors without the `model.` prefix.
+    let w: std::collections::HashMap<String, Tensor> =
+        Llama::random_eagle_weights(&cfg, SEED + 1, &Device::Cpu)
+            .unwrap()
+            .into_iter()
+            .filter(|(k, _)| !k.contains("embed_tokens") && !k.starts_with("lm_head"))
+            .map(|(k, v)| (k.strip_prefix("model.").unwrap().to_string(), v))
+            .collect();
+    let dir = std::env::temp_dir().join(format!("sglang-rs-eagle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), e.to_string()).unwrap();
+    candle_core::safetensors::save(&w, dir.join("model.safetensors")).unwrap();
+    let loaded = Llama::eagle_from_dir(&dir, &target).unwrap();
+    let n = TOKENS.len();
+    let aux = eagle_aux(n, cfg.hidden_size);
+    let slots: Vec<usize> = (0..n).collect();
+    let run = |m: &Llama| {
+        let mut kv = m.new_kv_pool(64);
+        m.forward_eagle(
+            &[RowInput {
+                tokens: &TOKENS,
+                start: 0,
+                kv_indices: &slots,
+                logits: Logits::All,
+            }],
+            &aux,
+            &mut kv,
+        )
+        .unwrap()
+    };
+    assert_eq!(run(&loaded), run(&head));
+    // A plain checkpoint is not an EAGLE head, and an EAGLE head does not
+    // load as a model of its own.
+    let mut plain = e.clone();
+    plain["architectures"] = json!(["LlamaForCausalLM"]);
+    std::fs::write(dir.join("config.json"), plain.to_string()).unwrap();
+    assert!(Llama::eagle_from_dir(&dir, &target).is_err());
+    std::fs::write(dir.join("config.json"), e.to_string()).unwrap();
+    let err = Llama::from_dir(&dir, &Device::Cpu)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("unsupported"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

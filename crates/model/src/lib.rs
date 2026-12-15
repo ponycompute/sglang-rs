@@ -19,7 +19,7 @@ pub use kv::KvPool;
 pub use llama::{Llama, Logits, RowInput};
 pub use lora::{write_random_adapter, LoraAdapter, LoraModule, LORA_TARGET_MODULES};
 
-pub use candle_core::Device;
+pub use candle_core::{DType, Device, Tensor};
 
 #[cfg(test)]
 mod families;

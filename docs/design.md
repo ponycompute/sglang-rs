@@ -559,6 +559,28 @@ the pass batched together. A request whose slots cannot grow gets no drafts
 that step and decodes normally. Slots return to the free list when the
 request is freed.
 
+EAGLE (`crates/engine/src/eagle.rs`, SGLang's `EAGLE` with
+`--speculative-eagle-topk 1`) uses the same hooks with a head that drafts
+from the target's hidden states. `Llama` gains an `eagle_fc` and
+`forward_eagle`: the input is `fc(cat(embedding, hidden))`, layer 0 has no
+input norm and there is no final norm, as in SGLang's `llama_eagle.py`;
+the head shares the target's embedding and LM head, as SGLang's EAGLE
+worker does. When an EAGLE head is loaded the runner calls
+`forward_with_hidden` for the target and records, per request, the final
+hidden state of every position whose token is settled (all prefill
+tokens; in a verify row the last token and the accepted drafts). The
+head's position `i` reads the token at `i + 1` and the target's hidden
+state at `i`. Before a step it keeps the positions whose input tokens still
+match the history, feeds the rest in one extend row, then runs one
+decode round per draft on its own output hidden state. Positions skipped
+by a prefix-cache hit have no hidden state and read zeros; this only
+lowers acceptance. Tree drafts (top-k > 1), EAGLE3's auxiliary hidden
+states and the hot-token vocabulary map are not ported. Checked against
+an independent NumPy forward of the head (`tools/reference/hf_forward.py`)
+and, end to end, for unchanged greedy tokens with chunked prefill and a
+cached prefix. No trained EAGLE checkpoint could be downloaded here, so
+acceptance rates on real heads are not measured.
+
 Text: each token goes through `IncrementalDetokenizer::step`; stop strings
 are searched in the new text plus the longest stop's length before it, and
 streamed text holds back any tail that could begin a stop string, so a

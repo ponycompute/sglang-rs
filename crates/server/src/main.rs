@@ -72,16 +72,23 @@ struct Args {
     /// priority or slru.
     #[arg(long, default_value = "lru", value_parser = clap::builder::PossibleValuesParser::new(sglang_scheduler::EvictionPolicy::NAMES))]
     radix_eviction_policy: String,
-    /// NGRAM (prompt lookup) or STANDALONE (a draft model, given by
-    /// --speculative-draft-model-path). EAGLE is not ported.
+    /// NGRAM (prompt lookup), STANDALONE (a draft model) or EAGLE (an
+    /// EAGLE-1/2 head; linear drafts only). The draft comes from
+    /// --speculative-draft-model-path. EAGLE3 and NEXTN are not ported.
     #[arg(long)]
     speculative_algorithm: Option<String>,
-    /// The draft model for STANDALONE: a directory like --model-path, with
-    /// the same vocabulary.
+    /// The draft model for STANDALONE (a directory like --model-path, with
+    /// the same vocabulary) or the EAGLE head's directory.
     #[arg(long)]
     speculative_draft_model_path: Option<PathBuf>,
     #[arg(long, default_value_t = 4)]
     speculative_num_draft_tokens: usize,
+    /// EAGLE draft steps (defaults to --speculative-num-draft-tokens - 1).
+    #[arg(long)]
+    speculative_num_steps: Option<usize>,
+    /// EAGLE branching; only 1 (a single chain) is ported.
+    #[arg(long)]
+    speculative_eagle_topk: Option<usize>,
     /// llguidance, outlines or none.
     #[arg(long, default_value = "llguidance")]
     grammar_backend: String,
@@ -313,16 +320,38 @@ fn main() -> Result<(), String> {
                 ..Default::default()
             })
         }
+        Some(s) if s.eq_ignore_ascii_case("eagle") => {
+            if a.speculative_draft_model_path.is_none() && !dummy {
+                return Err(
+                    "EAGLE speculative decoding needs --speculative-draft-model-path".into(),
+                );
+            }
+            if a.speculative_eagle_topk.is_some_and(|k| k != 1) {
+                return Err("--speculative-eagle-topk > 1 (tree drafts) is not ported".into());
+            }
+            let steps = a
+                .speculative_num_steps
+                .unwrap_or(a.speculative_num_draft_tokens.saturating_sub(1))
+                .max(1);
+            Some(NgramConfig {
+                num_draft_tokens: steps,
+                ..Default::default()
+            })
+        }
         Some(s) => {
             return Err(format!(
-                "speculative algorithm {s} is not ported (NGRAM and STANDALONE are)"
+                "speculative algorithm {s} is not ported (NGRAM, STANDALONE and EAGLE are)"
             ))
         }
     };
-    let standalone = a
+    let eagle = a
         .speculative_algorithm
         .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("standalone"));
+        .is_some_and(|s| s.eq_ignore_ascii_case("eagle"));
+    let standalone = eagle
+        || a.speculative_algorithm
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("standalone"));
     let draft_path = a.speculative_draft_model_path.clone();
     let grammar = match a.grammar_backend.as_str() {
         "none" => None,
@@ -425,6 +454,8 @@ fn main() -> Result<(), String> {
         "speculative_algorithm": a.speculative_algorithm,
         "speculative_draft_model_path": a.speculative_draft_model_path.as_ref().map(|p| p.display().to_string()),
         "speculative_num_draft_tokens": a.speculative_num_draft_tokens,
+        "speculative_num_steps": a.speculative_num_steps,
+        "speculative_eagle_topk": a.speculative_eagle_topk.unwrap_or(1),
         "grammar_backend": a.grammar_backend,
         "tool_call_parser": a.tool_call_parser,
         "reasoning_parser": a.reasoning_parser,
@@ -486,9 +517,17 @@ fn main() -> Result<(), String> {
                 }
             };
             let draft = if standalone {
-                let d = match (&draft_path, dummy) {
-                    (Some(dir), false) => Llama::from_dir(dir, &dev),
-                    _ => Llama::random(model.config(), 1, &dev),
+                let d = match (&draft_path, dummy, eagle) {
+                    (Some(dir), false, false) => Llama::from_dir(dir, &dev),
+                    (Some(dir), false, true) => Llama::eagle_from_dir(dir, &model),
+                    (_, _, false) => Llama::random(model.config(), 1, &dev),
+                    (_, _, true) => {
+                        let mut c = model.config().clone();
+                        let arch = c.architectures.first().cloned().unwrap_or_default();
+                        c.architectures = vec![format!("{arch}Eagle")];
+                        c.num_hidden_layers = 1;
+                        Llama::random_eagle(&c, 1, &model)
+                    }
                 };
                 match d {
                     Ok(d) => Some(d),

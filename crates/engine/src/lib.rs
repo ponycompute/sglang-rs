@@ -9,6 +9,7 @@
 //! the results being processed.
 
 mod draft;
+mod eagle;
 mod lora_registry;
 mod ngram;
 mod runner;
@@ -495,10 +496,16 @@ impl Engine {
                         mcfg.vocab_size
                     )));
                 }
-                let mut dm = draft::DraftModel::new(d, kv_capacity);
-                dm.set_deterministic(cfg.deterministic_inference);
-                debug_assert_eq!(dm.vocab_size(), mcfg.vocab_size);
-                Some(dm)
+                if d.is_eagle() {
+                    let mut e = eagle::EagleDraft::new(d, kv_capacity);
+                    e.set_deterministic(cfg.deterministic_inference);
+                    Some(runner::Drafter::Eagle(e))
+                } else {
+                    let mut dm = draft::DraftModel::new(d, kv_capacity);
+                    dm.set_deterministic(cfg.deterministic_inference);
+                    debug_assert_eq!(dm.vocab_size(), mcfg.vocab_size);
+                    Some(runner::Drafter::Model(dm))
+                }
             }
             None => None,
         };

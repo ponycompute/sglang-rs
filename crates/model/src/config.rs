@@ -104,7 +104,11 @@ pub enum Head {
 /// The causal-LM architecture a classification or reward architecture is
 /// built on (`Qwen2ForRewardModel` is `Qwen2ForCausalLM` plus a head).
 pub fn base_architecture(arch: &str) -> String {
-    for suffix in ["ForSequenceClassification", "ForRewardModel"] {
+    for suffix in [
+        "ForSequenceClassification",
+        "ForRewardModel",
+        "ForCausalLMEagle",
+    ] {
         if let Some(stem) = arch.strip_suffix(suffix) {
             return format!("{stem}ForCausalLM");
         }
@@ -395,7 +399,19 @@ impl ModelConfig {
             let ok_head = !a.ends_with("ForRewardModel")
                 || a == "Qwen2ForRewardModel"
                 || a == "Qwen3ForRewardModel";
-            ok_head && SUPPORTED_ARCHITECTURES.contains(&base_architecture(a).as_str())
+            // An EAGLE head loads only as a draft beside its target.
+            ok_head
+                && !a.ends_with("ForCausalLMEagle")
+                && SUPPORTED_ARCHITECTURES.contains(&base_architecture(a).as_str())
+        })
+    }
+
+    /// An EAGLE (1/2) draft head, such as `LlamaForCausalLMEagle`: one or
+    /// more decoder layers over `fc(cat(embedding, target hidden))`.
+    pub fn is_eagle(&self) -> bool {
+        self.architectures.iter().any(|a| {
+            a.ends_with("ForCausalLMEagle")
+                && SUPPORTED_ARCHITECTURES.contains(&base_architecture(a).as_str())
         })
     }
 

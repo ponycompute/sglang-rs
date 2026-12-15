@@ -105,9 +105,9 @@ continuation decoded through the KV cache with positions from
   the aspect-ratio error (`tools/reference/qwen2_vl_processor.py`).
 - `crates/model`: `vision_language_models_match_transformers_on_pytorch`
   checks the expansion and positions exactly, the image embeddings within
-  1e-4 (1.6e-6 in practice), the prompt logits within 1e-4 (4e-6), whole
-  and in chunks cut through the images, and the greedy tokens with
-  log-probabilities within 1e-4 (8e-7). Qwen2.5-VL's windows are exercised:
+  1e-4 (at most 2.7e-6 in practice), the prompt logits within 1e-4 (7.1e-6),
+  whole and in chunks cut through the images, and the greedy tokens with
+  log-probabilities within 1e-4 (1.0e-6). Qwen2.5-VL's windows are exercised:
   with full attention in every block its embeddings differ by 1.3.
 - `crates/engine`: `image_requests_match_the_model_with_chunks_and_overlap`
   checks that the engine (placeholder expansion, pad values, per-row M-RoPE

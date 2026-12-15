@@ -161,7 +161,7 @@ with log-probabilities within 1e-4, both through the model alone and, for Qwen3,
 Mixtral, through the whole engine with chunked prefill, mixed batches and
 overlap. For Qwen2-VL and Qwen2.5-VL the prompt holds two images, and the
 image processor's output (bit-identical), the M-RoPE positions (exact) and
-each image's vision-tower embeddings (within 1e-4, about 2e-6 in practice)
+each image's vision-tower embeddings (within 1e-4, at most 3e-6 in practice)
 are compared too. These are small random-weight models: SGLang's own runtime (CUDA
 kernels) and released checkpoints (the Hugging Face hub) are not available
 here.

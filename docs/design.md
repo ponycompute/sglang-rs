@@ -607,11 +607,11 @@ CUDA graphs need a GPU. The `cuda` feature only switches Candle's backend.
 
 For Qwen2-VL and Qwen2.5-VL, the tokenizer manager's multimodal processor
 (`multimodal/processors/qwen_vl.py`, wrapping the Hugging Face processor)
-loads each image, runs the image processor, expands every
-`<|vision_start|><|image_pad|><|vision_end|>` placeholder to the image's
-token count, records each item's token offsets, computes the M-RoPE
-positions (`get_rope_index`) and identifies each item by a hash of its
-features. The scheduler replaces the image tokens with pad values derived
+loads each image and video (`multimodal/media_io.py`), runs the image and
+video processors, expands every `<|vision_start|><|image_pad|><|vision_end|>`
+and `<|video_pad|>` placeholder to the item's token count, records each
+item's token offsets, computes the M-RoPE positions (`get_rope_index`) and
+identifies each item by a hash of its features. The scheduler replaces the image tokens with pad values derived
 from that hash (`pad_input_ids`, `MultimodalDataItem.pad_values`), so the
 radix cache, which keys on token ids, never shares a prefix across
 different images. In the forward pass `general_mm_embed_routine` runs the
@@ -623,13 +623,16 @@ embedding takes `[3, T]` positions (`MRotaryEmbedding`).
 
 | SGLang | sglang-rs |
 |---|---|
-| `load_image` | `sglang_multimodal::load_image`: `data:` URLs, files, base64 (no HTTP client, so no http(s) URLs) |
+| `get_image_bytes`, `load_image`, `download_remote_media`, `configure_media_url_security` | `sglang_multimodal::{media_bytes, load_image_with, MediaPolicy}`: `data:` URLs, http(s) URLs, files, base64 (`load.rs`) |
+| `load_video` | `load_video_frames`: a list of frame sources, or an animated GIF |
 | `Qwen2VLImageProcessor` (`transformers`, slow path) | `Qwen2VlImageProcessor`, with Pillow's `convert("RGB")` and bicubic `resize` ported (`pil.rs`) |
-| `MultimodalDataItem` (`hash`, `pad_values`, `offsets`) | `ImageItem` (`identity`: SHA-256 of grid and pixel values; `pad_values()`) and `MultimodalInputs` (images and their token ranges) |
+| `Qwen2VLVideoProcessor` (`transformers`, torchvision) | `Qwen2VlVideoProcessor`, with PyTorch's uint8 antialiased bicubic ported (`pil.rs`) |
+| `MultimodalDataItem` (`modality`, `hash`, `pad_values`, `offsets`) | `MediaItem` (`modality`, `identity`: SHA-256 of modality, grid and pixel values; `pad_values()`) and `MultimodalInputs` (items in prompt order and their token ranges) |
 | `pad_mm_tokens` / `build_padded_input_ids` | `MultimodalInputs::pad_input_ids`; the engine gives the scheduler the padded ids |
 | `media_kv_namespace_identities` | `MultimodalInputs::cache_namespace`, joined to the request's radix namespace |
-| `get_rope_index` (images) | `mrope_positions` |
+| `get_rope_index` (images and videos) | `mrope_positions_media` |
 | `general_mm_embed_routine`, `embed_mm_inputs` | the runner's per-request `MmState` and `RowMm` runs; `Llama::forward_mm` writes them over the token embeddings |
+| `forward_batch.mm_input_embeds` / `mrope_positions` in EAGLE draft extends | `EagleDraft::propose_with` / `propose_tree_with` with `DraftMedia`; `Llama::forward_eagle_mm` |
 | `MRotaryEmbedding` | `Llama::mrope_cos_sin`: per section, the existing cos/sin table indexed by that axis's positions |
 | `Qwen2VisionTransformer`, `Qwen2_5_VisionTransformer` | `VisionTower` (`vision.rs`) |
 
@@ -660,6 +663,54 @@ penalties, n-gram history, prompt logprobs); the runner swaps the pad
 values in a row back for the request's real ids before the embedding
 lookup.
 
+**Media sources.** `media_bytes` takes what SGLang's `get_image_bytes`
+takes: a `data:` URL, an http(s) URL, a `file://` URL or path, else base64.
+Downloads follow `open_remote_media` with a blocking `ureq` client (rustls
+on *ring*: aws-lc's C build is too heavy here): one deadline covers the
+redirects and the body (`media_url_timeout`: the flag, else
+`REQUEST_TIMEOUT`, else 3 s for an image and 10 s for a video), redirects
+(at most five) are followed by hand so each target is checked again, the
+declared and the received size are capped, `Accept-Encoding: identity` is
+sent, and 4xx/5xx answers are errors. Without `--allow-private-media-hosts`
+a host is refused when any address it resolves to is private, loopback,
+link-local or reserved (SGLang's `media_networks.json`, IPv4-mapped IPv6
+read as IPv4); the check runs in ureq's resolver, on the addresses the
+connection then uses, which is what SGLang's pinned connections do against
+DNS rebinding. `--allowed-media-domains` limits hosts to the list (and those
+may be private) and turns local files off. The server loads a request's
+media on a blocking thread (`spawn_blocking`), not the async handler.
+Sources differ from SGLang's in two ways: any existing path is read as a
+file, where SGLang reads only absolute ones, and EXIF orientation is not
+applied.
+
+**Videos.** SGLang's `load_video` decodes a video file with torchcodec or
+decord, samples frames (`smart_nframes`: 2 fps, 4 to 768 frames, an even
+count) and resizes them with torchvision's bilinear to its own pixel budget
+(`preprocess_video_sync`), then hands them to `Qwen2VLVideoProcessor`; a list
+of frames skips the decoding, the sampling and that resize and goes to the
+processor as it is. sglang-rs has no video decoder (ffmpeg would be the
+only practical one), so it takes the list-of-frames path: a video is a list
+of frame sources, each loaded as an image (the frames must share a size),
+or an animated GIF, whose frames the `image` crate composites (all of them:
+there is no frame rate to sample by). The processor resizes each frame to
+`smart_resize` of its size with the video bounds and torchvision's
+antialiased bicubic, which on uint8 frames runs PyTorch's separable fixed
+point kernel: the weights of each axis are Pillow's (same support, bounds
+and normalization, but ATen writes the filter's outer piece as
+`((A x - 5A) x + 8A) x - 4A`) rounded to int16 with as many fractional bits
+as the axis's largest weight allows, each pass rounded and clipped to 8
+bits. Rescale and normalize are fused as `transformers` fuses them
+(`(x - 255 mean) / (255 std)` in float32), the last frame is repeated to
+fill the last temporal patch, and two frames make a temporal patch. A
+video's temporal patches go through the tower as frames (attention within
+each; Qwen2.5-VL's windows per frame). M-RoPE gives a video's tokens the
+temporal patch index (Qwen2-VL) or `t * second_per_grid_t *
+tokens_per_second` in float32, truncated (Qwen2.5-VL, as SGLang;
+`transformers` 4.57 casts `second_per_grid_t` to an integer first, which
+agrees for whole seconds), with `second_per_grid_t = temporal_patch_size /
+2`, what the processor gives at its default 2 fps. A video is identified
+(and padded) like an image, with the modality in its hash.
+
 **Positions and chunking.** The engine expands the placeholders and
 computes each prompt token's `[t, h, w]` position and the delta (`max + 1 -
 len`) at admission. A row covering positions `s..e` gets
@@ -671,8 +722,27 @@ embedding. Each image is encoded the first time a row reaches any of its
 tokens, and kept until the request is freed, so a row that starts inside an image (a
 chunk boundary, or a prefix-cache hit that ends there because part of the
 image's tokens were evicted) takes the embedding rows it needs. N-gram
-speculation works (its rows are ordinary rows); draft models and EAGLE
-heads would need the images too, and are refused with images.
+speculation works (its rows are ordinary rows); so does EAGLE (below);
+standalone draft models would need the images too, and are refused with
+images and videos.
+
+**EAGLE.** In SGLang the target stores its input embeddings
+(`mm_input_embeds`) when speculation is on; the draft extend shifts them
+one position, as it shifts the token ids, and embeds the last position's
+token itself. `LlamaForCausalLMEagle3` reads them, and its M-RoPE positions
+when its own config has an `mrope_section`; `LlamaForCausalLMEagle` and
+`Qwen2ForCausalLMEagle` read neither and embed the token ids, which at image
+positions are the placeholder token by then. sglang-rs does the same: the
+runner hands each request's `MmState` to the head as `DraftMedia`; an
+EAGLE3 head's fed row at position `p` (token `p + 1`) takes the target's
+embedding of that token when it is an image or video token, and the
+head's rows take `position(p)` (the prompt's M-RoPE position, or `p +
+delta`) when it uses M-RoPE. An item a prefix hit kept from the target is
+encoded for the head. The target's verify rows take M-RoPE positions too,
+tree tokens at their depth. Two differences remain: SGLang feeds the head
+per prefill chunk and embeds the next chunk's first token id at a chunk's
+last position, while sglang-rs feeds the head when it next drafts, with the
+target's embedding there (they differ only inside an image or video).
 
 **Vision towers.** The checkpoint's Conv3d has kernel equal to stride, so it
 is a linear layer over the flattened `[3, 2, 14, 14]` patch. The 2-D rotary
@@ -686,21 +756,24 @@ second half its column's, which is Candle's non-interleaved `rope` with a
 (`argsort(window_index)`).
 
 Checked against `transformers` (`tools/reference/qwen2_vl_processor.py`,
-`qwen2_vl_forward.py`): processor output bit for bit, positions exactly,
-image embeddings, logits and greedy log-probabilities within 1e-5; and,
-through the engine, the model's own greedy tokens with chunked prefill,
-mixed chunks and overlap, and the prefix cache with equal, different and
-one-token images. No released checkpoint was run.
+`qwen2_vl_video_processor.py`, `qwen2_vl_forward.py`): image and video
+processor output bit for bit, positions exactly, image and video
+embeddings, logits and greedy log-probabilities within 1e-5; and, through
+the engine, the model's own greedy tokens with chunked prefill, mixed
+chunks, overlap and EAGLE / EAGLE3 speculation, and the prefix cache with
+equal, different and one-token images. No released checkpoint was run.
 
 ### Not ported
 
-Video (`pixel_values_videos`, frame sampling, Qwen2.5-VL's
-`second_per_grid_ts * tokens_per_second` temporal positions), other
+Video files and frame sampling from a container (no video decoder; see
+above), per-request `fps` and video kwargs, EXIF orientation, SGLang's
+`--allowed-local-media-paths` and its refusal of proxies, other
 vision-language families (Qwen3-VL's deepstack and interleaved M-RoPE,
-LLaVA, Gemma 3 and Llama 4 vision, InternVL, ...), audio, http(s) image
-URLs, precomputed embeddings as input, the cross-request embedding cache,
-images in sessions, encoder disaggregation and the GPU vision kernels.
-Image decoding and preprocessing run on the HTTP handler's thread.
+LLaVA, Gemma 3 and Llama 4 vision, InternVL, ...), audio, precomputed
+embeddings as input, the cross-request embedding cache, images and videos
+in sessions and with standalone draft models, encoder disaggregation and
+the GPU vision kernels. Media of one request load one after another
+(SGLang's I/O workers load them in parallel).
 
 ## 7. Engine loop (`crates/engine`)
 
@@ -806,8 +879,10 @@ cached prefix; tree drafts also for unchanged greedy tokens over a
 off-chain tokens get accepted and their KV moved), tree attention against
 running each root-to-token path alone, and the tree shape against
 SGLang's own selection code on random distributions
-(`parity/eagle_tree.py`). No trained EAGLE checkpoint could be downloaded here, so
-acceptance rates on real heads are not measured.
+(`parity/eagle_tree.py`). Requests with images and videos take the path
+of section 6b: the head reads the target's input embeddings and M-RoPE
+positions where SGLang's does. No trained EAGLE checkpoint could be
+downloaded here, so acceptance rates on real heads are not measured.
 
 Text: each token goes through `IncrementalDetokenizer::step`; stop strings
 are searched in the new text plus the longest stop's length before it, and
@@ -1099,14 +1174,20 @@ on disconnect.
   gauges are sums over replicas. `follow_bootstrap_room` needs PD
   disaggregation and is refused.
 
-* Images: chat `image_url` / `input_image` parts go to the template as
-  `{"type": "image"}` when it takes content lists (SGLang's
+* Images and videos: chat `image_url` / `input_image` parts go to the
+  template as `{"type": "image"}` and `video_url` parts as `{"type":
+  "video"}` when it takes content lists (SGLang's
   `detect_jinja_template_content_format`; here a keyword check and a scan of
   `for ... in message['content']` tags instead of a syntax tree), so
-  Qwen2-VL's template writes its placeholder; the server loads and
-  preprocesses each image and the engine expands the placeholders.
-  `/generate` takes `image_data`, with `<image>` standing for the
-  placeholder. See section 6b.
+  Qwen2-VL's template writes its placeholders; the server loads and
+  preprocesses each item on a blocking thread (downloads included) and the
+  engine expands the placeholders. A `video_url`'s `url` is a GIF source or
+  a list of frame sources. `/generate` takes `image_data`, with `<image>`
+  standing for the image placeholder, and `video_data` (normalized the same
+  way, a video being a source or a list of frames). The media URL flags
+  (`--allowed-media-domains`, `--allow-private-media-hosts`,
+  `--media-url-max-file-size-mb`, `--media-url-timeout`,
+  `--no-allow-local-media-files`) set the `MediaPolicy`. See section 6b.
 
 An Ergo model (`ServerState::ergo`) takes another chat path
 (`ergo.rs`), as SGLang's `ErgoChatEncodingAdapter` does: the prompt comes

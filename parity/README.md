@@ -105,15 +105,21 @@ for n in ergo_dense ergo_moe; do
 ### Vision-language models
 
 Qwen2-VL and Qwen2.5-VL are compared the same way, with two images in the
-prompt (`tools/reference/qwen2_vl_forward.py`, fixtures
-`crates/model/tests/data/torch/qwen2_vl.json` and `qwen2_5_vl.json`): the
-images go through `transformers`' `Qwen2VLImageProcessor` (the slow,
-Pillow path), each placeholder is expanded as `Qwen2VLProcessor` does, and
-the script records the expanded ids, the M-RoPE positions and delta
-(`get_rope_index`), each image's embeddings from the vision tower and
-merger (`get_image_features`), the prompt logits, and an 8-token greedy
-continuation decoded through the KV cache with positions from
-`rope_deltas`, as generation does.
+prompt, or an image and a five-frame video
+(`tools/reference/qwen2_vl_forward.py`, fixtures
+`crates/model/tests/data/torch/qwen2_vl.json`, `qwen2_5_vl.json`,
+`qwen2_vl_video.json` and `qwen2_5_vl_video.json`): the images go through
+`transformers`' `Qwen2VLImageProcessor` (the slow, Pillow path), the
+video's frames (loaded with `transformers`' `load_image`, as a video given
+as image paths is) through `Qwen2VLVideoProcessor` with a released
+checkpoint's bounds (`min_pixels` 3136, `max_pixels` 12845056), each
+placeholder is expanded as `Qwen2VLProcessor` does, and the script records
+the expanded ids, the M-RoPE positions and delta (`get_rope_index`, with
+Qwen2.5-VL's `second_per_grid_ts` of 1.0, its processor's value at 2 fps),
+each item's embeddings from the vision tower and merger
+(`get_image_features`, `get_video_features`), the prompt logits, and an
+8-token greedy continuation decoded through the KV cache with positions
+from `rope_deltas`, as generation does.
 
 - `crates/multimodal`: `processor_matches_transformers` runs seven fixture
   images (RGB, RGBA, gray, gray with alpha, palette, JPEG; upscaled and
@@ -123,17 +129,46 @@ continuation decoded through the KV cache with positions from
   pixels, which the `image` crate's decoder matches within 3 levels (0.37 on
   average); `smart_resize_matches_transformers` checks the target sizes and
   the aspect-ratio error (`tools/reference/qwen2_vl_processor.py`).
+  `video_processor_matches_transformers` runs five fixture videos (five
+  50x38 PNG frames upscaled, an odd count padded with the last frame; four
+  frames at the default video bounds, upscaled to 280x364; four RGBA 90x64
+  frames downscaled to 28x56, which exercises the antialiased kernel; one
+  frame; a three-frame GIF) through the video processor and requires the
+  same decoded frames (the GIF against Pillow's `ImageSequence` frames),
+  resized frames and `pixel_values_videos`, all by SHA-256
+  (`tools/reference/qwen2_vl_video_processor.py`; PyTorch 2.10 on an ARM
+  CPU, which runs ATen's generic uint8 kernel rather than the AVX2 one).
 - `crates/model`: `vision_language_models_match_transformers_on_pytorch`
   checks the expansion and positions exactly, the image embeddings within
   1e-4 (at most 2.7e-6 in practice), the prompt logits within 1e-4 (7.1e-6),
   whole and in chunks cut through the images, and the greedy tokens with
   log-probabilities within 1e-4 (1.0e-6). Qwen2.5-VL's windows are exercised:
   with full attention in every block its embeddings differ by 1.3.
+  `video_prompts_match_transformers_on_pytorch` does the same for the
+  image-and-video prompt: video embeddings within 1e-4 (2.6e-6 in practice),
+  logits 6.8e-6 (chunked 7.1e-6, cut through the video), greedy
+  log-probabilities 8.1e-7, the same greedy tokens; Qwen2.5-VL's video
+  positions step by `tokens_per_second` (2) per temporal patch.
 - `crates/engine`: `image_requests_match_the_model_with_chunks_and_overlap`
   checks that the engine (placeholder expansion, pad values, per-row M-RoPE
   positions and embedding runs, chunked prefill, mixed chunks, overlap)
-  gives the model's own greedy tokens; `different_images_do_not_share_cached_prefixes`
-  checks the prefix cache against SGLang's pad-value scheme.
+  gives the model's own greedy tokens, for images and a video between two
+  images; `different_images_do_not_share_cached_prefixes` checks the prefix
+  cache against SGLang's pad-value scheme;
+  `image_and_video_requests_with_eagle_keep_the_targets_tokens` checks
+  EAGLE and EAGLE3 heads (with and without M-RoPE; chains and trees; whole
+  and with chunked prefill; cached prompts) give the target's own greedy
+  tokens, and `heads_read_images_as_sglang_does` that each head reads what
+  SGLang's does (EAGLE3: the target's input embeddings, shifted, and M-RoPE
+  positions when its config has them; EAGLE: neither) against the head run
+  directly.
+- `crates/multimodal`, `crates/server`: http(s) media through a server on
+  127.0.0.1 started by the test (`http_media_follows_sglang_guards`,
+  `images_from_http_urls`): redirects (relative and absolute; a loop gives
+  up after five), 404 and 500, a body that is not an image, the size cap
+  (declared and streamed), the deadline, private hosts refused by default
+  (as an address and by name), the domain allowlist; these are checked
+  against SGLang's rules as read from `media_io.py`, not by running it.
 
 `transformers`' fast image processor (torchvision) differs from the slow
 one by up to 0.015 in `pixel_values` on these images; sglang-rs follows the
@@ -141,10 +176,15 @@ slow one. To regenerate:
 
 ```
 python tools/reference/qwen2_vl_processor.py crates/multimodal/tests/data
+python tools/reference/qwen2_vl_video_processor.py crates/multimodal/tests/data
 SGLANG_RS_REF_DIR=/tmp/ref cargo test -p sglang-model dump_vl_reference -- --ignored
-for n in qwen2_vl qwen2_5_vl; do
+for n in qwen2_vl qwen2_5_vl qwen2_vl_video qwen2_5_vl_video; do
   python tools/reference/qwen2_vl_forward.py /tmp/ref/$n crates/model/tests/data/torch/$n.json; done
 ```
+
+`Qwen2VLVideoProcessor(min_pixels=..)` writes into the class's `size` dict
+in `transformers` 4.57, so later processors in the same process inherit it;
+the video script restores the defaults before each case.
 
 ## What is not compared
 
@@ -158,8 +198,10 @@ the Ergo tokenizer tests use SentencePiece models trained for them, whose
 CONTROL pieces sit where the test put them. The adapter's serving glue
 (`parse_chat_response`, `stream_chat_chunks`) is ported by reading it and
 checked by `crates/server` tests, not run against SGLang. For the
-vision-language models `transformers`' image processor also
-stands in for SGLang's (which wraps it, or on CUDA runs its own GPU path).
+vision-language models `transformers`' image and video processors also
+stand in for SGLang's (which wraps them, or on CUDA runs its own GPU path),
+and SGLang's video-file path (decoding, 2 fps sampling, its bilinear
+pre-resize) is not compared: sglang-rs takes videos as frames or GIFs.
 
 ## Regenerating
 

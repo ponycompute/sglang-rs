@@ -1,0 +1,239 @@
+{
+ "tool_calls": [
+  {
+   "parser": "glm47",
+   "text": "<tool_call>get_weather<arg_key>city</arg_key><arg_value>\"Paris\"</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>search<arg_key>q</arg_key><arg_value>[1]</arg_value></tool_call>",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's streaming keeps the quotes of a quoted string value (\"\\\"Paris\\\"\") while its whole parse unquotes it; sglang-rs unquotes in both."
+  },
+  {
+   "parser": "flint",
+   "text": "<tool_call>get_weather<arg_key>city</arg_key><arg_value>\"Paris\"</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>search<arg_key>q</arg_key><arg_value>[1]</arg_value></tool_call>",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "As glm47: SGLang's streaming keeps the quotes its whole parse removes."
+  },
+  {
+   "parser": "ling3",
+   "text": "<tool_call>\nsearch\n<arg_key>q</arg_key>\n<arg_value>rust</arg_value>\n</tool_call>",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "With the function name on the line after <tool_call>, SGLang's streaming finds no call (its whole parse does); sglang-rs finds it in both."
+  },
+  {
+   "parser": "glm",
+   "text": "<tool_call>\nsearch\n<arg_key>q</arg_key>\n<arg_value>rust</arg_value>\n</tool_call>",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7",
+    "whole"
+   ],
+   "reason": "With the function name on the line after <tool_call>, SGLang's GLM-4 parser finds no call; sglang-rs parses it."
+  },
+  {
+   "parser": "glm",
+   "text": "<tool_call>get_weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n<arg_key>days</arg_key>\n<arg_value>3</arg_value>\n<arg_key>metric</arg_key>\n<arg_value>True</arg_value>\n</tool_call>",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's streaming sends a Python literal (True) inside the JSON arguments, which is not valid JSON; its whole parse and sglang-rs send true."
+  },
+  {
+   "parser": "hermes",
+   "text": "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}\n</tool_call>\n<tool_call>\n{\"name\": \"search\", \"arguments\": {\"q\": \"a \\\"b\\\" </tool_call>\"}}\n</tool_call>",
+   "modes": [
+    "whole"
+   ],
+   "reason": "A string argument containing </tool_call>: SGLang's regex ends the call inside the string and returns no calls; sglang-rs reads the JSON and returns both."
+  },
+  {
+   "parser": "hermes",
+   "text": "1 < 2 and <tool",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang holds back a trailing partial <tool_call> and never releases it when the stream ends; sglang-rs sends it as content at the end."
+  },
+  {
+   "parser": "llama3",
+   "text": "  {\"name\": \"search\", \"parameters\": {\"q\": \"y\"}}",
+   "modes": [
+    "stream_1",
+    "stream_7"
+   ],
+   "reason": "Leading whitespace before a bare object: SGLang's whole parse and sglang-rs treat it as content, but SGLang's streaming result depends on where the chunks split (a call for some splits, cut-off content for others)."
+  },
+  {
+   "parser": "minimax-m2",
+   "text": "Checking.\n<minimax:tool_call>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Paris</parameter>\n<parameter name=\"days\">3</parameter>\n<parameter name=\"metric\">yes</parameter>\n</invoke>\n<invoke name=\"search\">\n<parameter name=\"q\">\n rust lang \n</parameter>\n</invoke>\n</minimax:tool_call>",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's streaming keeps the newlines around a string value that its whole parse strips; sglang-rs strips them in both."
+  },
+  {
+   "parser": "minimax-m3",
+   "text": "Ok\n]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city> Paris ]<]minimax[>[</city>]<]minimax[>[<days>3]<]minimax[>[</days>\n]<]minimax[>[ <tags>]<]minimax[>[<item>a]<]minimax[>[</item>]<]minimax[>[<item>true]<]minimax[>[</item>]<]minimax[>[</tags>]<]minimax[>[</invoke>]<]minimax[>[<invoke name=\"search\">]<]minimax[>[<q>null]<]minimax[>[</q>]<]minimax[>[</invoke>]<]minimax[>[</tool_call>",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7",
+    "whole"
+   ],
+   "reason": "SGLang keeps the spaces around a string value (\" Paris\" whole, \" Paris \" streamed); sglang-rs trims them."
+  },
+  {
+   "parser": "mistral",
+   "text": "[TOOL_CALLS] [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\", \"days\": 3}}, {\"name\": \"search\", \"arguments\": {\"q\": \"x\"}}]",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's streaming of the JSON-array form returns only the first call and sends the rest as content; its whole parse and sglang-rs return both calls."
+  },
+  {
+   "parser": "hermes",
+   "text": "<tool_call>{\"name\": \"rm_rf\", \"arguments\": {}}</tool_call><tool_call>{\"name\": \"search\", \"arguments\": {\"q\": \"x\"}}</tool_call>",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "A call to an undeclared tool is dropped by both, but SGLang's streaming leaks part of it (\"arguments\": {}}) into the content."
+  }
+ ],
+ "reasoning": [
+  {
+   "parser": "cohere_command4",
+   "requested": true,
+   "text": "<|START_THINKING|>Let me think.<|END_THINKING|>The answer is 4.",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's Cohere detector strips an echoed <|START_THINKING|> from the reasoning when parsing whole text (its docstring says it does) but leaves it in when streaming; sglang-rs strips it in both modes."
+  },
+  {
+   "parser": "cohere_command4",
+   "requested": true,
+   "text": "<|START_THINKING|>Still thinking",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's Cohere detector strips an echoed <|START_THINKING|> from the reasoning when parsing whole text (its docstring says it does) but leaves it in when streaming; sglang-rs strips it in both modes."
+  },
+  {
+   "parser": "cohere_command4",
+   "requested": true,
+   "text": "<|START_THINKING|>\nStep one.\n<|END_THINKING|>\n\nDone.",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's Cohere detector strips an echoed <|START_THINKING|> from the reasoning when parsing whole text (its docstring says it does) but leaves it in when streaming; sglang-rs strips it in both modes."
+  },
+  {
+   "parser": "cohere_command4",
+   "requested": true,
+   "text": "<|START_THINKING|>A<|END_THINKING|>B<|START_THINKING|>C<|END_THINKING|>D",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's Cohere detector strips an echoed <|START_THINKING|> from the reasoning when parsing whole text (its docstring says it does) but leaves it in when streaming; sglang-rs strips it in both modes."
+  },
+  {
+   "parser": "cohere_command4",
+   "requested": false,
+   "text": "<|START_THINKING|>Let me think.<|END_THINKING|>The answer is 4.",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's Cohere detector strips an echoed <|START_THINKING|> from the reasoning when parsing whole text (its docstring says it does) but leaves it in when streaming; sglang-rs strips it in both modes."
+  },
+  {
+   "parser": "cohere_command4",
+   "requested": false,
+   "text": "<|START_THINKING|>Still thinking",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's Cohere detector strips an echoed <|START_THINKING|> from the reasoning when parsing whole text (its docstring says it does) but leaves it in when streaming; sglang-rs strips it in both modes."
+  },
+  {
+   "parser": "cohere_command4",
+   "requested": false,
+   "text": "<|START_THINKING|>\nStep one.\n<|END_THINKING|>\n\nDone.",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's Cohere detector strips an echoed <|START_THINKING|> from the reasoning when parsing whole text (its docstring says it does) but leaves it in when streaming; sglang-rs strips it in both modes."
+  },
+  {
+   "parser": "cohere_command4",
+   "requested": false,
+   "text": "<|START_THINKING|>A<|END_THINKING|>B<|START_THINKING|>C<|END_THINKING|>D",
+   "modes": [
+    "stream_1",
+    "stream_3",
+    "stream_7"
+   ],
+   "reason": "SGLang's Cohere detector strips an echoed <|START_THINKING|> from the reasoning when parsing whole text (its docstring says it does) but leaves it in when streaming; sglang-rs strips it in both modes."
+  }
+ ],
+ "reasoning_not_ported": [
+  {
+   "parser": "apertus2509",
+   "reason": "not ported yet"
+  },
+  {
+   "parser": "beam",
+   "reason": "not ported yet"
+  },
+  {
+   "parser": "gpt-oss",
+   "reason": "not ported yet"
+  },
+  {
+   "parser": "inkling",
+   "reason": "not ported yet"
+  },
+  {
+   "parser": "kimi_k3",
+   "reason": "not ported yet"
+  },
+  {
+   "parser": "muse",
+   "reason": "not ported yet"
+  }
+ ]
+}

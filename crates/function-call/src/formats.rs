@@ -70,13 +70,11 @@ pub fn format_by_name(name: &str) -> Option<Box<dyn Format>> {
         "glm" | "ling3" => Box::new(Glm),
         // Same markup as Qwen3-Coder, with small differences in how
         // malformed calls are recovered.
-        "qwen3_coder"
-        | "qwen4"
-        | "step3p5"
-        | "step5"
-        | "nanbeige"
-        | "mimo"
-        | "granite_toolcall_parser" => Box::new(Qwen3Coder),
+        "qwen3_coder" | "qwen4" | "step3p5" | "step5" | "nanbeige" | "granite_toolcall_parser" => {
+            Box::new(Qwen3Coder)
+        }
+        // MiMo keeps parameter values as written, newlines included.
+        "mimo" => Box::new(MiMo),
         "pythonic" => Box::new(Pythonic),
         "json_array" => Box::new(JsonArray),
         other => return crate::extra::extra_format(other),
@@ -262,11 +260,11 @@ impl Format for Llama3 {
     fn find_start(&self, text: &str) -> Start {
         match find_markers(text, &["<|python_tag|>"]) {
             Start::At(p) => Start::At(p),
-            m => match find_leading(text, &[], '{') {
-                Start::At(p) => Start::At(p),
-                Start::Maybe(p) => Start::Maybe(p),
-                Start::No => m,
-            },
+            // SGLang takes a bare object only at the very start, with no
+            // leading whitespace.
+            _ if text.starts_with('{') => Start::At(0),
+            _ if text.is_empty() => Start::Maybe(0),
+            m => m,
         }
     }
     fn parse(&self, section: &str, _: &[Tool]) -> Vec<Snap> {
@@ -514,6 +512,25 @@ impl Format for Qwen3Coder {
         find_markers(text, &["<tool_call>", "<function="])
     }
     fn parse(&self, section: &str, tools: &[Tool]) -> Vec<Snap> {
+        coder_calls(section, tools, true)
+    }
+}
+
+/// MiMo: Qwen3-Coder's markup, with parameter values kept as written.
+pub struct MiMo;
+
+impl Format for MiMo {
+    fn find_start(&self, text: &str) -> Start {
+        find_markers(text, &["<tool_call>", "<function="])
+    }
+    fn parse(&self, section: &str, tools: &[Tool]) -> Vec<Snap> {
+        coder_calls(section, tools, false)
+    }
+}
+
+/// Qwen3-Coder calls; `strip` drops one newline on each side of a value.
+fn coder_calls(section: &str, tools: &[Tool], strip: bool) -> Vec<Snap> {
+    {
         let mut out = Vec::new();
         for (body, done) in blocks(section, "<function=", "</function>") {
             let Some(ne) = body.find('>') else { break };
@@ -537,8 +554,10 @@ impl Format for Qwen3Coder {
                 };
                 let Some((e, skip)) = end else { break };
                 let mut v = &val[..e];
-                v = v.strip_prefix('\n').unwrap_or(v);
-                v = v.strip_suffix('\n').unwrap_or(v);
+                if strip {
+                    v = v.strip_prefix('\n').unwrap_or(v);
+                    v = v.strip_suffix('\n').unwrap_or(v);
+                }
                 pairs.push((key.clone(), convert_param(v, t, &key)));
                 rest = &val[e + skip..];
             }

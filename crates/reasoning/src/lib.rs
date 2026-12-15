@@ -115,6 +115,10 @@ pub enum Kind {
     /// `<|END_TEXT|>`; a `<|START_ACTION|>` block passes through for the
     /// tool-call parser.
     Cohere,
+    /// Mistral: `[THINK]` and `[/THINK]` open and close blocks anywhere, any
+    /// number of times, and a stray `[/THINK]` is dropped; markers inside a
+    /// `[TOOL_CALLS]` JSON payload are argument text.
+    Mistral,
 }
 
 /// One reasoning format.
@@ -290,6 +294,7 @@ pub fn spec(name: &str) -> Option<Spec> {
         "mistral" => Spec {
             force: Force::Never,
             default: Mistral,
+            kind: Kind::Mistral,
             ..base("[THINK]", "[/THINK]")
         },
         "gemma4" => Spec {
@@ -389,6 +394,32 @@ fn partial_tail(buf: &str, token: &str) -> usize {
 const COHERE_TEXT_START: &str = "<|START_TEXT|>";
 const COHERE_TEXT_END: &str = "<|END_TEXT|>";
 const COHERE_ACTION_START: &str = "<|START_ACTION|>";
+const MISTRAL_TOOL_CALLS: &str = "[TOOL_CALLS";
+const MISTRAL_ARGS: &str = "[ARGS";
+
+/// The first of `markers` in `text` (the earliest; on a tie the one that
+/// sorts first, as SGLang's `min` over `(index, marker)` does), or with
+/// `hold` the text up to a tail that may start one.
+fn find_marker(text: &str, markers: &[&'static str], hold: bool) -> (usize, Option<&'static str>) {
+    let hit = markers
+        .iter()
+        .filter_map(|m| text.find(m).map(|i| (i, *m)))
+        .min();
+    if let Some((i, m)) = hit {
+        return (i, Some(m));
+    }
+    let keep = if hold {
+        markers
+            .iter()
+            .map(|m| partial_tail(text, m))
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (text.len() - keep, None)
+}
+
 const GIGACHAT_END_MARKERS: [&str; 2] = ["</s>", "<|message_sep|>"];
 
 /// Splits generated text into reasoning and answer for one format.
@@ -414,6 +445,18 @@ pub struct ReasoningParser {
     saw_text_start: bool,
     saw_text_end: bool,
     action_mode: bool,
+    mistral: MistralState,
+}
+
+/// Where a Mistral parser is in a `[TOOL_CALLS]` call (SGLang's
+/// `MistralDetector` fields of the same names).
+#[derive(Debug, Clone, Default)]
+struct MistralState {
+    in_tool_header: bool,
+    payload_depth: usize,
+    payload_in_string: bool,
+    payload_escaped: bool,
+    pending_reasoning: String,
 }
 
 impl ReasoningParser {
@@ -463,6 +506,7 @@ impl ReasoningParser {
             saw_text_start: false,
             saw_text_end: false,
             action_mode: false,
+            mistral: MistralState::default(),
         }
     }
 
@@ -547,6 +591,10 @@ impl ReasoningParser {
             }
             Kind::Cohere => {
                 let r = self.cohere_complete(text);
+                self.swap_if_empty(r)
+            }
+            Kind::Mistral => {
+                let r = self.mistral_split(text, false);
                 self.swap_if_empty(r)
             }
             Kind::Base | Kind::Prefilled => {
@@ -662,6 +710,7 @@ impl ReasoningParser {
             Kind::Prefilled => self.prefilled_push(chunk),
             Kind::Qwen4 => self.qwen4_push(chunk),
             Kind::GigaChat4 => self.gigachat_push(chunk),
+            Kind::Mistral => self.mistral_push(chunk),
             _ => self.base_push(chunk),
         };
         if self.nonempty {
@@ -949,8 +998,135 @@ impl ReasoningParser {
                 r.extend(self.base_finish());
                 r
             }
+            Kind::Mistral => {
+                let pending = std::mem::take(&mut self.mistral.pending_reasoning);
+                self.buffer.insert_str(0, &pending);
+                self.base_finish()
+            }
             _ => self.base_finish(),
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Mistral (SGLang's `MistralDetector`)
+
+    fn mistral_push(&mut self, chunk: &str) -> Parsed {
+        let text = std::mem::take(&mut self.buffer) + chunk;
+        let mut r = self.mistral_split(&text, true);
+        if !self.stream_reasoning {
+            self.mistral.pending_reasoning += &std::mem::take(&mut r.reasoning);
+            if !self.in_reasoning {
+                r.reasoning = std::mem::take(&mut self.mistral.pending_reasoning);
+            }
+        }
+        r
+    }
+
+    /// SGLang's `MistralDetector._split`: content goes to the side the last
+    /// marker chose; with `hold`, a tail that may start a marker waits in the
+    /// buffer.
+    fn mistral_split(&mut self, text: &str, hold: bool) -> Parsed {
+        let mut r = Parsed::default();
+        let mut text = text;
+        while !text.is_empty() {
+            let (end, marker) = self.mistral_scan(text, hold);
+            if self.in_reasoning {
+                r.reasoning.push_str(&text[..end]);
+            } else {
+                r.normal.push_str(&text[..end]);
+            }
+            text = &text[end..];
+            match marker {
+                Some(m) => {
+                    text = &text[m.len()..];
+                    self.mistral_enter(m, &mut r.normal);
+                }
+                None if end == 0 => break,
+                None => {}
+            }
+        }
+        self.buffer = text.to_string();
+        r
+    }
+
+    /// Length of the content before the next marker, and that marker; no
+    /// marker for a held-back tail or where a tool-call payload starts or
+    /// ends.
+    fn mistral_scan(&mut self, text: &str, hold: bool) -> (usize, Option<&'static str>) {
+        let (start, end) = (self.spec.start, self.spec.end);
+        if self.in_reasoning {
+            return find_marker(text, &[start, end], hold);
+        }
+        if self.mistral.payload_depth > 0 {
+            return self.mistral_scan_payload(text, hold);
+        }
+        if !self.mistral.in_tool_header {
+            return find_marker(text, &[start, end, MISTRAL_TOOL_CALLS], hold);
+        }
+        let (stop, marker) =
+            find_marker(text, &[start, end, MISTRAL_TOOL_CALLS, MISTRAL_ARGS], hold);
+        match text[..stop].find(['{', '[']) {
+            None => (stop, marker),
+            Some(p) => {
+                self.mistral.in_tool_header = false;
+                self.mistral.payload_depth = 1;
+                (p + 1, None)
+            }
+        }
+    }
+
+    fn mistral_scan_payload(&mut self, text: &str, hold: bool) -> (usize, Option<&'static str>) {
+        let st = &mut self.mistral;
+        for (i, ch) in text.char_indices() {
+            if st.payload_in_string {
+                if st.payload_escaped {
+                    st.payload_escaped = false;
+                } else if ch == '\\' {
+                    st.payload_escaped = true;
+                } else if ch == '"' {
+                    st.payload_in_string = false;
+                }
+                continue;
+            }
+            if ch == '[' {
+                // Outside strings a marker is not JSON, so it still ends a
+                // malformed payload.
+                let rest = &text[i..];
+                for marker in [self.spec.start, self.spec.end] {
+                    if rest.starts_with(marker) {
+                        return (i, Some(marker));
+                    }
+                    if hold && rest.len() < marker.len() && marker.starts_with(rest) {
+                        return (i, None);
+                    }
+                }
+            }
+            match ch {
+                '"' => st.payload_in_string = true,
+                '{' | '[' => st.payload_depth += 1,
+                '}' | ']' => {
+                    st.payload_depth -= 1;
+                    if st.payload_depth == 0 {
+                        return (i + 1, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        (text.len(), None)
+    }
+
+    fn mistral_enter(&mut self, marker: &str, normal: &mut String) {
+        if marker == MISTRAL_TOOL_CALLS || marker == MISTRAL_ARGS {
+            normal.push_str(marker);
+            self.mistral.in_tool_header = true;
+            return;
+        }
+        self.in_reasoning = marker == self.spec.start;
+        self.mistral.in_tool_header = false;
+        self.mistral.payload_depth = 0;
+        self.mistral.payload_in_string = false;
+        self.mistral.payload_escaped = false;
     }
 
     fn base_finish(&mut self) -> Parsed {

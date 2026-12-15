@@ -1,0 +1,61 @@
+# Parity with SGLang
+
+These tests run SGLang's own Python code on a set of inputs, store what it
+returns, and check that sglang-rs returns the same thing. The stored results
+are in `expected/`; the Rust tests read them, so `cargo test` needs no Python.
+
+| Area | SGLang code | Rust test | Inputs |
+|---|---|---|---|
+| Tool-call parsers | `FunctionCallParser` | `crates/function-call/tests/parity.rs` | every input of the crate's unit tests, plus a plain-text reply per parser |
+| Reasoning parsers | `ReasoningParser` | `crates/reasoning/tests/parity.rs` | inputs built from each detector's own markers, plus format-specific ones (`EXTRA` in `reasoning.py`) |
+
+Each input is parsed four ways: whole (`parse_non_stream` / `parse_complete`)
+and streamed in chunks of 1, 3 and 7 characters. A special token is never
+split across chunks (anything matching `<…>` or `[UPPER_CASE]`, plus each
+detector's start and end markers), because a real model emits it as one
+token and SGLang's detectors rely on that. The chunks are stored with the
+expected results, so both sides see exactly the same pieces.
+
+## Tolerances
+
+- Tool calls: arguments are compared as JSON values, numbers by value
+  (`1` equals `1.0`); the text outside calls is compared with surrounding
+  whitespace trimmed. Call order and names must match exactly.
+- Reasoning: reasoning and answer text must match exactly.
+
+## Known differences
+
+`known_differences.json` lists every input where the two disagree, with the
+reason. The tests fail on any difference not listed there, and also on a
+listed one that has started to match, so the list stays true. Each listed
+case is SGLang being inconsistent with itself (whole and streamed results
+differ, or a docstring says one thing and the code does another); sglang-rs
+follows the consistent behavior. `reasoning_not_ported` lists SGLang
+reasoning parsers that sglang-rs does not have.
+
+## What is not compared
+
+Model outputs (tokens, text, logprobs) are not compared: that needs PyTorch
+and the SGLang runtime with model weights, and neither can be installed in
+the environment these were made in (no torch wheel for its Python, and no
+access to the Hugging Face hub). The engine's numerics are tested against
+hand-computed references in its own unit tests instead.
+
+## Regenerating
+
+```
+python -m venv venv
+venv/bin/pip install pydantic partial_json_parser orjson regex msgspec numpy openai jsonschema referencing
+SGLANG_PYTHON=/path/to/sglang/python                         # a checkout of SGLang
+SGLANG_COMMIT=$(git -C /path/to/sglang rev-parse --short=8 HEAD)
+SGLANG_RS_DUMP_CASES=/tmp/fc_cases.jsonl cargo test -q -p sglang-function-call --lib -- --test-threads=1
+SGLANG_COMMIT=$SGLANG_COMMIT venv/bin/python parity/tool_calls.py /tmp/fc_cases.jsonl
+SGLANG_COMMIT=$SGLANG_COMMIT venv/bin/python parity/reasoning.py
+PARITY_REPORT=/tmp/diffs.json cargo test -p sglang-function-call --test parity
+PARITY_REPORT=/tmp/diffs.json cargo test -p sglang-reasoning --test parity
+```
+
+`stubs.py` lets SGLang's parsers import without torch: it replaces torch,
+transformers and the other heavy packages with inert modules, and loads
+`sglang.srt` straight from `SGLANG_PYTHON` without running
+`sglang/__init__.py`. Only the parser code runs for real.

@@ -44,6 +44,7 @@ fn stream(name: &str, text: &str, step: usize) -> (String, Vec<ToolCall>) {
 /// Checks one output against the expected calls, whole and streamed in
 /// pieces of every size from 1 to 7 characters.
 fn check(name: &str, text: &str, content: &str, expect: &[(&str, Value)]) {
+    dump_case(name, text);
     let format = format_by_name(name).unwrap();
     let (normal, calls) = parse_complete(format.as_ref(), &tools(), text);
     assert_eq!(normal, content, "{name}: content");
@@ -56,8 +57,26 @@ fn check(name: &str, text: &str, content: &str, expect: &[(&str, Value)]) {
     }
     for step in 1..8 {
         let (s_normal, s_calls) = stream(name, text, step);
-        assert_eq!(s_normal.trim(), content, "{name} step {step}: content");
+        assert_eq!(
+            s_normal.trim(),
+            content.trim(),
+            "{name} step {step}: content"
+        );
         assert_eq!(s_calls, calls, "{name} step {step}");
+    }
+}
+
+/// With `SGLANG_RS_DUMP_CASES=<file>`, appends each checked input to the
+/// file as a JSON line, for the SGLang comparison in `parity/`.
+fn dump_case(name: &str, text: &str) {
+    if let Ok(path) = std::env::var("SGLANG_RS_DUMP_CASES") {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(f, "{}", json!({"parser": name, "text": text})).unwrap();
     }
 }
 
@@ -98,13 +117,16 @@ fn llama3() {
         "",
         &[("get_weather", weather()), ("search", json!({"q": "x"}))],
     );
-    // Without the tag, a leading object is a call; other text is content.
+    // Without the tag, an object at the very start is a call; other text,
+    // leading whitespace included (as in SGLang), is content.
     check(
         "llama3",
-        "  {\"name\": \"search\", \"parameters\": {\"q\": \"y\"}}",
+        "{\"name\": \"search\", \"parameters\": {\"q\": \"y\"}}",
         "",
         &[("search", json!({"q": "y"}))],
     );
+    let spaced = "  {\"name\": \"search\", \"parameters\": {\"q\": \"y\"}}";
+    check("llama3", spaced, spaced, &[]);
     check(
         "llama3",
         "Sure, {braces} here.",
@@ -554,11 +576,17 @@ fn qwen3_coder_aliases_and_zyphra() {
         "step3p5",
         "step5",
         "nanbeige",
-        "mimo",
         "granite_toolcall_parser",
     ] {
         check(name, &text, "Ok", &[("get_weather", weather())]);
     }
+    // MiMo keeps the value's newlines, as SGLang's detector does.
+    check(
+        "mimo",
+        &text,
+        "Ok",
+        &[("get_weather", json!({"city": "\nParis\n", "days": 3}))],
+    );
     let text = format!("Ok\n<zyphra_tool_call>\n{calls}\n</zyphra_tool_call>");
     check("zyphra_xml", &text, "Ok", &[("get_weather", weather())]);
 }

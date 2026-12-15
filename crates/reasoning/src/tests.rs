@@ -152,6 +152,20 @@ fn format_specific_markers() {
         Parsed::both("r", "a")
     );
     assert_eq!(one_shot("mistral", true, "plain"), Parsed::normal("plain"));
+    // Mistral blocks reopen, a stray close is dropped, and markers inside a
+    // tool-call payload are argument text.
+    assert_eq!(
+        one_shot("mistral", false, "[THINK]r[/THINK]a[THINK]r2[/THINK]b"),
+        Parsed::both("rr2", "ab")
+    );
+    assert_eq!(
+        one_shot("mistral", false, "x[/THINK]y"),
+        Parsed::normal("xy")
+    );
+    assert_eq!(
+        one_shot("mistral", false, r#"[TOOL_CALLS]f[ARGS]{"a": "[THINK]x"}"#),
+        Parsed::normal(r#"[TOOL_CALLS]f[ARGS]{"a": "[THINK]x"}"#)
+    );
     assert_eq!(
         one_shot("gemma4", false, "<|channel>thought\nr<channel|>a"),
         Parsed::both("r", "a")

@@ -105,6 +105,11 @@ impl LoraAdapter {
         cfg: &ModelConfig,
         device: &Device,
     ) -> Result<Self> {
+        if cfg.is_ergo() {
+            return Err(bad(
+                "LoRA adapters on Ergo models (fused wqkv and up_gate projections) are not supported",
+            ));
+        }
         if cfg.is_mla() {
             return Err(bad(
                 "LoRA adapters on DeepSeek models (multi-head latent attention) are not supported",

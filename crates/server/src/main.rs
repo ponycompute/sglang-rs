@@ -296,16 +296,6 @@ fn tool_call_parser_names() -> Vec<&'static str> {
     v
 }
 
-/// Whether a `config.json` is an Ergo model's (SGLang picks Ergo's chat
-/// encoding by the `ErgoForCausalLM` architecture; a config naming none is
-/// read by its `model_type`).
-fn is_ergo_config(cfg: &serde_json::Value) -> bool {
-    match cfg.get("architectures").and_then(|a| a.as_array()) {
-        Some(a) if !a.is_empty() => a.iter().any(|x| x.as_str() == Some("ErgoForCausalLM")),
-        _ => cfg.get("model_type").and_then(|t| t.as_str()) == Some("ergo"),
-    }
-}
-
 fn main() -> Result<(), String> {
     let a = Args::parse();
     // Checked here so a bad --device fails before anything loads; each
@@ -325,21 +315,25 @@ fn main() -> Result<(), String> {
             let tok = Tokenizer::from_dir(dir).map_err(|e| e.to_string())?;
             let cfg_json =
                 std::fs::read_to_string(dir.join("config.json")).map_err(|e| e.to_string())?;
-            let raw: serde_json::Value =
-                serde_json::from_str(&cfg_json).map_err(|e| e.to_string())?;
-            ergo = is_ergo_config(&raw);
+            let cfg = ModelConfig::from_json(&cfg_json)?;
+            // SGLang picks Ergo's chat encoding by the architecture.
+            ergo = cfg.is_ergo();
             if ergo {
                 sglang_server::check_ergo_parsers(
                     a.reasoning_parser.as_deref(),
                     a.tool_call_parser.as_deref(),
                 )?;
             }
-            let cfg: ModelConfig = serde_json::from_str(&cfg_json).map_err(|e| e.to_string())?;
             let name = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "model".into());
-            let t = load_chat_template(&a.chat_template, Some(dir))?;
+            // Ergo's chat prompts come from its own encoder, not a template.
+            let t = if ergo {
+                None
+            } else {
+                load_chat_template(&a.chat_template, Some(dir))?
+            };
             (Arc::new(tok), Some(cfg), name, t)
         }
         (None, true) => {

@@ -72,9 +72,10 @@ struct Args {
     /// priority or slru.
     #[arg(long, default_value = "lru", value_parser = clap::builder::PossibleValuesParser::new(sglang_scheduler::EvictionPolicy::NAMES))]
     radix_eviction_policy: String,
-    /// NGRAM (prompt lookup), STANDALONE (a draft model) or EAGLE (an
-    /// EAGLE-1/2 head; token trees with --speculative-eagle-topk > 1). The draft comes from
-    /// --speculative-draft-model-path. EAGLE3 and NEXTN are not ported.
+    /// NGRAM (prompt lookup), STANDALONE (a draft model), EAGLE (an
+    /// EAGLE-1/2 head) or EAGLE3 (an EAGLE3 head); EAGLE heads draft token
+    /// trees with --speculative-eagle-topk > 1. The draft comes from
+    /// --speculative-draft-model-path. NEXTN / MTP is not ported.
     #[arg(long)]
     speculative_algorithm: Option<String>,
     /// The draft model for STANDALONE (a directory like --model-path, with
@@ -396,7 +397,7 @@ fn main() -> Result<(), String> {
                 ..Default::default()
             })
         }
-        Some(s) if s.eq_ignore_ascii_case("eagle") => {
+        Some(s) if s.eq_ignore_ascii_case("eagle") || s.eq_ignore_ascii_case("eagle3") => {
             if a.speculative_draft_model_path.is_none() && !dummy {
                 return Err(
                     "EAGLE speculative decoding needs --speculative-draft-model-path".into(),
@@ -431,10 +432,14 @@ fn main() -> Result<(), String> {
             ))
         }
     };
-    let eagle = a
+    let eagle3 = a
         .speculative_algorithm
         .as_deref()
-        .is_some_and(|s| s.eq_ignore_ascii_case("eagle"));
+        .is_some_and(|s| s.eq_ignore_ascii_case("eagle3"));
+    let eagle = eagle3
+        || a.speculative_algorithm
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("eagle"));
     let standalone = eagle
         || a.speculative_algorithm
             .as_deref()
@@ -665,12 +670,31 @@ fn main() -> Result<(), String> {
             let draft = if standalone {
                 let d = match (&draft_path, dummy, eagle) {
                     (Some(dir), false, false) => Llama::from_dir(dir, &dev),
-                    (Some(dir), false, true) => Llama::eagle_from_dir(dir, &model),
+                    (Some(dir), false, true) => Llama::eagle_from_dir(dir, &model).and_then(|d| {
+                        if d.is_eagle3() != eagle3 {
+                            Err(sglang_model::candle_error(format!(
+                                "--speculative-algorithm {} does not match the head at {} (an EAGLE{} head)",
+                                if eagle3 { "EAGLE3" } else { "EAGLE" },
+                                dir.display(),
+                                if d.is_eagle3() { "3" } else { "" }
+                            )))
+                        } else {
+                            Ok(d)
+                        }
+                    }),
                     (_, _, false) => Llama::random(model.config(), 1, &dev),
                     (_, _, true) => {
                         let mut c = model.config().clone();
                         let arch = c.architectures.first().cloned().unwrap_or_default();
-                        c.architectures = vec![format!("{arch}Eagle")];
+                        c.architectures = vec![format!("{arch}Eagle{}", if eagle3 { "3" } else { "" })];
+                        if eagle3 {
+                            // Layers the dummy target has: the first, the
+                            // middle and the one before the last.
+                            let l = c.num_hidden_layers.saturating_sub(2);
+                            c.eagle3.eagle_config = Some(serde_json::json!({
+                                "eagle_aux_hidden_state_layer_ids": [0, l / 2, l]
+                            }));
+                        }
                         c.num_hidden_layers = 1;
                         Llama::random_eagle(&c, 1, &model)
                     }

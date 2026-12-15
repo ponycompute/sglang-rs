@@ -261,6 +261,31 @@ pub struct Llama {
     /// norm and the output has no final norm (SGLang:
     /// `LlamaForCausalLMEagle`).
     eagle_fc: Option<Linear>,
+    /// An EAGLE3 head's extra parts (with `eagle_fc` as its `fc`).
+    eagle3: Option<Eagle3>,
+    /// Target layers whose input (the residual stream) the hidden states
+    /// handed to an EAGLE3 head are made of, in order.
+    capture: Vec<usize>,
+}
+
+/// What an EAGLE3 head (`LlamaForCausalLMEagle3`) adds to the decoder:
+/// its `fc` reads `n_aux` target states of `in_width` each (optionally
+/// normed first), its one layer attends over `cat(input_layernorm(embed),
+/// hidden_norm(hidden))` (twice the hidden size) with `hidden` as the
+/// residual, and its logits are over its own vocabulary.
+struct Eagle3 {
+    n_aux: usize,
+    in_width: usize,
+    /// `norm_before_fc`: an RMSNorm over all `n_aux * in_width` values.
+    input_norm: Option<Tensor>,
+    /// `fc_norm`: an RMSNorm per target state.
+    fc_norms: Option<Vec<Tensor>>,
+    hidden_norm: Tensor,
+    /// The next step reads the normed output, not the residual.
+    norm_output: bool,
+    /// Target token id of each draft token id (`d + d2t[d]`); `None` when
+    /// the head predicts over the target's vocabulary.
+    to_target: Option<Vec<u32>>,
 }
 
 /// Per-row outputs and per-row hidden states, each flattened.
@@ -730,6 +755,8 @@ impl Llama {
             deterministic: false,
             adapters: Vec::new(),
             eagle_fc: None,
+            eagle3: None,
+            capture: Vec::new(),
         })
     }
 
@@ -742,6 +769,9 @@ impl Llama {
         cfg: &ModelConfig,
         target: &Llama,
     ) -> Result<Self> {
+        if cfg.is_eagle3() {
+            return Self::eagle3_from_tensors(tensors, cfg, target);
+        }
         let h = cfg.hidden_size;
         if h != target.cfg.hidden_size || cfg.vocab_size != target.cfg.vocab_size {
             return Err(candle_core::Error::Msg(format!(
@@ -794,7 +824,7 @@ impl Llama {
             .map_err(|e| candle_core::Error::Msg(format!("config.json: {e}")))?;
         if !cfg.is_eagle() {
             return Err(candle_core::Error::Msg(format!(
-                "not an EAGLE head: {:?} (EAGLE3 heads are not ported)",
+                "not an EAGLE or EAGLE3 head: {:?}",
                 cfg.architectures
             )));
         }
@@ -811,7 +841,11 @@ impl Llama {
     /// A randomly initialised EAGLE head with `cfg`'s layer shapes, for
     /// tests.
     pub fn random_eagle(cfg: &ModelConfig, seed: u64, target: &Llama) -> Result<Self> {
-        let w = Self::random_eagle_weights(cfg, seed, &target.device)?;
+        let w = if cfg.is_eagle3() {
+            Self::random_eagle3_weights(cfg, seed, &target.cfg, &target.device)?
+        } else {
+            Self::random_eagle_weights(cfg, seed, &target.device)?
+        };
         Self::eagle_from_tensors(w, cfg, target)
     }
 
@@ -847,6 +881,299 @@ impl Llama {
     /// Whether this is an EAGLE draft head.
     pub fn is_eagle(&self) -> bool {
         self.eagle_fc.is_some()
+    }
+
+    /// Whether this is an EAGLE3 draft head.
+    pub fn is_eagle3(&self) -> bool {
+        self.eagle3.is_some()
+    }
+
+    /// Floats per position of the target hidden states a draft head reads
+    /// first: the target's final hidden state (EAGLE), or its captured
+    /// layer inputs side by side (EAGLE3).
+    pub fn eagle_input_width(&self) -> usize {
+        match &self.eagle3 {
+            Some(e) => e.n_aux * e.in_width,
+            None => self.cfg.hidden_size,
+        }
+    }
+
+    /// The target token an EAGLE3 head's logit index stands for.
+    pub fn draft_token(&self, i: u32) -> u32 {
+        match self.eagle3.as_ref().and_then(|e| e.to_target.as_ref()) {
+            Some(m) => m[i as usize],
+            None => i,
+        }
+    }
+
+    /// Makes `forward_with_hidden` hand back, per position, the residual
+    /// stream entering each of `layers` side by side instead of the final
+    /// hidden state (what an EAGLE3 head reads). Empty: the final state.
+    pub fn set_aux_capture(&mut self, layers: Vec<usize>) -> Result<()> {
+        if let Some(&l) = layers.iter().find(|&&l| l >= self.layers.len()) {
+            return Err(candle_core::Error::Msg(format!(
+                "cannot capture layer {l} of {}",
+                self.layers.len()
+            )));
+        }
+        self.capture = layers;
+        Ok(())
+    }
+
+    /// Loads an EAGLE3 head from its checkpoint tensors (SGLang's
+    /// `LlamaForCausalLMEagle3.load_weights`: legacy `midlayer.*` and
+    /// `aux_norm_*` names, `d2t` as draft-to-target offsets, `t2d`
+    /// ignored). The embedding is the target's; the LM head is the
+    /// checkpoint's (its own vocabulary) or, without one, the target's.
+    pub fn eagle3_from_tensors(
+        tensors: HashMap<String, Tensor>,
+        cfg: &ModelConfig,
+        target: &Llama,
+    ) -> Result<Self> {
+        let h = cfg.hidden_size;
+        let in_width = cfg.eagle3.target_hidden_size.unwrap_or(h);
+        if in_width != target.cfg.hidden_size || cfg.vocab_size != target.cfg.vocab_size {
+            return Err(candle_core::Error::Msg(format!(
+                "the EAGLE3 head (target hidden {in_width}, vocab {}) does not match the target (hidden {}, vocab {})",
+                cfg.vocab_size, target.cfg.hidden_size, target.cfg.vocab_size
+            )));
+        }
+        if h != in_width {
+            return Err(candle_core::Error::Msg(format!(
+                "an EAGLE3 head of hidden size {h} over a target of {in_width} is not ported"
+            )));
+        }
+        if cfg.num_hidden_layers != 1 {
+            return Err(candle_core::Error::Msg(format!(
+                "EAGLE3 heads have one layer, not {}",
+                cfg.num_hidden_layers
+            )));
+        }
+        let device = target.device.clone();
+        let mut w = HashMap::new();
+        for (name, t) in tensors {
+            let mut name = name.strip_prefix("model.").unwrap_or(&name).to_string();
+            for (old, new) in [
+                ("midlayer", "layers.0"),
+                ("aux_norm_low", "fc_norm.0"),
+                ("aux_norm_mid", "fc_norm.1"),
+                ("aux_norm_high", "fc_norm.2"),
+            ] {
+                if name.contains(old) {
+                    name = name.replace(old, new);
+                }
+            }
+            if name.contains("t2d") || name.starts_with("embed_tokens") {
+                continue;
+            }
+            w.insert(name, t.to_device(&device)?);
+        }
+        let take = |w: &mut HashMap<String, Tensor>, name: &str| {
+            w.remove(name)
+                .ok_or_else(|| candle_core::Error::Msg(format!("EAGLE3 checkpoint has no {name}")))
+        };
+        let n_aux = cfg.eagle3_num_aux();
+        let fc_w = take(&mut w, "fc.weight")?;
+        if fc_w.dims() != [h, n_aux * in_width] {
+            return Err(candle_core::Error::Msg(format!(
+                "EAGLE3 fc.weight is {:?}, expected [{h}, {}]",
+                fc_w.dims(),
+                n_aux * in_width
+            )));
+        }
+        let fc_b = w.remove("fc.bias");
+        let to_target = match w.remove("d2t") {
+            Some(d) => {
+                let d = d.to_dtype(DType::I64)?.to_vec1::<i64>()?;
+                Some(
+                    d.iter()
+                        .enumerate()
+                        .map(|(i, &o)| {
+                            let t = i as i64 + o;
+                            if t < 0 || t as usize >= cfg.vocab_size {
+                                Err(candle_core::Error::Msg(format!(
+                                    "d2t maps draft token {i} to {t}, outside the vocabulary"
+                                )))
+                            } else {
+                                Ok(t as u32)
+                            }
+                        })
+                        .collect::<Result<Vec<u32>>>()?,
+                )
+            }
+            None => None,
+        };
+        let hidden_norm = take(&mut w, "layers.0.hidden_norm.weight")?;
+        let input_norm = if cfg.eagle3_norm_before_fc() {
+            Some(take(&mut w, "input_norm.weight")?)
+        } else {
+            None
+        };
+        let fc_norms = if cfg
+            .eagle3
+            .fc_norm
+            .or(cfg.eagle3.use_aux_norm)
+            .unwrap_or(false)
+        {
+            Some(
+                (0..n_aux)
+                    .map(|i| take(&mut w, &format!("fc_norm.{i}.weight")))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        } else {
+            None
+        };
+        // The first layer's q, k and v read twice the hidden size; load the
+        // layer with stand-ins and put them in after.
+        let mut qkv = Vec::new();
+        for p in ["q_proj", "k_proj", "v_proj"] {
+            let name = format!("layers.0.self_attn.{p}.weight");
+            let t = take(&mut w, &name)?;
+            if t.dim(1)? != 2 * h {
+                return Err(candle_core::Error::Msg(format!(
+                    "EAGLE3 {name} reads {} values, expected {}",
+                    t.dim(1)?,
+                    2 * h
+                )));
+            }
+            w.insert(name, Tensor::zeros((t.dim(0)?, h), DType::F32, &device)?);
+            qkv.push(t);
+        }
+        let draft_vocab = match w.remove("lm_head.weight") {
+            Some(head) => {
+                if to_target
+                    .as_ref()
+                    .is_some_and(|m| m.len() != head.dim(0).unwrap_or(0))
+                {
+                    return Err(candle_core::Error::Msg(
+                        "EAGLE3 d2t and lm_head differ in size".into(),
+                    ));
+                }
+                Some(head)
+            }
+            None => None,
+        };
+        let Some(target_head) = &target.lm_head else {
+            return Err(candle_core::Error::Msg(
+                "the target has no LM head to share".into(),
+            ));
+        };
+        let mut vw: HashMap<String, Tensor> = w
+            .into_iter()
+            .map(|(k, t)| (format!("model.{k}"), t))
+            .collect();
+        vw.insert(
+            "model.embed_tokens.weight".into(),
+            target.embed.embeddings().clone(),
+        );
+        vw.insert("lm_head.weight".into(), target_head.weight().clone());
+        let mut c = cfg.clone();
+        c.architectures = vec![base_architecture_of(cfg)];
+        c.tie_word_embeddings = false;
+        let mut m = Self::load(VarBuilder::from_tensors(vw, DType::F32, &device), &c)?;
+        if let Qkv::Mha { q, k, v } = &mut m.layers[0].qkv {
+            let mut it = qkv.into_iter();
+            for l in [q, k, v] {
+                *l = Linear::new(it.next().expect("three projections"), None);
+            }
+        }
+        if let Some(head) = draft_vocab {
+            m.lm_head = Some(Linear::new(head, None));
+        }
+        m.eagle_fc = Some(Linear::new(fc_w, fc_b));
+        m.eagle3 = Some(Eagle3 {
+            n_aux,
+            in_width,
+            input_norm,
+            fc_norms,
+            hidden_norm,
+            norm_output: cfg.eagle3.norm_output.unwrap_or(false),
+            to_target,
+        });
+        Ok(m)
+    }
+
+    /// Weights for a random EAGLE3 head over `target`: `cfg`'s one layer
+    /// (q, k and v reading twice the hidden size), `hidden_norm`, `fc`
+    /// over three target states, a final norm, and, with
+    /// `draft_vocab_size`, an LM head over every other target token and
+    /// its `d2t`.
+    pub fn random_eagle3_weights(
+        cfg: &ModelConfig,
+        seed: u64,
+        target: &ModelConfig,
+        device: &Device,
+    ) -> Result<HashMap<String, Tensor>> {
+        let mut base = cfg.clone();
+        base.architectures = vec![base_architecture_of(cfg)];
+        let src = Self::random_weights(&base, seed, device)?;
+        let h = cfg.hidden_size;
+        let n_aux = cfg.eagle3_num_aux();
+        let in_w = cfg.eagle3.target_hidden_size.unwrap_or(target.hidden_size);
+        let mut rng = seed ^ 0x00ea_61e3;
+        let mut rand = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    rng = rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((rng >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0 * scale
+                })
+                .collect()
+        };
+        let mut w = HashMap::new();
+        for (name, t) in src {
+            let name = name.strip_prefix("model.").unwrap_or(&name).to_string();
+            if name.starts_with("embed_tokens") || name.starts_with("lm_head") {
+                continue;
+            }
+            w.insert(name, t);
+        }
+        let s = (1.0 / (2 * h) as f32).sqrt();
+        for p in ["q_proj", "k_proj", "v_proj"] {
+            let name = format!("layers.0.self_attn.{p}.weight");
+            let out = w[&name].dim(0)?;
+            w.insert(
+                name,
+                Tensor::from_vec(rand(out * 2 * h, s), (out, 2 * h), device)?,
+            );
+        }
+        let norm = |rand: &mut dyn FnMut(usize, f32) -> Vec<f32>, n: usize| -> Result<Tensor> {
+            let v: Vec<f32> = rand(n, 0.2).into_iter().map(|x| 1.0 + x).collect();
+            Tensor::from_vec(v, n, device)
+        };
+        w.insert("layers.0.hidden_norm.weight".into(), norm(&mut rand, h)?);
+        w.insert("norm.weight".into(), norm(&mut rand, h)?);
+        let fs = (1.0 / (n_aux * in_w) as f32).sqrt();
+        w.insert(
+            "fc.weight".into(),
+            Tensor::from_vec(rand(h * n_aux * in_w, fs), (h, n_aux * in_w), device)?,
+        );
+        if cfg.eagle3_norm_before_fc() {
+            w.insert("input_norm.weight".into(), norm(&mut rand, n_aux * in_w)?);
+        }
+        if cfg
+            .eagle3
+            .fc_norm
+            .or(cfg.eagle3.use_aux_norm)
+            .unwrap_or(false)
+        {
+            for i in 0..n_aux {
+                w.insert(format!("fc_norm.{i}.weight"), norm(&mut rand, in_w)?);
+            }
+        }
+        if let Some(dv) = cfg.eagle3.draft_vocab_size {
+            // Draft token i stands for target token 2i (or the last ones).
+            let map: Vec<i64> = (0..dv)
+                .map(|i| (2 * i).min(target.vocab_size - dv + i) as i64 - i as i64)
+                .collect();
+            w.insert("d2t".into(), Tensor::from_vec(map, dv, device)?);
+            w.insert(
+                "lm_head.weight".into(),
+                Tensor::from_vec(rand(dv * h, (1.0 / h as f32).sqrt()), (dv, h), device)?,
+            );
+        }
+        Ok(w)
     }
 
     /// Turns batch-invariant execution on or off.
@@ -1588,7 +1915,8 @@ impl Llama {
         kv: &mut KvPool,
     ) -> Result<RowsAndHidden> {
         let (out, h) = self.forward_core(rows, adapters, kv, None)?;
-        Ok((out, split_rows(rows, h, self.cfg.hidden_size)?))
+        let width = self.cfg.hidden_size * self.capture.len().max(1);
+        Ok((out, split_rows(rows, h, width)?))
     }
 
     /// An EAGLE head's pass: `aux` holds one target (or previous draft)
@@ -1690,7 +2018,49 @@ impl Llama {
         if let Some(s) = cfg.embed_scale() {
             h = (h * s)?;
         }
-        if let Some(fc) = &self.eagle_fc {
+        // An EAGLE3 head's first layer input (`cat(input_layernorm(embed),
+        // hidden_norm(hidden))`); `h` becomes the hidden state, the residual.
+        let mut eagle3_x = None;
+        if let (Some(e3), Some(fc)) = (&self.eagle3, &self.eagle_fc) {
+            let aux = aux.ok_or_else(|| {
+                candle_core::Error::Msg("an EAGLE3 head needs hidden states".into())
+            })?;
+            let wide = e3.n_aux * e3.in_width;
+            let hid = if aux.len() == total * wide {
+                // Target states: optional norms, then `fc`.
+                let mut a = Tensor::from_slice(aux, (total, wide), &self.device)?;
+                if let Some(w) = &e3.input_norm {
+                    a = candle_nn::ops::rms_norm(&a, w, qk_eps)?;
+                }
+                if let Some(ws) = &e3.fc_norms {
+                    let parts = ws
+                        .iter()
+                        .enumerate()
+                        .map(|(i, w)| {
+                            let c = a.narrow(1, i * e3.in_width, e3.in_width)?.contiguous()?;
+                            candle_nn::ops::rms_norm(&c, w, qk_eps)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    a = Tensor::cat(&parts, 1)?;
+                }
+                self.lin(fc, &a)?
+            } else if aux.len() == total * cfg.hidden_size {
+                // The head's own output from the step before.
+                Tensor::from_slice(aux, (total, cfg.hidden_size), &self.device)?
+            } else {
+                return Err(candle_core::Error::Msg(format!(
+                    "EAGLE3 input: {} floats for {total} tokens",
+                    aux.len()
+                )));
+            };
+            let e = match &self.layers[0].input_norm {
+                Some(n) => n.forward(&h, eps)?,
+                None => h.clone(),
+            };
+            let hn = candle_nn::ops::rms_norm(&hid.contiguous()?, &e3.hidden_norm, qk_eps)?;
+            eagle3_x = Some(Tensor::cat(&[&e, &hn], 1)?);
+            h = hid;
+        } else if let Some(fc) = &self.eagle_fc {
             let aux = aux.ok_or_else(|| {
                 candle_core::Error::Msg("an EAGLE head needs hidden states".into())
             })?;
@@ -1703,9 +2073,16 @@ impl Llama {
             let aux = Tensor::from_slice(aux, (total, cfg.hidden_size), &self.device)?;
             h = self.lin(fc, &Tensor::cat(&[&h, &aux], 1)?)?;
         }
+        let mut captured = Vec::with_capacity(self.capture.len());
         for (li, layer) in self.layers.iter().enumerate() {
-            let x = match &layer.input_norm {
-                Some(n) if !(li == 0 && self.eagle_fc.is_some()) => n.forward(&h, eps)?,
+            for &c in &self.capture {
+                if c == li {
+                    captured.push(h.clone());
+                }
+            }
+            let x = match (&layer.input_norm, eagle3_x.take()) {
+                (_, Some(x)) => x,
+                (Some(n), None) if !(li == 0 && self.eagle_fc.is_some()) => n.forward(&h, eps)?,
                 _ => h.clone(),
             };
             let (cos, sin) = match (&local, layer.local_rope) {
@@ -1896,10 +2273,26 @@ impl Llama {
             };
             h = (h + res(y)?)?;
         }
-        let h = if self.eagle_fc.is_some() {
-            h
+        // `h` feeds the LM head; `out_h` is what goes back to the caller
+        // (a draft head's next input, or a target's states for its head).
+        let (h, out_h) = match &self.eagle3 {
+            // SGLang: logits from `norm(h)`, the residual `h` for the next
+            // step (or the normed output with `norm_output`).
+            Some(e3) => {
+                let n = self.norm.forward(&h, eps)?;
+                let out = if e3.norm_output { n.clone() } else { h };
+                (n, out)
+            }
+            None if self.eagle_fc.is_some() => (h.clone(), h),
+            None => {
+                let n = self.norm.forward(&h, eps)?;
+                (n.clone(), n)
+            }
+        };
+        let out_h = if captured.is_empty() {
+            out_h
         } else {
-            self.norm.forward(&h, eps)?
+            Tensor::cat(&captured, 1)?
         };
 
         let mut out = Vec::with_capacity(rows.len());
@@ -1944,7 +2337,7 @@ impl Llama {
             });
             off += n;
         }
-        Ok((out, Some(h)))
+        Ok((out, Some(out_h)))
     }
 }
 

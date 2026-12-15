@@ -857,3 +857,144 @@ fn quantized_checkpoints_are_refused() {
     .to_string();
     assert!(err.contains("MXFP4"), "{err}");
 }
+
+/// EAGLE3 cases: (name, target config, head config). The first has its
+/// own 24-token vocabulary (`d2t`) and the default capture layers; the
+/// second names its layers and norms the target states before `fc`, and
+/// predicts over the target's vocabulary.
+fn eagle3_cases() -> Vec<(&'static str, Value, Value)> {
+    let target = json!({
+        "architectures": ["LlamaForCausalLM"], "vocab_size": 64, "hidden_size": 32,
+        "intermediate_size": 48, "num_hidden_layers": 8, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+        "max_position_embeddings": 64, "tie_word_embeddings": false
+    });
+    let head = |extra: Value| {
+        let mut h = json!({
+            "architectures": ["LlamaForCausalLMEagle3"], "vocab_size": 64, "hidden_size": 32,
+            "intermediate_size": 40, "num_hidden_layers": 1, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+            "max_position_embeddings": 64, "tie_word_embeddings": false
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            h[k] = v.clone();
+        }
+        h
+    };
+    vec![
+        (
+            "eagle3_d2t",
+            target.clone(),
+            head(json!({"draft_vocab_size": 24})),
+        ),
+        (
+            "eagle3_norms",
+            target,
+            head(json!({
+                "eagle_config": {"eagle_aux_hidden_state_layer_ids": [0, 3, 6]},
+                "norm_before_fc": true, "fc_norm": true
+            })),
+        ),
+    ]
+}
+
+fn eagle3_models(t: &Value, e: &Value) -> (Llama, Llama, ModelConfig) {
+    let tc: ModelConfig = serde_json::from_value(t.clone()).unwrap();
+    let ec: ModelConfig = serde_json::from_value(e.clone()).unwrap();
+    let mut target = Llama::random(&tc, SEED, &crate::test_device()).unwrap();
+    let head = Llama::random_eagle(&ec, SEED + 2, &target).unwrap();
+    target
+        .set_aux_capture(ec.eagle3_capture_layers(tc.num_hidden_layers))
+        .unwrap();
+    (target, head, ec)
+}
+
+#[test]
+#[ignore]
+fn dump_reference_eagle3() {
+    let dir = std::path::PathBuf::from(std::env::var("SGLANG_RS_REF_DIR").unwrap());
+    for (name, t, e) in eagle3_cases() {
+        let tc: ModelConfig = serde_json::from_value(t.clone()).unwrap();
+        let ec: ModelConfig = serde_json::from_value(e.clone()).unwrap();
+        let tw = Llama::random_weights(&tc, SEED, &crate::test_device()).unwrap();
+        let hw = Llama::random_eagle3_weights(&ec, SEED + 2, &tc, &crate::test_device()).unwrap();
+        let d = dir.join(name);
+        for (sub, cfg, w) in [("target", &t, &tw), ("head", &e, &hw)] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+            std::fs::write(d.join(sub).join("config.json"), cfg.to_string()).unwrap();
+            candle_core::safetensors::save(w, d.join(sub).join("model.safetensors")).unwrap();
+        }
+        std::fs::write(d.join("tokens.json"), json!(TOKENS).to_string()).unwrap();
+    }
+}
+
+/// An EAGLE3 head and its target against `tools/reference/eagle3_forward.py`
+/// (transformers for the target's hidden states, SGLang's
+/// `llama_eagle3.py` written out in torch for the head): the captured
+/// target states, the head's logits (its own vocabulary) and output
+/// states over a prompt, and one more step from its own output.
+#[test]
+fn eagle3_head_matches_the_reference_forward() {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    for (name, t, e) in eagle3_cases() {
+        let fixture: Value =
+            serde_json::from_slice(&std::fs::read(data.join(format!("{name}.json"))).unwrap())
+                .unwrap();
+        let flat = |k: &str| -> Vec<f32> {
+            fixture[k]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|r| {
+                    r.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_f64().unwrap() as f32)
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let (target, head, ec) = eagle3_models(&t, &e);
+        assert!(head.is_eagle3());
+        let n = TOKENS.len();
+        let slots: Vec<usize> = (0..n + 1).collect();
+        fn row<'a>(toks: &'a [u32], start: usize, kv: &'a [usize]) -> RowInput<'a> {
+            RowInput {
+                tokens: toks,
+                start,
+                kv_indices: &kv[..start + toks.len()],
+                logits: Logits::All,
+                tree: None,
+            }
+        }
+        let mut tkv = target.new_kv_pool(64);
+        let (_, aux) = target
+            .forward_with_hidden(&[row(&TOKENS, 0, &slots)], &[], &mut tkv)
+            .unwrap();
+        let d = max_diff(&aux[0], &flat("aux"));
+        assert!(d < 1e-4, "{name}: captured target states differ by {d}");
+
+        let mut kv = head.new_kv_pool(64);
+        let (l, hid) = head
+            .forward_eagle(&[row(&TOKENS, 0, &slots)], &aux[0], &mut kv)
+            .unwrap();
+        let d = max_diff(&l[0], &flat("logits"));
+        assert!(d < 1e-4, "{name}: head logits differ by {d}");
+        let d = max_diff(&hid[0], &flat("hidden"));
+        assert!(d < 1e-4, "{name}: head hidden states differ by {d}");
+        // A step on the head's own last output state.
+        let w = ec.hidden_size;
+        let next = [7u32];
+        let (l2, _) = head
+            .forward_eagle(&[row(&next, n, &slots)], &hid[0][(n - 1) * w..], &mut kv)
+            .unwrap();
+        let d = max_diff(&l2[0], &flat("step_logits"));
+        assert!(d < 1e-4, "{name}: second-step logits differ by {d}");
+        // Draft logit indices map to target tokens through d2t.
+        let map: Vec<u32> = (0..l[0].len() / n)
+            .map(|i| head.draft_token(i as u32))
+            .collect();
+        let want: Vec<u32> = serde_json::from_value(fixture["to_target"].clone()).unwrap();
+        assert_eq!(map, want, "{name}");
+    }
+}

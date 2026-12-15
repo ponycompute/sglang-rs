@@ -1203,6 +1203,56 @@ fn eagle_tree_drafts_give_the_same_greedy_tokens() {
 }
 
 #[test]
+fn eagle3_drafts_give_the_same_greedy_tokens() {
+    // A 6-layer, 6-token target; EAGLE3 heads over its whole vocabulary
+    // or over 3 of its tokens (`d2t`), drafting chains and trees.
+    let tok = Arc::new(test_tokenizer());
+    let mut mcfg = ModelConfig::tiny(6);
+    mcfg.num_hidden_layers = 6;
+    let engine = |spec: Option<(usize, usize, usize, Option<usize>)>| {
+        let dev = sglang_model::test_device();
+        let model = Llama::random(&mcfg, 11, &dev).unwrap();
+        let mut c = EngineConfig::new(512);
+        c.scheduler.new_token_ratio = None;
+        c.scheduler.chunked_prefill_size = Some(4);
+        let Some((topk, steps, nodes, draft_vocab)) = spec else {
+            return Engine::new(model, tok.clone(), c).unwrap();
+        };
+        let mut ecfg = mcfg.clone();
+        ecfg.architectures = vec!["LlamaForCausalLMEagle3".into()];
+        ecfg.num_hidden_layers = 1;
+        ecfg.eagle3.draft_vocab_size = draft_vocab;
+        let head = Llama::random_eagle(&ecfg, 4, &model).unwrap();
+        assert!(head.is_eagle3());
+        c.speculative = Some(NgramConfig {
+            num_draft_tokens: nodes,
+            eagle_topk: topk,
+            eagle_steps: steps,
+            ..Default::default()
+        });
+        Engine::with_draft_model(model, Some(head), tok.clone(), c).unwrap()
+    };
+    let plain = engine(None)
+        .generate(small_vocab_prompts(&greedy(20)))
+        .unwrap();
+    for spec in [
+        (1, 3, 3, None),
+        (3, 3, 7, None),
+        (1, 2, 2, Some(3)),
+        (2, 3, 5, Some(3)),
+    ] {
+        let mut e = engine(Some(spec));
+        let got = e.generate(small_vocab_prompts(&greedy(20))).unwrap();
+        assert_eq!(ids(&plain), ids(&got), "{spec:?}");
+        let s = e.stats();
+        assert!(
+            s.spec_accepted > 0 && s.spec_accepted <= s.spec_drafts,
+            "{spec:?} {s:?}"
+        );
+    }
+}
+
+#[test]
 fn eagle_tree_drafts_keep_seeded_sampling_valid() {
     let params = SamplingParams {
         temperature: 0.8,

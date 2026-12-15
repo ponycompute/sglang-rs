@@ -44,24 +44,39 @@ pub(crate) struct EagleDraft {
     kv: KvPool,
     free: Vec<usize>,
     seqs: HashMap<u64, EagleSeq>,
+    /// Floats per position of the recorded target states (the head's
+    /// `eagle_input_width`).
     width: usize,
+    /// Floats per position of the head's own output hidden states.
+    out_width: usize,
 }
 
 impl EagleDraft {
     pub fn new(model: Llama, capacity: usize) -> Self {
         let kv = model.new_kv_pool(capacity);
-        let width = model.config().hidden_size;
+        let width = model.eagle_input_width();
+        let out_width = model.config().hidden_size;
         EagleDraft {
             model,
             kv,
             free: (0..capacity).rev().collect(),
             seqs: HashMap::new(),
             width,
+            out_width,
         }
     }
 
     pub fn set_deterministic(&mut self, on: bool) {
         self.model.set_deterministic(on);
+    }
+
+    /// The head's `k` likeliest tokens as target token ids (an EAGLE3
+    /// head's logits are over its own vocabulary).
+    fn top_k_tokens(&self, logits: &[f32], k: usize) -> Vec<(f32, u32)> {
+        top_k(&softmax(logits), k)
+            .into_iter()
+            .map(|(p, t)| (p, self.model.draft_token(t)))
+            .collect()
     }
 
     pub fn free(&mut self, rid: u64) {
@@ -88,7 +103,7 @@ impl EagleDraft {
     /// Up to `n` greedy drafts after each `history`, batched across
     /// requests. A request that cannot get draft slots gets no drafts.
     pub fn propose(&mut self, reqs: &[(u64, &[u32], usize)]) -> Result<Vec<Vec<u32>>, String> {
-        let w = self.width;
+        let (w, ow) = (self.width, self.out_width);
         let mut out = vec![Vec::new(); reqs.len()];
         // (index, start position, tokens to feed, their hidden inputs)
         let mut active: Vec<(usize, usize, Vec<u32>, Vec<f32>)> = Vec::new();
@@ -146,10 +161,10 @@ impl EagleDraft {
                 .map_err(|e| format!("EAGLE head: {e}"))?;
             let mut next = Vec::with_capacity(active.len());
             for (((i, start, toks, _), l), h) in active.into_iter().zip(logits).zip(hidden) {
-                let t = argmax(&l);
+                let t = self.model.draft_token(argmax(&l));
                 out[i].push(t);
                 if round + 1 < reqs[i].2 {
-                    next.push((i, start + toks.len(), vec![t], h[h.len() - w..].to_vec()));
+                    next.push((i, start + toks.len(), vec![t], h[h.len() - ow..].to_vec()));
                 }
             }
             active = next;
@@ -251,7 +266,7 @@ impl EagleDraft {
         topk: usize,
         steps: usize,
     ) -> Result<Vec<DraftTree>, String> {
-        let w = self.width;
+        let (w, ow) = (self.width, self.out_width);
         let mut out: Vec<DraftTree> = vec![(Vec::new(), Vec::new()); reqs.len()];
         // Feed each request's unseen real positions, as in `propose`.
         let mut first: Vec<(usize, usize, Vec<u32>, Vec<f32>)> = Vec::new();
@@ -312,12 +327,12 @@ impl EagleDraft {
         // The growing branches of every request, request by request.
         let mut feeds = Vec::new();
         for (((i, _, _, _), l), h) in first.iter().zip(logits).zip(hidden) {
-            let top = top_k(&softmax(&l), topk);
+            let top = self.top_k_tokens(&l, topk);
             growth[*i].first(&top);
             for _ in &top {
                 feeds.push(Feed {
                     req: *i,
-                    hidden: h[h.len() - w..].to_vec(),
+                    hidden: h[h.len() - ow..].to_vec(),
                     chain: Vec::new(),
                 });
             }
@@ -366,8 +381,8 @@ impl EagleDraft {
             let mut tops: Vec<Vec<Vec<(f32, u32)>>> = vec![Vec::new(); reqs.len()];
             let mut outs: Vec<Vec<f32>> = Vec::with_capacity(feeds.len());
             for ((f, l), h) in feeds.iter().zip(logits).zip(hidden) {
-                tops[f.req].push(top_k(&softmax(&l), topk));
-                outs.push(h[h.len() - w..].to_vec());
+                tops[f.req].push(self.top_k_tokens(&l, topk));
+                outs.push(h[h.len() - ow..].to_vec());
             }
             // Feeds are grouped by request: `base` is a request's first.
             let mut next = Vec::with_capacity(feeds.len());

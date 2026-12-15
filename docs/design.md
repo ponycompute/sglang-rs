@@ -650,8 +650,23 @@ as linear drafts), then moves the accepted tokens' KV rows to the slots
 the scheduler expects them in (`KvPool::move_rows`,
 `move_accept_tokens_to_target_kvcache`) and records their hidden states
 for the head. Tree verification is not batch-invariant and is refused
-with deterministic inference. EAGLE3's auxiliary hidden states and the
-hot-token vocabulary map are not ported. Checked against
+with deterministic inference.
+
+EAGLE3 heads (`*ForCausalLMEagle3`, SGLang's `llama_eagle3.py`) read
+other target states: the engine calls `Llama::set_aux_capture` on the
+target with the head's capture layers, and the target's
+`forward_with_hidden` then returns, per position, the residual stream
+entering each of those layers side by side (SGLang captures the input of
+layer `id + 1` for each `eagle_aux_hidden_state_layer_ids` entry). The
+head's `forward_eagle` takes either such rows (first step: optional
+norms, then `fc`) or rows of its own output width (later steps), runs
+its one layer on `cat(input_layernorm(embed), hidden_norm(hidden))` with
+`hidden` as the residual, takes logits from `norm` of the result and
+hands back the un-normed residual. Its LM head covers its own vocabulary;
+`draft_token` maps an index to the target token (`d + d2t[d]`), and the
+draft code maps every proposed token before feeding or verifying it.
+EagleDraft keeps two widths: the recorded target states and the head's
+output. Checked against
 an independent NumPy forward of the head (`tools/reference/hf_forward.py`)
 and, end to end, for unchanged greedy tokens with chunked prefill and a
 cached prefix; tree drafts also for unchanged greedy tokens over a

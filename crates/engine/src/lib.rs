@@ -515,6 +515,14 @@ impl Engine {
                         "token-tree drafts are not batch-invariant: use eagle topk 1 with deterministic inference".into(),
                     ));
                 }
+                if d.is_eagle3() {
+                    // The head reads the target's residual stream at a few
+                    // layers, not its final hidden state.
+                    let layers = d.config().eagle3_capture_layers(mcfg.num_hidden_layers);
+                    model
+                        .set_aux_capture(layers)
+                        .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
+                }
                 if d.is_eagle() {
                     let mut e = eagle::EagleDraft::new(d, kv_capacity);
                     e.set_deterministic(cfg.deterministic_inference);

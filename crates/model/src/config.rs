@@ -1,5 +1,34 @@
 use serde::Deserialize;
 
+/// The `config.json` keys of an EAGLE3 head that SGLang's
+/// `llama_eagle3.py` reads.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub struct Eagle3Config {
+    /// The head's own (smaller) vocabulary; `d2t` maps it to the target's.
+    #[serde(default)]
+    pub draft_vocab_size: Option<usize>,
+    /// The target's hidden size, when it differs from the head's.
+    #[serde(default)]
+    pub target_hidden_size: Option<usize>,
+    /// How many target layers feed the head (3 by default).
+    #[serde(default)]
+    pub num_aux_hidden_states: Option<usize>,
+    /// `eagle_aux_hidden_state_layer_ids` and `norm_before_fc`.
+    #[serde(default)]
+    pub eagle_config: Option<serde_json::Value>,
+    /// An RMSNorm over the concatenated target states before `fc`.
+    #[serde(default)]
+    pub norm_before_fc: Option<bool>,
+    /// An RMSNorm per target state before `fc` (`use_aux_norm` too).
+    #[serde(default)]
+    pub fc_norm: Option<bool>,
+    #[serde(default)]
+    pub use_aux_norm: Option<bool>,
+    /// The next step reads the normed output instead of the residual.
+    #[serde(default)]
+    pub norm_output: Option<bool>,
+}
+
 /// The parts of a Hugging Face `config.json` the decoder runner reads.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ModelConfig {
@@ -104,6 +133,10 @@ pub struct ModelConfig {
     #[serde(default)]
     pub final_logit_softcapping: Option<f64>,
 
+    /// An EAGLE3 head's settings (`LlamaForCausalLMEagle3`).
+    #[serde(flatten)]
+    pub eagle3: Eagle3Config,
+
     /// Mixture of experts: `num_local_experts` (Mixtral, gpt-oss),
     /// `num_experts` (Qwen MoE) or `n_routed_experts` (DeepSeek).
     #[serde(default, alias = "num_local_experts", alias = "n_routed_experts")]
@@ -198,6 +231,7 @@ pub fn base_architecture(arch: &str) -> String {
     for suffix in [
         "ForSequenceClassification",
         "ForRewardModel",
+        "ForCausalLMEagle3",
         "ForCausalLMEagle",
     ] {
         if let Some(stem) = arch.strip_suffix(suffix) {
@@ -248,6 +282,7 @@ impl Default for ModelConfig {
             query_pre_attn_scalar: None,
             attn_logit_softcapping: None,
             final_logit_softcapping: None,
+            eagle3: Eagle3Config::default(),
             num_experts: None,
             num_experts_per_tok: None,
             moe_intermediate_size: None,
@@ -884,9 +919,56 @@ impl ModelConfig {
     /// more decoder layers over `fc(cat(embedding, target hidden))`.
     pub fn is_eagle(&self) -> bool {
         self.architectures.iter().any(|a| {
-            a.ends_with("ForCausalLMEagle")
+            (a.ends_with("ForCausalLMEagle") || a.ends_with("ForCausalLMEagle3"))
                 && SUPPORTED_ARCHITECTURES.contains(&base_architecture(a).as_str())
         })
+    }
+
+    /// An EAGLE3 head (`*ForCausalLMEagle3`).
+    pub fn is_eagle3(&self) -> bool {
+        self.is_eagle()
+            && self
+                .architectures
+                .iter()
+                .any(|a| a.ends_with("ForCausalLMEagle3"))
+    }
+
+    /// How many target hidden states an EAGLE3 head reads.
+    pub fn eagle3_num_aux(&self) -> usize {
+        let ids = self.eagle3_layer_ids().map(|v| v.len());
+        self.eagle3.num_aux_hidden_states.or(ids).unwrap_or(3)
+    }
+
+    fn eagle3_layer_ids(&self) -> Option<Vec<usize>> {
+        let ids = self
+            .eagle3
+            .eagle_config
+            .as_ref()?
+            .get("eagle_aux_hidden_state_layer_ids")?;
+        serde_json::from_value(ids.clone()).ok()
+    }
+
+    /// The target layers whose input an EAGLE3 head reads, for a target of
+    /// `target_layers` layers: `eagle_aux_hidden_state_layer_ids` plus one
+    /// (SGLang captures the input of the next layer, the residual stream
+    /// after the named one), or `[2, L / 2, L - 3]`
+    /// (`set_eagle3_layers_to_capture`).
+    pub fn eagle3_capture_layers(&self, target_layers: usize) -> Vec<usize> {
+        match self.eagle3_layer_ids() {
+            Some(ids) => ids.into_iter().map(|i| i + 1).collect(),
+            None => vec![2, target_layers / 2, target_layers.saturating_sub(3)],
+        }
+    }
+
+    /// `norm_before_fc`, from `eagle_config` or the top level.
+    pub fn eagle3_norm_before_fc(&self) -> bool {
+        let nested = self
+            .eagle3
+            .eagle_config
+            .as_ref()
+            .and_then(|c| c.get("norm_before_fc"))
+            .and_then(|v| v.as_bool());
+        nested.or(self.eagle3.norm_before_fc).unwrap_or(false)
     }
 
     /// Floats per token per layer for K.

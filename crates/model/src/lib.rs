@@ -28,6 +28,11 @@ pub use lora::{write_random_adapter, LoraAdapter, LoraModule, LORA_TARGET_MODULE
 
 pub use candle_core::{DType, Device, Tensor};
 
+/// A model error carrying `msg`.
+pub fn candle_error(msg: String) -> candle_core::Error {
+    candle_core::Error::Msg(msg)
+}
+
 /// The device the test suites run models on: `SGLANG_RS_TEST_DEVICE=metal`
 /// (a build with `--features metal`) or `cuda`; the CPU otherwise. Lets
 /// the same tests check the GPU backends against the CPU fixtures.

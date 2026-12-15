@@ -425,3 +425,66 @@ fn kv_rows_move_within_a_pool() {
         (vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0])
     );
 }
+
+/// Metal's fused SDPA kernels give the plain attention's logits: prefill
+/// (causal, then with a sliding window), decode steps (vector kernel),
+/// soft-capping, and a tree row of more than 8 tokens. Runs on a Metal
+/// device only (`SGLANG_RS_TEST_DEVICE=metal`).
+#[test]
+fn fused_metal_attention_matches_plain_attention() {
+    let dev = crate::test_device();
+    if !dev.is_metal() {
+        return;
+    }
+    let mut base = ModelConfig::tiny(300);
+    base.hidden_size = 256; // head_dim 64
+    let mut window = base.clone();
+    window.architectures = vec!["MistralForCausalLM".into()];
+    window.sliding_window = Some(5);
+    let mut capped = base.clone();
+    capped.attn_logit_softcapping = Some(20.0);
+    for (name, cfg) in [("causal", base), ("window", window), ("softcap", capped)] {
+        let fused = Llama::random(&cfg, 9, &dev).unwrap();
+        assert!(fused.fused_attention());
+        let mut plain = Llama::random(&cfg, 9, &dev).unwrap();
+        plain.set_fused_attention(false);
+        let v = cfg.vocab_size;
+        let run = |m: &Llama| -> Vec<f32> {
+            let mut kv = m.new_kv_pool(64);
+            let t = tokens(20);
+            let slots: Vec<usize> = (0..40).collect();
+            let row = |toks, start, logits, tree| RowInput {
+                tokens: toks,
+                start,
+                kv_indices: &slots[..start + toks.len()],
+                logits,
+                tree,
+            };
+            let mut out = m
+                .forward(&[row(&t[..12], 0, Logits::All, None)], &mut kv)
+                .unwrap()
+                .remove(0);
+            for i in 12..16 {
+                out.extend(
+                    m.forward(&[row(&t[i..i + 1], i, Logits::Last, None)], &mut kv)
+                        .unwrap()
+                        .remove(0),
+                );
+            }
+            let tree: Vec<u32> = (0..10).map(|i| 30 + i).collect();
+            let parents: Vec<Option<usize>> = (0..10)
+                .map(|i| if i == 0 { None } else { Some((i - 1) / 2) })
+                .collect();
+            out.extend(
+                m.forward(&[row(&tree, 16, Logits::All, Some(&parents))], &mut kv)
+                    .unwrap()
+                    .remove(0),
+            );
+            out
+        };
+        let (a, b) = (run(&fused), run(&plain));
+        assert_eq!(a.len(), (12 + 4 + 10) * v);
+        let d = max_diff(&a, &b);
+        assert!(d < 1e-4, "{name}: fused attention differs by {d}");
+    }
+}

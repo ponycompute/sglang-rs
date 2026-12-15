@@ -190,6 +190,12 @@ struct Args {
     /// `--features cuda`; untested).
     #[arg(long, default_value = "cpu")]
     device: String,
+    /// auto (Metal's fused SDPA kernels on a Metal device, plain attention
+    /// elsewhere), metal (the fused kernels; needs --device metal) or
+    /// torch_native (plain matmul-softmax attention). SGLang's CUDA
+    /// backends (flashinfer, fa3, triton, ...) are not available.
+    #[arg(long, default_value = "auto")]
+    attention_backend: String,
     /// KV cache storage: auto (f32), bf16 / bfloat16, fp8_e4m3, fp8_e5m2.
     /// Values are rounded when stored; attention runs in f32.
     #[arg(long, default_value = "auto")]
@@ -293,6 +299,24 @@ fn main() -> Result<(), String> {
     let a = Args::parse();
     // Checked here so a bad --device fails before anything loads; each
     // replica opens its own below.
+    let fused_attention = match a.attention_backend.as_str() {
+        "auto" => true,
+        "metal" | "sdpa" => {
+            if !device(&a.device)?.is_metal() {
+                return Err("--attention-backend metal needs --device metal".into());
+            }
+            true
+        }
+        "torch_native" | "native" => false,
+        "flashinfer" | "fa3" | "fa4" | "triton" | "flashmla" | "cutlass_mla" | "trtllm_mha"
+        | "trtllm_mla" | "aiter" | "wave" | "intel_amx" | "ascend" => {
+            return Err(format!(
+                "--attention-backend {} is a CUDA (or vendor) kernel library, not available here; use auto, metal or torch_native",
+                a.attention_backend
+            ))
+        }
+        other => return Err(format!("unknown --attention-backend {other}")),
+    };
     device(&a.device)?;
     let device_name = a.device.clone();
     let dummy = a.load_format == "dummy";
@@ -556,6 +580,7 @@ fn main() -> Result<(), String> {
         "speculative_num_draft_tokens": a.speculative_num_draft_tokens,
         "speculative_num_steps": a.speculative_num_steps,
         "speculative_eagle_topk": a.speculative_eagle_topk.unwrap_or(1),
+        "attention_backend": a.attention_backend,
         "grammar_backend": a.grammar_backend,
         "tool_call_parser": a.tool_call_parser,
         "reasoning_parser": a.reasoning_parser,
@@ -629,13 +654,14 @@ fn main() -> Result<(), String> {
                 (Some(dir), false, _) => Llama::from_dir(dir, &dev),
                 _ => Llama::random(&ModelConfig::tiny(vocab), 0, &dev),
             };
-            let model = match model {
+            let mut model = match model {
                 Ok(m) => m,
                 Err(e) => {
                     let _ = tx.send(Err(e.to_string()));
                     panic!("model load failed: {e}");
                 }
             };
+            model.set_fused_attention(fused_attention);
             let draft = if standalone {
                 let d = match (&draft_path, dummy, eagle) {
                     (Some(dir), false, false) => Llama::from_dir(dir, &dev),
@@ -650,7 +676,10 @@ fn main() -> Result<(), String> {
                     }
                 };
                 match d {
-                    Ok(d) => Some(d),
+                    Ok(mut d) => {
+                        d.set_fused_attention(fused_attention);
+                        Some(d)
+                    }
                     Err(e) => {
                         let _ = tx.send(Err(format!("draft model: {e}")));
                         panic!("draft model load failed: {e}");

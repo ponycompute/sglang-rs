@@ -251,6 +251,9 @@ pub struct Llama {
     /// not depend on what else is in the batch or how the prompt was
     /// chunked (SGLang: `--enable-deterministic-inference`).
     deterministic: bool,
+    /// Attention through Metal's fused SDPA kernels where they apply
+    /// (`--attention-backend`); on by default on a Metal device.
+    fused_attention: bool,
     /// Loaded LoRA adapters by slot; rows pick one in `forward_lora`.
     adapters: Vec<Option<Arc<LoraAdapter>>>,
     /// An EAGLE draft head's `fc` (`[hidden, 2 * hidden]`): the input is
@@ -714,6 +717,7 @@ impl Llama {
         };
         Ok(Llama {
             cfg: cfg.clone(),
+            fused_attention: device.is_metal(),
             device,
             embed: Embedding::new(embed_w, h),
             layers,
@@ -848,6 +852,17 @@ impl Llama {
     /// Turns batch-invariant execution on or off.
     pub fn set_deterministic(&mut self, on: bool) {
         self.deterministic = on;
+    }
+
+    /// Uses Metal's fused scaled-dot-product-attention kernels (Candle's
+    /// `sdpa`, from MLX) where they apply; off, attention runs as plain
+    /// matmuls and a softmax. Only takes effect on a Metal device.
+    pub fn set_fused_attention(&mut self, on: bool) {
+        self.fused_attention = on && self.device.is_metal();
+    }
+
+    pub fn fused_attention(&self) -> bool {
+        self.fused_attention
     }
 
     pub fn deterministic(&self) -> bool {
@@ -1020,6 +1035,88 @@ impl Llama {
     /// Softmax of `[heads, n, len]` attention scores over the keys; with
     /// attention sinks, each head's sink logit joins every query's softmax
     /// and its probability is dropped.
+    /// One row's attention through Metal's fused SDPA kernels, as
+    /// `[n, heads * dv]`, or `None` where they do not apply: head sizes
+    /// other than 32, 64, 72, 80, 96, 128 and 256, different K and V
+    /// widths (MLA), attention sinks, batch-invariant mode, and 2 to 8
+    /// queries. One query (decode) uses the vector kernel, which takes no
+    /// mask, so only when no sliding window cuts its keys; more than 8
+    /// (prefill, chunks, trees) use the full kernel, causal by itself or
+    /// with the window or tree mask added, and without soft-capping.
+    /// `q` is `[heads, n, d]`; `k` and `v` are `[kv_heads, len, d]` (the
+    /// kernels read grouped heads themselves).
+    #[allow(clippy::too_many_arguments)]
+    fn fused_attn(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        r: &RowInput,
+        layer: &Layer,
+        len: usize,
+        scale: f64,
+        softcap: Option<f64>,
+    ) -> Result<Option<Tensor>> {
+        let (nh, n, d) = q.dims3()?;
+        let dv = v.dim(2)?;
+        if !self.fused_attention
+            || self.deterministic
+            || d != dv
+            || !matches!(d, 32 | 64 | 72 | 80 | 96 | 128 | 256)
+            || layer.sinks.is_some()
+            || (2..=8).contains(&n)
+        {
+            return Ok(None);
+        }
+        let window = layer.window;
+        let (mask, causal) = if n == 1 {
+            if window.is_some_and(|w| len > w) {
+                return Ok(None);
+            }
+            (None, false)
+        } else {
+            if softcap.is_some() {
+                return Ok(None);
+            }
+            match (r.tree, window) {
+                (None, None) => (None, true),
+                (tree, _) => {
+                    let depth = tree.map(tree_depths);
+                    let st = r.start;
+                    let mut m = Vec::with_capacity(n * len);
+                    for i in 0..n {
+                        let qp = st + depth.as_ref().map_or(i, |d| d[i]);
+                        for j in 0..len {
+                            let (seen, kp) = match (tree, &depth) {
+                                (Some(t), Some(dp)) if j >= st => {
+                                    (tree_sees(t, i, j - st), st + dp[j - st])
+                                }
+                                (Some(_), _) => (true, j),
+                                _ => (j <= qp, j),
+                            };
+                            let ok = seen && kp <= qp && window.is_none_or(|w| qp - kp < w);
+                            m.push(if ok { 0.0f32 } else { f32::NEG_INFINITY });
+                        }
+                    }
+                    let m = Tensor::from_vec(m, (1, 1, n, len), &self.device)?
+                        .expand((1, nh, n, len))?
+                        .contiguous()?;
+                    (Some(m), false)
+                }
+            }
+        };
+        let o = candle_nn::ops::sdpa(
+            &q.unsqueeze(0)?,
+            &k.unsqueeze(0)?,
+            &v.unsqueeze(0)?,
+            mask.as_ref(),
+            causal,
+            scale as f32,
+            softcap.map_or(1.0, |c| c as f32),
+        )?; // [1, heads, n, dv]
+        Ok(Some(o.squeeze(0)?.transpose(0, 1)?.reshape((n, nh * dv))?))
+    }
+
     fn attn_softmax(&self, scores: Tensor, layer: &Layer) -> Result<Tensor> {
         let Some(sinks) = &layer.sinks else {
             return candle_nn::ops::softmax_last_dim(&scores);
@@ -1686,20 +1783,30 @@ impl Llama {
                 let len = r.start + n;
                 let (kr, vr) = kv.gather(li, r.kv_indices);
                 let rep = nh / nkv;
-                let expand = |t: Vec<f32>, d: usize| -> Result<Tensor> {
+                // [nkv, len, d]
+                let heads = |t: Vec<f32>, d: usize| -> Result<Tensor> {
                     Tensor::from_vec(t, (len, nkv, d), &self.device)?
-                        .transpose(0, 1)? // [nkv, len, d]
-                        .unsqueeze(1)?
-                        .expand((nkv, rep, len, d))?
-                        .reshape((nh, len, d))
+                        .transpose(0, 1)?
+                        .contiguous()
                 };
-                let kr = expand(kr, d)?;
-                let vr = expand(vr, dv)?;
+                let (kh, vh) = (heads(kr, d)?, heads(vr, dv)?);
                 let qr = q
                     .narrow(0, off, n)?
                     .reshape((n, nh, d))?
                     .transpose(0, 1)?
                     .contiguous()?; // [nh, n, d]
+                if let Some(o) = self.fused_attn(&qr, &kh, &vh, r, layer, len, scale, softcap)? {
+                    outs.push(o);
+                    off += n;
+                    continue;
+                }
+                let expand = |t: &Tensor, d: usize| -> Result<Tensor> {
+                    t.unsqueeze(1)?
+                        .expand((nkv, rep, len, d))?
+                        .reshape((nh, len, d))
+                };
+                let kr = expand(&kh, d)?;
+                let vr = expand(&vh, dv)?;
                 if self.deterministic {
                     // One query at a time over exactly its causal prefix
                     // (or window).

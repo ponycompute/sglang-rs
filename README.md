@@ -33,7 +33,8 @@ curl localhost:30000/v1/chat/completions -H 'content-type: application/json' \
 ```
 
 Models run on the CPU with Candle, or on an Apple-silicon GPU with
-`--features metal` and `--device metal`. A CUDA build (`--features cuda`,
+`--features metal` and `--device metal` (attention through Metal's fused
+SDPA kernels where they apply, `--attention-backend`). A CUDA build (`--features cuda`,
 `--device cuda`) compiles but is untested.
 
 ## Build and test

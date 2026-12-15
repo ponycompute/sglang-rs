@@ -11,4 +11,5 @@ tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 minijinja = { version = "2", features = ["json", "loop_controls"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Object key order matters for Ergo's tool definitions and arguments.
+serde_json = { version = "1", features = ["preserve_order"] }

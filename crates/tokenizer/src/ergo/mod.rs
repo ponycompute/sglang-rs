@@ -1,7 +1,20 @@
 //! Ergo's tokenizer (SGLang's `tokenizer/ergo_tokenizer.py`): a
 //! SentencePiece model whose CONTROL pieces `<ctrl0>`, `<ctrl100>`,
 //! `<ctrl1>` … `<ctrl4>` frame messages, reasoning and tool calls by token
-//! id.
+//! id; its chat encoding ([`chat`]) and output parser ([`output`]) from
+//! SGLang's `entrypoints/openai/serving_ergo.py`.
+
+pub mod chat;
+pub mod output;
+pub mod pyjson;
+
+pub use chat::{
+    encode_messages, joined_assistant_indices, ChatOptions, COMPLETION_ONLY_ERROR,
+    DEFAULT_SYSTEM_PROMPT,
+};
+pub use output::{
+    ErgoOutputDelta, ErgoOutputParser, ErgoToolCall, Matched, ParserOptions, Segment,
+};
 
 use std::collections::HashSet;
 use std::path::Path;

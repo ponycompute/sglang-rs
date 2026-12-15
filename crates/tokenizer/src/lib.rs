@@ -119,6 +119,14 @@ impl Tokenizer {
         }
     }
 
+    /// Ergo's tokenizer, shared (an output parser keeps one).
+    pub fn ergo_shared(&self) -> Option<Arc<ErgoTokenizer>> {
+        match &self.inner {
+            Backend::Ergo(t) => Some(t.clone()),
+            Backend::Hf(_) => None,
+        }
+    }
+
     /// Vocabulary size, added tokens included.
     pub fn vocab_size(&self) -> usize {
         match &self.inner {

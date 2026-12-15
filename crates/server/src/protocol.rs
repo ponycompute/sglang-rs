@@ -44,6 +44,9 @@ pub struct Extras {
     pub watermark: Option<sglang_sampling::RawWatermark>,
     /// LoRA adapter name (the `model` field's `base:adapter` form wins).
     pub lora_path: Option<LoraPath>,
+    /// The data-parallel replica to run on (the `X-Data-Parallel-Rank`
+    /// header wins).
+    pub routed_dp_rank: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -186,6 +189,9 @@ pub struct GenerateBody {
     pub cache_salt: Option<OneOrManyText>,
     /// Key for the routing-key schedule policy.
     pub routing_key: Option<String>,
+    /// The data-parallel replica to run on.
+    #[serde(default)]
+    pub routed_dp_rank: Option<i64>,
     /// A built-in custom logit processor: one name, or one per prompt.
     #[serde(default)]
     pub custom_logit_processor: Option<OneOrManyText>,

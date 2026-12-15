@@ -120,6 +120,9 @@ pub struct GenerateRequest {
     /// The session this request is a turn of (for session cache
     /// references; the server assembles the turn's tokens).
     pub session_id: Option<String>,
+    /// The data-parallel replica to run on (SGLang's `routed_dp_rank`).
+    /// Read by the server's data-parallel router; the engine ignores it.
+    pub routed_dp_rank: Option<i64>,
 }
 
 /// The radix-cache namespace of `extra_key` and `cache_salt`.

@@ -838,8 +838,26 @@ on disconnect.
   (`/generate`, `/open_session`, `/close_session`) answer errors as
   `{"error": {"message"}}`, SGLang's `_create_error_response`.
 
-Not ported: images, cross-encoder rerank, API keys and multiple tokenizer
-workers.
+* Data parallelism (`--dp-size`, `--load-balance-method`) follows
+  `data_parallel_controller.py`, with threads in place of processes:
+  `EngineHandle::spawn_replicas` starts one engine thread per rank, each
+  with the whole model and its own KV pool, and a router picks a replica
+  per HTTP request (the `n` choices of one request stay together, so they
+  share the prompt's cache). `round_robin` (`auto`) takes turns;
+  `total_requests` and `total_tokens` pick the replica with the fewest
+  unfinished requests or prompt tokens, as `DPBudget.dispatch` does. Here
+  the counts are exact: the router charges a replica at dispatch and the
+  replica releases each request when it finishes, where SGLang refreshes
+  the budget from scheduler reports. `routed_dp_rank` (body, or the
+  `X-Data-Parallel-Rank` header, which wins) sends a request to a given
+  replica, and an inactive rank fails with SGLang's "DP rank N is not
+  active." Session turns go to the replica their id hashes to, so the
+  session's cache references stay on one replica. LoRA loads and unloads
+  go to every replica; `/get_server_info` counters and the `/metrics`
+  gauges are sums over replicas. `follow_bootstrap_room` needs PD
+  disaggregation and is refused.
+
+Not ported: images, API keys and multiple tokenizer workers.
 
 ## 9. Suggested next steps
 

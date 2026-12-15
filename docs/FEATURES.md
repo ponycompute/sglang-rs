@@ -49,7 +49,8 @@ tests use small randomly initialised models.
 | Bounded LPM | `schedule_policies/bounded_lpm.py`, `lpm_opportunity.py` | `crates/scheduler/src/bounded_lpm.rs`: on an LPM queue longer than 128 (no priority scheduling), every 32 passes the gate runs SGLang's `competition_opportunity` over the first 64 requests (reuse pairs sharing 4096 leading tokens per namespace whose intervening working set exceeds KV capacity; engage when the risk reaches 1.5x capacity); admission then takes the fixed 64-request batch in LPM order, and one fallback batch once a member is skipped. Off with the session radix cache, as in SGLang | done (CPU) |
 | Dynamic chunk sizing | `scheduler_components/dynamic_chunk_sizer.py` | SGLang uses it only with pipeline parallelism (`pp_size > 1`) | needs GPU |
 | PD disaggregation | `disaggregation/` | | needs GPU |
-| Data / tensor / pipeline / expert parallelism | `managers/data_parallel_*`, `distributed/` | | needs GPU |
+| Data parallelism | `managers/data_parallel_controller.py`, `--dp-size`, `--load-balance-method` | `crates/server/src/worker.rs`: one engine thread per replica (whole model each), router with `round_robin` / `auto`, `total_requests`, `total_tokens`; `routed_dp_rank` in the body and the `X-Data-Parallel-Rank` header; session turns pinned to one replica; LoRA changes broadcast; counters and gauges summed. Not ported: `follow_bootstrap_room` (needs PD disaggregation), DP attention, replicas on separate GPUs | done (CPU) |
+| Tensor / pipeline / expert parallelism | `distributed/`, `layers/moe/` | needs several devices and collective communication (NCCL); the CPU build has one device | needs GPU |
 
 ## Sampling and decoding
 

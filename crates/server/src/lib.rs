@@ -40,7 +40,7 @@ use sglang_tokenizer::{ChatTemplate, Tokenizer};
 
 pub use classify::Classifier;
 use protocol::*;
-pub use worker::EngineHandle;
+pub use worker::{EngineHandle, LoadBalanceMethod};
 use worker::{LoraCmd, OutputRx};
 
 /// What the handlers share.
@@ -760,6 +760,7 @@ async fn generate_inner(
                 watermark: watermark.clone(),
                 lora_path: lora_path.clone(),
                 session_id: radix_session.clone(),
+                routed_dp_rank: body.routed_dp_rank,
             });
         }
     }
@@ -1110,12 +1111,26 @@ fn routing_key_header(headers: &HeaderMap) -> Option<String> {
         .map(String::from)
 }
 
+/// The data-parallel rank in the `X-Data-Parallel-Rank` header, which
+/// overrides the body's `routed_dp_rank` (SGLang:
+/// `extract_routed_dp_rank_from_header`).
+fn dp_rank_header(headers: &HeaderMap) -> Result<Option<i64>> {
+    let Some(v) = headers.get("x-data-parallel-rank") else {
+        return Ok(None);
+    };
+    let v = v.to_str().unwrap_or("").trim();
+    v.parse()
+        .map(Some)
+        .map_err(|_| AppError::bad(format!("invalid X-Data-Parallel-Rank header: {v:?}")))
+}
+
 async fn completions(
     State(s): State<Arc<ServerState>>,
     headers: HeaderMap,
     Json(req): Json<CompletionRequest>,
 ) -> Result<Response> {
     let routing_key = routing_key_header(&headers);
+    let routed_dp_rank = dp_rank_header(&headers)?.or(req.extras.routed_dp_rank);
     let prompts: Vec<(Vec<u32>, String)> = match &req.prompt {
         Prompt::Text(t) => vec![(encode(&s, t, true)?, t.clone())],
         Prompt::Texts(ts) => ts
@@ -1185,6 +1200,7 @@ async fn completions(
                 watermark: watermark.clone(),
                 lora_path: lora_path.clone(),
                 session_id: None,
+                routed_dp_rank,
             });
         }
     }
@@ -1618,6 +1634,7 @@ async fn chat_completions(
     Json(req): Json<ChatRequest>,
 ) -> Result<Response> {
     let routing_key = routing_key_header(&headers);
+    let routed_dp_rank = dp_rank_header(&headers)?.or(req.extras.routed_dp_rank);
     let template = s
         .chat_template
         .as_ref()
@@ -1682,6 +1699,7 @@ async fn chat_completions(
             watermark: watermark.clone(),
             lora_path: lora_path.clone(),
             session_id: None,
+            routed_dp_rank,
         })
         .collect();
     let id = s.id("chatcmpl");

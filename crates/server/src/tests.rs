@@ -2697,3 +2697,116 @@ async fn classify_returns_labels_and_probabilities() {
     let (st, _) = post(&app_with(None), "/v1/classify", json!({"input": "hi"})).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
+
+/// Two data-parallel replicas with different weights, so a reply shows
+/// which replica ran it.
+fn dp_app(method: LoadBalanceMethod) -> Router {
+    let tok = Arc::new(test_tokenizer());
+    let t2 = tok.clone();
+    let engine = EngineHandle::spawn_replicas(
+        2,
+        method,
+        move |rank| {
+            let mcfg = ModelConfig::tiny(t2.vocab_size());
+            let model = Llama::random(&mcfg, 11 + 100 * rank as u64, &Device::Cpu).unwrap();
+            Engine::new(model, t2.clone(), EngineConfig::new(512)).unwrap()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(engine.dp_size(), 2);
+    let tmpl = ChatTemplate::new(PLAIN_CHAT_TEMPLATE, None, None).unwrap();
+    router(Arc::new(ServerState::new(
+        engine,
+        tok,
+        Some(tmpl),
+        "tiny".into(),
+        "dummy".into(),
+        2048,
+        json!({"load_format": "dummy", "dp_size": 2}),
+    )))
+}
+
+async fn dp_generate(app: &Router, rank: Option<i64>) -> (StatusCode, Value) {
+    let mut body = json!({"input_ids": [5, 6, 7, 8], "sampling_params": greedy(6)});
+    if let Some(r) = rank {
+        body["routed_dp_rank"] = json!(r);
+    }
+    post(app, "/generate", body).await
+}
+
+#[tokio::test]
+async fn data_parallel_round_robin_alternates_replicas() {
+    let app = dp_app(LoadBalanceMethod::RoundRobin);
+    let (s0, a) = dp_generate(&app, Some(0)).await;
+    let (s1, b) = dp_generate(&app, Some(1)).await;
+    assert_eq!((s0, s1), (StatusCode::OK, StatusCode::OK));
+    let (a, b) = (a["output_ids"].clone(), b["output_ids"].clone());
+    assert_ne!(a, b, "the replicas should differ");
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let (s, v) = dp_generate(&app, None).await;
+        assert_eq!(s, StatusCode::OK);
+        seen.push(v["output_ids"].clone());
+    }
+    assert_eq!(seen, vec![a.clone(), b.clone(), a, b]);
+    // Counters are summed over both replicas.
+    let (_, info) = call(&app, "GET", "/get_server_info", None).await;
+    let info: Value = serde_json::from_str(&info).unwrap();
+    assert_eq!(info["dp_size"], 2);
+}
+
+#[tokio::test]
+async fn data_parallel_rank_header_and_bad_ranks() {
+    let app = dp_app(LoadBalanceMethod::TotalRequests);
+    let (_, b) = dp_generate(&app, Some(1)).await;
+    let (s, bad) = dp_generate(&app, Some(2)).await;
+    assert_ne!(s, StatusCode::OK);
+    assert!(bad.to_string().contains("DP rank 2 is not active"), "{bad}");
+    // The header overrides the body.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/completions")
+        .header("content-type", "application/json")
+        .header("x-data-parallel-rank", "1")
+        .body(Body::from(
+            json!({"prompt": [5, 6, 7, 8], "max_tokens": 6, "temperature": 0.0,
+                   "ignore_eos": true, "routed_dp_rank": 0})
+            .to_string(),
+        ))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let v: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let (_, via_body) = post(
+        &app,
+        "/v1/completions",
+        json!({"prompt": [5, 6, 7, 8], "max_tokens": 6, "temperature": 0.0,
+               "ignore_eos": true, "routed_dp_rank": 1}),
+    )
+    .await;
+    assert_eq!(v["choices"][0]["text"], via_body["choices"][0]["text"]);
+    let (_, rank0) = post(
+        &app,
+        "/v1/completions",
+        json!({"prompt": [5, 6, 7, 8], "max_tokens": 6, "temperature": 0.0,
+               "ignore_eos": true, "routed_dp_rank": 0}),
+    )
+    .await;
+    assert_ne!(rank0["choices"][0]["text"], via_body["choices"][0]["text"]);
+    assert!(b["output_ids"].is_array());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/completions")
+        .header("content-type", "application/json")
+        .header("x-data-parallel-rank", "one")
+        .body(Body::from(
+            json!({"prompt": "hi", "max_tokens": 1}).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+}

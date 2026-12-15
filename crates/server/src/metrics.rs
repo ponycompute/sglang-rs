@@ -76,9 +76,31 @@ struct Inner {
     e2e: Histogram,
     load: EngineLoad,
     stats: EngineStats,
+    /// Each data-parallel replica's latest gauges and counters; `load` and
+    /// `stats` are their sums.
+    ranks: Vec<(EngineLoad, EngineStats)>,
     /// (time, generated tokens) samples for `gen_throughput`.
     gen_samples: Vec<(Instant, u64)>,
-    reqs: HashMap<u64, ReqTiming>,
+    reqs: HashMap<(usize, u64), ReqTiming>,
+}
+
+pub(crate) fn sum_ranks(ranks: &[(EngineLoad, EngineStats)]) -> (EngineLoad, EngineStats) {
+    let mut l = EngineLoad::default();
+    let mut s = EngineStats::default();
+    for (rl, rs) in ranks {
+        l.num_running_reqs += rl.num_running_reqs;
+        l.num_queue_reqs += rl.num_queue_reqs;
+        l.num_used_tokens += rl.num_used_tokens;
+        l.max_total_num_tokens += rl.max_total_num_tokens;
+        s.forward_passes += rs.forward_passes;
+        s.prefill_tokens += rs.prefill_tokens;
+        s.cached_tokens += rs.cached_tokens;
+        s.generated_tokens += rs.generated_tokens;
+        s.retractions += rs.retractions;
+        s.spec_drafts += rs.spec_drafts;
+        s.spec_accepted += rs.spec_accepted;
+    }
+    (l, s)
 }
 
 /// Metrics shared by the engine thread and the `/metrics` handler.
@@ -107,6 +129,7 @@ impl Metrics {
                 e2e: Histogram::new(E2E_BUCKETS),
                 load: EngineLoad::default(),
                 stats: EngineStats::default(),
+                ranks: Vec::new(),
                 gen_samples: Vec::new(),
                 reqs: HashMap::new(),
             }),
@@ -119,8 +142,14 @@ impl Metrics {
 
     /// A request reached the engine.
     pub fn on_arrival(&self, rid: u64, now: Instant) {
+        self.on_arrival_at(0, rid, now)
+    }
+
+    /// A request reached data-parallel replica `rank`'s engine (request
+    /// ids are per replica).
+    pub fn on_arrival_at(&self, rank: usize, rid: u64, now: Instant) {
         self.lock().reqs.insert(
-            rid,
+            (rank, rid),
             ReqTiming {
                 arrival: now,
                 last: None,
@@ -133,9 +162,14 @@ impl Metrics {
     /// inter-token latency, spread over the tokens they carry; the last
     /// one gives the end-to-end latency and the token counters.
     pub fn on_output(&self, o: &RequestOutput, now: Instant) {
+        self.on_output_at(0, o, now)
+    }
+
+    /// An output of a request on data-parallel replica `rank`.
+    pub fn on_output_at(&self, rank: usize, o: &RequestOutput, now: Instant) {
         let mut m = self.lock();
         let m = &mut *m;
-        let Some(t) = m.reqs.get_mut(&o.rid) else {
+        let Some(t) = m.reqs.get_mut(&(rank, o.rid)) else {
             return;
         };
         let n = o.token_ids.len() as u64;
@@ -154,7 +188,7 @@ impl Metrics {
         }
         if let Some(f) = &o.finish_reason {
             let arrival = t.arrival;
-            m.reqs.remove(&o.rid);
+            m.reqs.remove(&(rank, o.rid));
             m.e2e
                 .observe_n(now.duration_since(arrival).as_secs_f64(), 1);
             m.num_requests_total += 1;
@@ -169,9 +203,22 @@ impl Metrics {
 
     /// The engine's gauges and counters after a step.
     pub fn on_step(&self, load: EngineLoad, stats: &EngineStats, now: Instant) {
+        self.on_step_at(0, load, stats, now)
+    }
+
+    /// Replica `rank`'s gauges and counters after a step; the exported
+    /// values are the sums over replicas (SGLang's data-parallel
+    /// controller reports the same totals).
+    pub fn on_step_at(&self, rank: usize, load: EngineLoad, stats: &EngineStats, now: Instant) {
         let mut m = self.lock();
+        if m.ranks.len() <= rank {
+            m.ranks.resize(rank + 1, Default::default());
+        }
+        m.ranks[rank] = (load, stats.clone());
+        let (load, stats) = sum_ranks(&m.ranks);
         m.load = load;
         m.stats = stats.clone();
+        let stats = &stats;
         // At most ten samples a second.
         match m.gen_samples.last_mut() {
             Some(last) if now.duration_since(last.0).as_secs_f64() < 0.1 => {
@@ -480,6 +527,37 @@ mod tests {
             1.0
         );
         assert!(m.lock().reqs.is_empty());
+    }
+
+    #[test]
+    fn data_parallel_replicas_are_summed() {
+        let m = Metrics::new("tiny");
+        let t0 = Instant::now();
+        let load = |run, used| EngineLoad {
+            num_running_reqs: run,
+            num_queue_reqs: 0,
+            num_used_tokens: used,
+            max_total_num_tokens: 100,
+        };
+        let stats = |gen| EngineStats {
+            generated_tokens: gen,
+            ..Default::default()
+        };
+        m.on_step_at(0, load(2, 50), &stats(10), t0);
+        m.on_step_at(1, load(1, 0), &stats(30), t0);
+        // A later step of replica 0 replaces only its own share.
+        m.on_step_at(0, load(1, 20), &stats(10), t0);
+        let text = m.render_at(t0);
+        let l = "{model_name=\"tiny\",engine_type=\"unified\"}";
+        assert_eq!(value(&text, &format!("sglang:num_running_reqs{l}")), 2.0);
+        assert_eq!(value(&text, &format!("sglang:token_usage{l}")), 0.1);
+        assert_eq!(m.lock().stats.generated_tokens, 40);
+        // The same request id on two replicas is two requests.
+        m.on_arrival_at(0, 7, t0);
+        m.on_arrival_at(1, 7, t0);
+        m.on_output_at(1, &out(7, 0, Some(FinishReason::Length(1))), t0);
+        assert_eq!(m.lock().reqs.len(), 1);
+        assert_eq!(m.lock().num_requests_total, 1);
     }
 
     #[test]

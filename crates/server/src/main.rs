@@ -9,7 +9,7 @@ use sglang_engine::{Engine, EngineConfig, NgramConfig};
 use sglang_grammar::{Backend, GrammarConfig};
 use sglang_model::{Device, Llama, ModelConfig};
 use sglang_scheduler::{PriorityConfig, SchedulePolicy};
-use sglang_server::{router, EngineHandle, ServerState, PLAIN_CHAT_TEMPLATE};
+use sglang_server::{router, EngineHandle, LoadBalanceMethod, ServerState, PLAIN_CHAT_TEMPLATE};
 use sglang_tokenizer::{ChatTemplate, Tokenizer};
 
 #[derive(Parser, Debug)]
@@ -175,6 +175,14 @@ struct Args {
     /// cpu, or cuda (needs a build with `--features cuda`; untested).
     #[arg(long, default_value = "cpu")]
     device: String,
+    /// Data-parallel replicas: each loads the whole model and runs its
+    /// own engine thread with its own KV pool of --max-total-tokens.
+    #[arg(long, alias = "data-parallel-size", default_value_t = 1)]
+    dp_size: usize,
+    /// How requests are spread over the replicas: auto (round_robin),
+    /// round_robin, total_requests or total_tokens.
+    #[arg(long, default_value = "auto")]
+    load_balance_method: String,
 }
 
 fn device(name: &str) -> Result<Device, String> {
@@ -443,7 +451,7 @@ fn main() -> Result<(), String> {
         None
     };
 
-    let args_json = json!({
+    let mut args_json = json!({
         "model_path": a.model_path.as_ref().map(|p| p.display().to_string()).unwrap_or("dummy".into()),
         "load_format": a.load_format,
         "max_total_tokens": a.max_total_tokens,
@@ -486,6 +494,8 @@ fn main() -> Result<(), String> {
         "hicache_write_policy": a.hicache_write_policy,
         "device": a.device,
     });
+    args_json["dp_size"] = json!(a.dp_size);
+    args_json["load_balance_method"] = json!(a.load_balance_method);
 
     let name = a.served_model_name.clone().unwrap_or(model_name);
     let metrics = a
@@ -502,9 +512,15 @@ fn main() -> Result<(), String> {
         });
     let vocab = tokenizer.vocab_size();
     let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
-    let engine = EngineHandle::spawn_with_metrics(
-        move || {
-            let model = match (&path, dummy, model_cfg) {
+    if a.dp_size == 0 {
+        return Err("--dp-size must be at least 1".into());
+    }
+    let lb_method = LoadBalanceMethod::parse(&a.load_balance_method)?;
+    let engine = EngineHandle::spawn_replicas(
+        a.dp_size,
+        lb_method,
+        move |_rank| {
+            let model = match (&path, dummy, model_cfg.clone()) {
                 (Some(_), true, Some(cfg)) => Llama::random(&cfg, 0, &dev),
                 (Some(dir), false, _) => Llama::from_dir(dir, &dev),
                 _ => Llama::random(&ModelConfig::tiny(vocab), 0, &dev),
@@ -539,7 +555,7 @@ fn main() -> Result<(), String> {
             } else {
                 None
             };
-            match Engine::with_draft_model(model, draft, tok2, ec) {
+            match Engine::with_draft_model(model, draft, tok2.clone(), ec.clone()) {
                 Ok(mut e) => {
                     for (name, path, pinned) in &lora_paths {
                         if let Err(err) = e.load_lora(name, path, *pinned) {
@@ -559,9 +575,12 @@ fn main() -> Result<(), String> {
         metrics.clone(),
     )
     .map_err(|e| e.to_string())?;
-    let context_length = rx
-        .recv()
-        .map_err(|_| "the engine thread stopped".to_string())??;
+    let mut context_length = 0;
+    for _ in 0..a.dp_size {
+        context_length = rx
+            .recv()
+            .map_err(|_| "the engine thread stopped".to_string())??;
+    }
 
     let mut state = ServerState::new(
         engine,

@@ -12,7 +12,8 @@ use serde_json::Value;
 use crate::config::{Family, ModelConfig};
 
 /// A projection LoRA can target. Phi-3's fused `qkv_proj` and
-/// `gate_up_proj` are split into these at load.
+/// `gate_up_proj` are split into these at load; Phi's `dense` is `O`, and
+/// the plain MLPs' `fc1`/`c_fc` and `fc2`/`c_proj` are `Up` and `Down`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LoraModule {
     Q,
@@ -237,15 +238,20 @@ impl LoraAdapter {
                     "layer {layer} {proj}: LoRA needs both lora_A and lora_B"
                 )));
             };
+            let gated = cfg.gated_mlp();
             let one = |p: &str| -> Option<LoraModule> {
                 Some(match p {
                     "self_attn.q_proj" => LoraModule::Q,
                     "self_attn.k_proj" => LoraModule::K,
                     "self_attn.v_proj" => LoraModule::V,
-                    "self_attn.o_proj" => LoraModule::O,
-                    "mlp.gate_proj" => LoraModule::Gate,
-                    "mlp.up_proj" => LoraModule::Up,
-                    "mlp.down_proj" => LoraModule::Down,
+                    // Phi names its output projection `dense`.
+                    "self_attn.o_proj" | "self_attn.dense" => LoraModule::O,
+                    "mlp.gate_proj" if gated => LoraModule::Gate,
+                    "mlp.up_proj" if gated => LoraModule::Up,
+                    "mlp.down_proj" if gated => LoraModule::Down,
+                    // The plain MLPs' input and output projections.
+                    "mlp.fc1" | "mlp.c_fc" if !gated => LoraModule::Up,
+                    "mlp.fc2" | "mlp.c_proj" if !gated => LoraModule::Down,
                     _ => return None,
                 })
             };

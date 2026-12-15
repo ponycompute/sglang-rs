@@ -106,6 +106,73 @@ fn cases() -> Vec<(&'static str, Value)> {
                     "norm_topk_prob": true, "head_dim": 16}),
             ),
         ),
+        // Rotary scalings. The pretraining lengths are small so the 11
+        // prompt and 8 generated tokens reach the scaled frequencies.
+        (
+            "qwen2_yarn",
+            with(
+                base("Qwen2ForCausalLM"),
+                json!({"head_dim": 16, "rope_theta": 100.0,
+                    "rope_scaling": {"rope_type": "yarn", "factor": 4.0,
+                        "original_max_position_embeddings": 16, "beta_fast": 8.0,
+                        "beta_slow": 0.5, "mscale": 1.0, "mscale_all_dim": 0.5,
+                        "truncate": false}}),
+            ),
+        ),
+        (
+            "llama_dynamic",
+            with(
+                base("LlamaForCausalLM"),
+                json!({"max_position_embeddings": 8,
+                    "rope_scaling": {"rope_type": "dynamic", "factor": 4.0}}),
+            ),
+        ),
+        (
+            "phi3_longrope",
+            with(
+                base("Phi3ForCausalLM"),
+                json!({"original_max_position_embeddings": 8,
+                    "rope_scaling": {"rope_type": "longrope",
+                        "short_factor": [1.0, 1.3, 1.7, 2.1],
+                        "long_factor": [1.5, 3.0, 6.0, 9.0]}}),
+            ),
+        ),
+        // Dense families beyond Llama.
+        ("olmo2", base("Olmo2ForCausalLM")),
+        (
+            "granite",
+            with(
+                base("GraniteForCausalLM"),
+                json!({"embedding_multiplier": 4.0, "residual_multiplier": 0.5,
+                    "attention_multiplier": 0.2, "logits_scaling": 2.5,
+                    "attention_bias": true, "mlp_bias": true,
+                    "rope_scaling": {"rope_type": "default"}}),
+            ),
+        ),
+        (
+            "cohere",
+            with(
+                base("CohereForCausalLM"),
+                json!({"layer_norm_eps": 1e-5, "logit_scale": 0.5, "use_qk_norm": true,
+                    "tie_word_embeddings": true}),
+            ),
+        ),
+        (
+            "starcoder2",
+            with(
+                base("Starcoder2ForCausalLM"),
+                json!({"hidden_act": "gelu", "norm_epsilon": 1e-5, "use_bias": true,
+                    "sliding_window": 5, "tie_word_embeddings": true}),
+            ),
+        ),
+        (
+            "phi",
+            with(
+                base("PhiForCausalLM"),
+                json!({"hidden_act": "gelu_new", "layer_norm_eps": 1e-5,
+                    "partial_rotary_factor": 0.5}),
+            ),
+        ),
     ]
 }
 
@@ -271,15 +338,118 @@ fn families_match_transformers_on_pytorch() {
     }
 }
 
+/// In deterministic mode every family's logits for a row are bitwise the
+/// same alone, beside another row, and prefilled in chunks.
+#[test]
+fn families_are_batch_and_chunk_invariant_when_deterministic() {
+    for (name, cfg_json) in cases() {
+        let (mut m, _) = build(&cfg_json);
+        m.set_deterministic(true);
+        let n = TOKENS.len();
+        let slots: Vec<usize> = (0..n).collect();
+        let other: Vec<u32> = TOKENS.iter().rev().copied().collect();
+        let other_slots: Vec<usize> = (n..2 * n).collect();
+        let row = |s: usize, e: usize| RowInput {
+            tokens: &TOKENS[s..e],
+            start: s,
+            kv_indices: &slots[..e],
+            logits: Logits::All,
+        };
+        let mut kv = m.new_kv_pool(2 * n);
+        let alone = m.forward(&[row(0, n)], &mut kv).unwrap().remove(0);
+        let mut kv = m.new_kv_pool(2 * n);
+        let batched = m
+            .forward(
+                &[
+                    RowInput {
+                        tokens: &other,
+                        start: 0,
+                        kv_indices: &other_slots,
+                        logits: Logits::All,
+                    },
+                    row(0, n),
+                ],
+                &mut kv,
+            )
+            .unwrap()
+            .remove(1);
+        assert_eq!(alone, batched, "{name}: batched");
+        let mut kv = m.new_kv_pool(2 * n);
+        let mut chunked = Vec::new();
+        for (s, e) in [(0, 5), (5, 6), (6, n)] {
+            chunked.extend(m.forward(&[row(s, e)], &mut kv).unwrap().remove(0));
+        }
+        assert_eq!(alone, chunked, "{name}: chunked");
+    }
+}
+
 #[test]
 fn unsupported_rope_scaling_is_an_error() {
     let mut cfg = ModelConfig::tiny(32);
-    cfg.rope_scaling = Some(json!({"rope_type": "yarn", "factor": 4.0}));
+    cfg.rope_scaling = Some(json!({"rope_type": "mrope", "factor": 4.0}));
     let err = Llama::random(&cfg, 1, &Device::Cpu)
         .err()
         .unwrap()
         .to_string();
-    assert!(err.contains("yarn"), "{err}");
+    assert!(err.contains("mrope"), "{err}");
+    // LongRoPE factors must cover the rotary dimensions.
+    cfg.rope_scaling = Some(json!({"rope_type": "longrope",
+        "short_factor": [1.0], "long_factor": [1.0]}));
+    let err = Llama::random(&cfg, 1, &Device::Cpu)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("short_factor"), "{err}");
+}
+
+#[test]
+fn unknown_architecture_is_an_error_naming_it() {
+    let mut cfg = ModelConfig::tiny(32);
+    cfg.architectures = vec!["GPTNeoXForCausalLM".into()];
+    let err = Llama::random(&cfg, 1, &Device::Cpu)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("GPTNeoXForCausalLM"), "{err}");
+    // No architecture at all is Llama, and wrappers keep their base.
+    cfg.architectures.clear();
+    assert_eq!(cfg.try_family(), Ok(Family::Llama));
+    cfg.architectures = vec!["Starcoder2ForSequenceClassification".into()];
+    assert_eq!(cfg.try_family(), Ok(Family::Starcoder2));
+    for arch in SUPPORTED_ARCHITECTURES {
+        cfg.architectures = vec![arch.to_string()];
+        assert!(cfg.try_family().is_ok(), "{arch}");
+    }
+}
+
+/// `dynamic` and `longrope` rotate each position with the frequencies of
+/// a sequence ending there: a token's logits do not depend on how many
+/// tokens follow it in the same pass.
+#[test]
+fn length_dependent_rope_is_per_position() {
+    for name in ["llama_dynamic", "phi3_longrope"] {
+        let (_, cfg_json) = cases().into_iter().find(|c| c.0 == name).unwrap();
+        let (m, _) = build(&cfg_json);
+        let run = |n: usize| {
+            let slots: Vec<usize> = (0..n).collect();
+            let mut kv = m.new_kv_pool(32);
+            m.forward(
+                &[RowInput {
+                    tokens: &TOKENS[..n],
+                    start: 0,
+                    kv_indices: &slots,
+                    logits: Logits::All,
+                }],
+                &mut kv,
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let short = run(6);
+        let long = run(TOKENS.len());
+        let diff = max_diff(&short, &long[..short.len()]);
+        assert!(diff < 1e-5, "{name}: {diff}");
+    }
 }
 
 fn max_diff(a: &[f32], b: &[f32]) -> f32 {

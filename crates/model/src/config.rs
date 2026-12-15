@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-/// The parts of a Hugging Face `config.json` the Llama-family runner reads.
+/// The parts of a Hugging Face `config.json` the decoder runner reads.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ModelConfig {
     #[serde(default)]
@@ -31,9 +31,53 @@ pub struct ModelConfig {
     /// `silu` (Llama, Qwen, Mistral) or `gelu_pytorch_tanh` (Gemma).
     #[serde(default, alias = "hidden_activation")]
     pub hidden_act: Option<String>,
-    /// `rope_scaling` (`linear`, `dynamic` is not handled, `llama3`).
+    /// `rope_scaling`: `default`, `linear`, `llama3`, `yarn`, `dynamic`
+    /// (NTK) or `longrope`.
     #[serde(default)]
     pub rope_scaling: Option<serde_json::Value>,
+    /// The same dictionary under the name `transformers` 5 writes; it may
+    /// also hold `rope_theta` and `partial_rotary_factor`.
+    #[serde(default)]
+    pub rope_parameters: Option<serde_json::Value>,
+    /// The pretraining context of a scaled rotary embedding. `transformers`
+    /// prefers this top-level value (Phi-3 writes it) to the one inside
+    /// `rope_scaling`.
+    #[serde(default)]
+    pub original_max_position_embeddings: Option<usize>,
+    /// The fraction of each head the rotary embedding turns (Phi: 0.5).
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f64>,
+    /// LayerNorm epsilon (Cohere, Phi; `norm_epsilon` in StarCoder2).
+    #[serde(default, alias = "norm_epsilon")]
+    pub layer_norm_eps: Option<f64>,
+    /// StarCoder2: biases on every projection (default true).
+    #[serde(default)]
+    pub use_bias: Option<bool>,
+    /// Biases on the MLP projections (Llama, Granite).
+    #[serde(default)]
+    pub mlp_bias: bool,
+    /// Granite: the embeddings are multiplied by this.
+    #[serde(default)]
+    pub embedding_multiplier: Option<f64>,
+    /// Granite: each block's attention and MLP output are multiplied by
+    /// this before the residual add.
+    #[serde(default)]
+    pub residual_multiplier: Option<f64>,
+    /// Granite: the attention score scale (instead of `head_dim^-0.5`).
+    #[serde(default)]
+    pub attention_multiplier: Option<f64>,
+    /// Granite: the logits are divided by this.
+    #[serde(default)]
+    pub logits_scaling: Option<f64>,
+    /// Cohere: the logits are multiplied by this (default 0.0625).
+    #[serde(default)]
+    pub logit_scale: Option<f64>,
+    /// Cohere: per-head LayerNorm on q and k (Command R+).
+    #[serde(default)]
+    pub use_qk_norm: Option<bool>,
+    /// Phi: LayerNorm on q and k (not ported).
+    #[serde(default)]
+    pub qk_layernorm: Option<bool>,
     /// Sliding-window attention width (Mistral, Gemma 2/3, Qwen2 with
     /// `use_sliding_window`).
     #[serde(default)]
@@ -135,6 +179,19 @@ impl Default for ModelConfig {
             eos_token_id: None,
             hidden_act: None,
             rope_scaling: None,
+            rope_parameters: None,
+            original_max_position_embeddings: None,
+            partial_rotary_factor: None,
+            layer_norm_eps: None,
+            use_bias: None,
+            mlp_bias: false,
+            embedding_multiplier: None,
+            residual_multiplier: None,
+            attention_multiplier: None,
+            logits_scaling: None,
+            logit_scale: None,
+            use_qk_norm: None,
+            qk_layernorm: None,
             sliding_window: None,
             use_sliding_window: None,
             max_window_layers: None,
@@ -181,6 +238,66 @@ pub enum Family {
     Qwen3Moe,
     /// Phi-3: fused `qkv_proj` and `gate_up_proj`.
     Phi3,
+    /// OLMo 2: no input norms; RMSNorm on the attention and MLP outputs,
+    /// and on q and k over their full width.
+    Olmo2,
+    /// Granite: Llama with embedding, residual, attention and logit
+    /// multipliers.
+    Granite,
+    /// Cohere Command-R: bias-free LayerNorm, attention and MLP in
+    /// parallel from one norm, interleaved rotary, `logit_scale`.
+    Cohere,
+    /// StarCoder2: LayerNorm with bias, a GeLU MLP (`c_fc`, `c_proj`) and
+    /// biases on every projection.
+    Starcoder2,
+    /// Phi (phi-1/1.5/2): LayerNorm, attention and MLP in parallel, partial
+    /// rotary, `dense` and `fc1`/`fc2` with biases, a biased LM head.
+    Phi,
+}
+
+/// How each layer arranges its norms around attention and the MLP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Block {
+    /// `h += attn(norm(h)); h += mlp(norm(h))`.
+    PreNorm,
+    /// Gemma 2/3: pre-norms plus norms on the attention and MLP outputs.
+    Sandwich,
+    /// OLMo 2: norms on the attention and MLP outputs only.
+    PostNorm,
+    /// Cohere, Phi: `x = norm(h); h += attn(x) + mlp(x)`.
+    Parallel,
+}
+
+/// The normalization layers a family uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormKind {
+    /// RMSNorm (Gemma's `(1 + w)` is folded into the weight at load).
+    Rms,
+    /// LayerNorm (mean-subtracted), with or without a bias.
+    Layer { bias: bool },
+}
+
+/// Normalization of q and k before the rotary embedding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QkNorm {
+    None,
+    /// RMSNorm over each head, one `[head_dim]` weight (Qwen3, Gemma 3).
+    RmsPerHead,
+    /// RMSNorm over all heads together, `[heads * head_dim]` (OLMo 2).
+    RmsFull,
+    /// Bias-free LayerNorm over each head, a `[heads, head_dim]` weight
+    /// (Cohere `use_qk_norm`).
+    LayerPerHead,
+}
+
+/// The MLP activation (Hugging Face `ACT2FN` names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Silu,
+    /// `gelu_pytorch_tanh`, `gelu_new`, `gelu_fast`.
+    GeluTanh,
+    /// `gelu`: the exact (erf) GeLU.
+    GeluErf,
 }
 
 fn default_eps() -> f64 {
@@ -206,7 +323,33 @@ pub const SUPPORTED_ARCHITECTURES: &[&str] = &[
     "Qwen2MoeForCausalLM",
     "Qwen3MoeForCausalLM",
     "Phi3ForCausalLM",
+    "Olmo2ForCausalLM",
+    "GraniteForCausalLM",
+    "CohereForCausalLM",
+    "Starcoder2ForCausalLM",
+    "PhiForCausalLM",
 ];
+
+/// The family of a causal-LM architecture name.
+fn family_of(arch: &str) -> Option<Family> {
+    Some(match arch {
+        "LlamaForCausalLM" | "MistralForCausalLM" | "Qwen2ForCausalLM" => Family::Llama,
+        "Qwen3ForCausalLM" => Family::Qwen3,
+        "GemmaForCausalLM" => Family::Gemma,
+        "Gemma2ForCausalLM" => Family::Gemma2,
+        "Gemma3ForCausalLM" => Family::Gemma3,
+        "MixtralForCausalLM" => Family::Mixtral,
+        "Qwen2MoeForCausalLM" => Family::Qwen2Moe,
+        "Qwen3MoeForCausalLM" => Family::Qwen3Moe,
+        "Phi3ForCausalLM" => Family::Phi3,
+        "Olmo2ForCausalLM" => Family::Olmo2,
+        "GraniteForCausalLM" => Family::Granite,
+        "CohereForCausalLM" => Family::Cohere,
+        "Starcoder2ForCausalLM" => Family::Starcoder2,
+        "PhiForCausalLM" => Family::Phi,
+        _ => return None,
+    })
+}
 
 impl ModelConfig {
     /// A 2-layer model for tests: 4 query heads, 2 KV heads (grouped-query
@@ -231,25 +374,31 @@ impl ModelConfig {
         }
     }
 
-    /// The decoder family of the first supported architecture.
-    pub fn family(&self) -> Family {
-        for a in &self.architectures {
-            let a = base_architecture(a);
-            let f = match a.as_str() {
-                "Qwen3ForCausalLM" => Family::Qwen3,
-                "GemmaForCausalLM" => Family::Gemma,
-                "Gemma2ForCausalLM" => Family::Gemma2,
-                "Gemma3ForCausalLM" => Family::Gemma3,
-                "MixtralForCausalLM" => Family::Mixtral,
-                "Qwen2MoeForCausalLM" => Family::Qwen2Moe,
-                "Qwen3MoeForCausalLM" => Family::Qwen3Moe,
-                "Phi3ForCausalLM" => Family::Phi3,
-                "LlamaForCausalLM" | "MistralForCausalLM" | "Qwen2ForCausalLM" => Family::Llama,
-                _ => continue,
-            };
-            return f;
+    /// The decoder family of the first supported architecture (classifier,
+    /// reward and EAGLE names count as their causal LM). A config that
+    /// names no architecture is Llama; one that names only unknown
+    /// architectures is an error naming them.
+    pub fn try_family(&self) -> Result<Family, String> {
+        if self.architectures.is_empty() {
+            return Ok(Family::Llama);
         }
-        Family::Llama
+        self.architectures
+            .iter()
+            .find_map(|a| family_of(&base_architecture(a)))
+            .ok_or_else(|| {
+                format!(
+                    "unsupported architecture {} (supported: {})",
+                    self.architectures.join(", "),
+                    SUPPORTED_ARCHITECTURES.join(", ")
+                )
+            })
+    }
+
+    /// [`ModelConfig::try_family`] for a config that loaded (an unknown
+    /// architecture never gets this far: [`crate::Llama::load`] refuses
+    /// it).
+    pub fn family(&self) -> Family {
+        self.try_family().unwrap_or(Family::Llama)
     }
 
     /// Gemma-style `(1 + w)` RMSNorm, scaled embeddings and GeLU.
@@ -260,12 +409,14 @@ impl ModelConfig {
         )
     }
 
-    /// Per-head RMSNorm on q and k.
-    pub fn qk_norm(&self) -> bool {
-        matches!(
-            self.family(),
-            Family::Qwen3 | Family::Qwen3Moe | Family::Gemma3
-        )
+    /// How q and k are normalized before the rotary embedding.
+    pub fn qk_norm(&self) -> QkNorm {
+        match self.family() {
+            Family::Qwen3 | Family::Qwen3Moe | Family::Gemma3 => QkNorm::RmsPerHead,
+            Family::Olmo2 => QkNorm::RmsFull,
+            Family::Cohere if self.use_qk_norm == Some(true) => QkNorm::LayerPerHead,
+            _ => QkNorm::None,
+        }
     }
 
     /// Gemma 2/3 norms around attention and the MLP.
@@ -273,12 +424,205 @@ impl ModelConfig {
         matches!(self.family(), Family::Gemma2 | Family::Gemma3)
     }
 
-    /// GeLU (tanh approximation) instead of SiLU in the MLP.
-    pub fn gelu(&self) -> bool {
-        match self.hidden_act.as_deref() {
-            Some(a) => a.starts_with("gelu"),
-            None => self.is_gemma(),
+    /// The arrangement of norms, attention and MLP in a layer.
+    pub fn block(&self) -> Block {
+        match self.family() {
+            Family::Gemma2 | Family::Gemma3 => Block::Sandwich,
+            Family::Olmo2 => Block::PostNorm,
+            Family::Cohere | Family::Phi => Block::Parallel,
+            _ => Block::PreNorm,
         }
+    }
+
+    /// RMSNorm or LayerNorm.
+    pub fn norm_kind(&self) -> NormKind {
+        match self.family() {
+            Family::Cohere => NormKind::Layer { bias: false },
+            Family::Starcoder2 | Family::Phi => NormKind::Layer { bias: true },
+            _ => NormKind::Rms,
+        }
+    }
+
+    /// The epsilon of the family's norms.
+    pub fn norm_eps(&self) -> f64 {
+        match self.norm_kind() {
+            NormKind::Rms => self.rms_norm_eps,
+            NormKind::Layer { .. } => self.layer_norm_eps.unwrap_or(1e-5),
+        }
+    }
+
+    /// The MLP activation. Gemma always runs the tanh GeLU.
+    pub fn act(&self) -> Act {
+        match self.hidden_act.as_deref() {
+            Some("gelu") if !self.is_gemma() => Act::GeluErf,
+            Some(a) if a.starts_with("gelu") => Act::GeluTanh,
+            Some(_) => Act::Silu,
+            None if self.is_gemma() => Act::GeluTanh,
+            None => match self.family() {
+                Family::Starcoder2 | Family::Phi => Act::GeluTanh,
+                _ => Act::Silu,
+            },
+        }
+    }
+
+    /// GeLU (either form) instead of SiLU in the MLP.
+    pub fn gelu(&self) -> bool {
+        self.act() != Act::Silu
+    }
+
+    /// A gated (`act(gate) * up`) MLP; otherwise `act(fc1)` then `fc2`.
+    pub fn gated_mlp(&self) -> bool {
+        !matches!(self.family(), Family::Starcoder2 | Family::Phi)
+    }
+
+    /// Checkpoint names of the MLP's projections: `[gate, up, down]` for a
+    /// gated MLP, `[_, in, out]` otherwise.
+    pub fn mlp_names(&self) -> [&'static str; 3] {
+        match self.family() {
+            Family::Phi => ["", "fc1", "fc2"],
+            Family::Starcoder2 => ["", "c_fc", "c_proj"],
+            _ => ["gate_proj", "up_proj", "down_proj"],
+        }
+    }
+
+    /// The attention output projection's name.
+    pub fn o_name(&self) -> &'static str {
+        if self.family() == Family::Phi {
+            "dense"
+        } else {
+            "o_proj"
+        }
+    }
+
+    /// The final norm's name under `model.`.
+    pub fn final_norm_name(&self) -> &'static str {
+        if self.family() == Family::Phi {
+            "final_layernorm"
+        } else {
+            "norm"
+        }
+    }
+
+    /// Biases on the attention output projection.
+    pub fn o_bias(&self) -> bool {
+        match self.family() {
+            Family::Starcoder2 => self.use_bias.unwrap_or(true),
+            Family::Phi => true,
+            Family::Mixtral | Family::Phi3 | Family::Qwen2Moe => false,
+            _ => self.attention_bias && !self.is_arch("Qwen2ForCausalLM"),
+        }
+    }
+
+    /// Biases on the MLP projections.
+    pub fn mlp_bias(&self) -> bool {
+        match self.family() {
+            Family::Starcoder2 => self.use_bias.unwrap_or(true),
+            Family::Phi => true,
+            Family::Llama | Family::Granite => self.mlp_bias,
+            _ => false,
+        }
+    }
+
+    /// A bias on the LM head (Phi).
+    pub fn lm_head_bias(&self) -> bool {
+        self.family() == Family::Phi
+    }
+
+    /// Families whose checkpoints may leave out `lm_head.weight` and use the
+    /// embedding instead, whatever `tie_word_embeddings` says
+    /// (`transformers` defaults it to true for them).
+    pub fn ties_by_default(&self) -> bool {
+        self.is_gemma() || matches!(self.family(), Family::Cohere | Family::Starcoder2)
+    }
+
+    /// The `rope_scaling` dictionary (or `transformers` 5's
+    /// `rope_parameters`), if any.
+    pub fn rope_params(&self) -> Option<&serde_json::Value> {
+        self.rope_scaling
+            .as_ref()
+            .or(self.rope_parameters.as_ref())
+            .filter(|v| v.is_object())
+    }
+
+    /// The rotary base: `rope_theta`, unless `rope_parameters` holds one.
+    pub fn rope_theta(&self) -> f64 {
+        self.rope_params()
+            .and_then(|p| p.get("rope_theta"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(self.rope_theta)
+    }
+
+    /// The number of dimensions of each head the rotary embedding turns
+    /// (`head_dim * partial_rotary_factor`, as `transformers` rounds it).
+    pub fn rotary_dim(&self) -> usize {
+        let f = self
+            .partial_rotary_factor
+            .or_else(|| {
+                self.rope_params()
+                    .and_then(|p| p.get("partial_rotary_factor"))
+                    .and_then(|v| v.as_f64())
+            })
+            .unwrap_or(if self.family() == Family::Phi {
+                0.5
+            } else {
+                1.0
+            });
+        (self.head_dim() as f64 * f) as usize
+    }
+
+    /// Cohere rotates adjacent pairs `(x[2i], x[2i+1])` instead of the two
+    /// halves of the head.
+    pub fn rope_interleaved(&self) -> bool {
+        self.family() == Family::Cohere
+    }
+
+    /// The pretraining context of a scaled rotary embedding, as
+    /// `transformers` standardizes it: the top-level value, else the one in
+    /// `rope_scaling`, else `max_position_embeddings`.
+    pub fn original_max_positions(&self) -> usize {
+        self.original_max_position_embeddings
+            .or_else(|| {
+                self.rope_params()
+                    .and_then(|p| p.get("original_max_position_embeddings"))
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+            })
+            .unwrap_or(self.max_position_embeddings)
+    }
+
+    /// The factor the embeddings are multiplied by (Gemma: `sqrt(hidden)`,
+    /// Granite: `embedding_multiplier`).
+    pub fn embed_scale(&self) -> Option<f64> {
+        if self.is_gemma() {
+            Some((self.hidden_size as f64).sqrt())
+        } else if self.family() == Family::Granite {
+            self.embedding_multiplier
+        } else {
+            None
+        }
+    }
+
+    /// Granite's `residual_multiplier`.
+    pub fn residual_scale(&self) -> Option<f64> {
+        (self.family() == Family::Granite)
+            .then_some(self.residual_multiplier)
+            .flatten()
+    }
+
+    /// The factor the logits are multiplied by (Granite:
+    /// `1 / logits_scaling`, Cohere: `logit_scale`).
+    pub fn logits_scale(&self) -> Option<f64> {
+        match self.family() {
+            Family::Granite => self.logits_scaling.map(|s| 1.0 / s),
+            Family::Cohere => Some(self.logit_scale.unwrap_or(0.0625)),
+            _ => None,
+        }
+    }
+
+    fn is_arch(&self, name: &str) -> bool {
+        self.architectures
+            .iter()
+            .any(|a| base_architecture(a) == name)
     }
 
     /// The sliding window of layer `i`, if it has one.
@@ -332,8 +676,9 @@ impl ModelConfig {
 
     /// Attention score scale.
     pub fn attn_scale(&self) -> f64 {
-        match self.query_pre_attn_scalar {
-            Some(s) if self.sandwich_norms() => 1.0 / s.sqrt(),
+        match (self.query_pre_attn_scalar, self.attention_multiplier) {
+            (Some(s), _) if self.sandwich_norms() => 1.0 / s.sqrt(),
+            (_, Some(m)) if self.family() == Family::Granite => m,
             _ => 1.0 / (self.head_dim() as f64).sqrt(),
         }
     }
@@ -347,12 +692,13 @@ impl ModelConfig {
             .unwrap_or(self.hidden_size / self.num_attention_heads)
     }
 
+    /// Biases on q, k and v.
     pub fn qkv_bias(&self) -> bool {
-        self.attention_bias
-            || self.architectures.iter().any(|a| {
-                let a = base_architecture(a);
-                a == "Qwen2ForCausalLM" || a == "Qwen2MoeForCausalLM"
-            })
+        match self.family() {
+            Family::Starcoder2 => self.use_bias.unwrap_or(true),
+            Family::Phi | Family::Qwen2Moe => true,
+            _ => self.attention_bias || self.is_arch("Qwen2ForCausalLM"),
+        }
     }
 
     /// The head on top of the decoder, from the architecture name.

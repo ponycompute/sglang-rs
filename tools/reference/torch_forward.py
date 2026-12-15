@@ -3,6 +3,13 @@
 they return: the logits of every prompt position, then a greedy
 continuation with the log-probability of each chosen token.
 
+The prompt runs in one call and each greedy step recomputes the whole
+sequence, except for the length-dependent rotary scalings (`dynamic`,
+`longrope`): `transformers` picks their frequencies from the length of each
+call, and sglang-rs gives position p the frequencies of a sequence of
+length p + 1. For those the script feeds every token, prompt included, one
+at a time through `transformers`' KV cache, which is that same rule.
+
 Usage: python torch_forward.py MODEL_DIR OUT_JSON [STEPS]
 
 MODEL_DIR holds config.json, model.safetensors and tokens.json as
@@ -33,7 +40,14 @@ MODEL_TYPE = {
     "MixtralForCausalLM": "mixtral",
     "Qwen2MoeForCausalLM": "qwen2_moe",
     "Qwen3MoeForCausalLM": "qwen3_moe",
+    "Olmo2ForCausalLM": "olmo2",
+    "GraniteForCausalLM": "granite",
+    "CohereForCausalLM": "cohere",
+    "Starcoder2ForCausalLM": "starcoder2",
+    "PhiForCausalLM": "phi",
 }
+
+LENGTH_DEPENDENT = ("dynamic", "longrope")
 
 
 def main():
@@ -49,21 +63,49 @@ def main():
     with tempfile.TemporaryDirectory() as d:
         json.dump(cfg, open(os.path.join(d, "config.json"), "w"))
         shutil.copy(os.path.join(src, "model.safetensors"), d)
-        model = AutoModelForCausalLM.from_pretrained(
-            d, dtype=torch.float32, attn_implementation="eager"
-        ).eval()
+        model, info = AutoModelForCausalLM.from_pretrained(
+            d, dtype=torch.float32, attn_implementation="eager", output_loading_info=True
+        )
+        model.eval()
+    # Every weight must come from the checkpoint (a missing one would be
+    # randomly initialized and the fixture meaningless).
+    for k in ("missing_keys", "unexpected_keys", "mismatched_keys"):
+        assert not info.get(k), (k, info[k])
+    scaling = cfg.get("rope_scaling") or {}
+    incremental = scaling.get("rope_type", scaling.get("type")) in LENGTH_DEPENDENT
     with torch.no_grad():
-        ids = torch.tensor([tokens])
-        logits = model(ids).logits[0]
         greedy, logprobs = [], []
-        seq = list(tokens)
-        for _ in range(steps):
-            last = model(torch.tensor([seq])).logits[0, -1]
-            lp = torch.log_softmax(last.double(), -1)
-            t = int(torch.argmax(last))
-            greedy.append(t)
-            logprobs.append(float(lp[t]))
-            seq.append(t)
+        if incremental:
+            cache = None
+            rows = []
+
+            def step(t):
+                nonlocal cache
+                out = model(torch.tensor([[t]]), cache=cache, use_cache=True)
+                cache = out.cache
+                return out.logits[0, -1]
+
+            for t in tokens:
+                rows.append(step(t))
+            logits = torch.stack(rows)
+            last = rows[-1]
+            for _ in range(steps):
+                lp = torch.log_softmax(last.double(), -1)
+                t = int(torch.argmax(last))
+                greedy.append(t)
+                logprobs.append(float(lp[t]))
+                last = step(t)
+        else:
+            ids = torch.tensor([tokens])
+            logits = model(ids).logits[0]
+            seq = list(tokens)
+            for _ in range(steps):
+                last = model(torch.tensor([seq])).logits[0, -1]
+                lp = torch.log_softmax(last.double(), -1)
+                t = int(torch.argmax(last))
+                greedy.append(t)
+                logprobs.append(float(lp[t]))
+                seq.append(t)
     json.dump(
         {
             "torch": torch.__version__,

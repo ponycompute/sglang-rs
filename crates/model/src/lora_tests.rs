@@ -40,7 +40,19 @@ fn adapter_for(
     let mut merged = base.clone();
     let mut rng = sglang_test_rng(seed);
     let fused = cfg.family() == Family::Phi3;
-    let projs: Vec<&str> = if fused {
+    let plain: Vec<String>;
+    let projs: Vec<&str> = if !cfg.gated_mlp() {
+        let [_, up, down] = cfg.mlp_names();
+        plain = vec![
+            "self_attn.q_proj".into(),
+            "self_attn.k_proj".into(),
+            "self_attn.v_proj".into(),
+            format!("self_attn.{}", cfg.o_name()),
+            format!("mlp.{up}"),
+            format!("mlp.{down}"),
+        ];
+        plain.iter().map(String::as_str).collect()
+    } else if fused {
         vec![
             "self_attn.qkv_proj",
             "self_attn.o_proj",
@@ -134,6 +146,12 @@ fn lora_matches_merged_weights_for_each_family() {
             json!({"head_dim": 16, "hidden_activation": "gelu_pytorch_tanh", "query_pre_attn_scalar": 16, "sliding_window": 4, "attn_logit_softcapping": 20.0}),
         ),
         ("Phi3ForCausalLM", json!({})),
+        (
+            "Starcoder2ForCausalLM",
+            json!({"tie_word_embeddings": true}),
+        ),
+        ("PhiForCausalLM", json!({})),
+        ("CohereForCausalLM", json!({"tie_word_embeddings": true})),
     ] {
         let c = cfg(arch, extra);
         let base = Llama::random_weights(&c, 7, &dev).unwrap();

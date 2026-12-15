@@ -1,7 +1,9 @@
 //! Model runner for sglang-rs: decoder-only transformers (Llama, Mistral,
-//! Qwen2/3, Gemma 1/2/3, Phi-3, and the Mixtral, Qwen2-MoE and Qwen3-MoE
-//! mixtures of experts) on Candle, reading and writing KV through the scheduler's slot
-//! indices (SGLang's `ModelRunner` + `MHATokenToKVPool`).
+//! Qwen2/3, Gemma 1/2/3, Phi-3, OLMo 2, Granite, Cohere, StarCoder2, Phi,
+//! and the Mixtral, Qwen2-MoE and Qwen3-MoE mixtures of experts) on Candle,
+//! with `linear`, `llama3`, `yarn`, `dynamic` and `longrope` rope scaling,
+//! reading and writing KV through the scheduler's slot indices (SGLang's
+//! `ModelRunner` + `MHATokenToKVPool`).
 //!
 //! LoRA adapters in PEFT's format can be loaded into slots and picked per
 //! row (`Llama::forward_lora`).
@@ -13,8 +15,12 @@ mod config;
 mod kv;
 mod llama;
 mod lora;
+mod rope;
 
-pub use config::{base_architecture, Family, Head, ModelConfig, SUPPORTED_ARCHITECTURES};
+pub use config::{
+    base_architecture, Act, Block, Family, Head, ModelConfig, NormKind, QkNorm,
+    SUPPORTED_ARCHITECTURES,
+};
 pub use kv::{KvDtype, KvPool};
 pub use llama::{Llama, Logits, RowInput};
 pub use lora::{write_random_adapter, LoraAdapter, LoraModule, LORA_TARGET_MODULES};

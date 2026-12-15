@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use sglang_engine::{GenerateRequest, Pooling, PromptLogprob, RequestOutput, SampledToken};
 use sglang_function_call::{format_by_name, parse_complete, CallDelta, Tool, ToolCallParser};
 use sglang_grammar::GrammarSpec;
+use sglang_multimodal::{expand_image_tokens, load_image, ImageItem, Qwen2VlImageProcessor};
 use sglang_reasoning::ReasoningParser;
 use sglang_sampling::{
     CustomLogitProcessor, FinishReason, SamplingParams, WatermarkRequest, WatermarkServerConfig,
@@ -78,8 +79,70 @@ pub struct ServerState {
     bos: Option<u32>,
     /// `--enable-streaming-session`.
     enable_streaming_session: bool,
+    /// Set for a vision-language model: requests may carry images.
+    vision: Option<VisionSetup>,
     created: u64,
     next_id: AtomicU64,
+}
+
+/// What the server needs to take images (a vision-language model).
+#[derive(Debug, Clone)]
+pub struct VisionSetup {
+    /// The checkpoint's `preprocessor_config.json` settings.
+    pub processor: Qwen2VlImageProcessor,
+    /// The model's image placeholder token (`<|image_pad|>`).
+    pub image_token_id: u32,
+}
+
+/// The text Qwen2-VL's chat template writes for each image, which
+/// `/generate` also accepts as `<image>` (SGLang's legacy sentinel).
+pub const IMAGE_PLACEHOLDER: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+/// Loads and preprocesses a prompt's images (SGLang's `load_mm_data` and
+/// the image processor).
+fn load_images(s: &ServerState, srcs: &[String]) -> Result<Vec<ImageItem>> {
+    if srcs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let v = s
+        .vision
+        .as_ref()
+        .ok_or_else(|| AppError::bad("this model does not take images"))?;
+    srcs.iter()
+        .map(|src| {
+            let img = load_image(src).map_err(AppError::bad)?;
+            let out = v.processor.preprocess(&img).map_err(AppError::bad)?;
+            Ok(ImageItem::new(out.pixel_values, out.grid_thw))
+        })
+        .collect()
+}
+
+/// SGLang's `detect_jinja_template_content_format`: a template that
+/// mentions images, video, audio or vision, or loops over a message's
+/// `content`, takes message content as a list of parts ("openai");
+/// otherwise as a string. (SGLang walks the template's syntax tree; this
+/// looks for `for ... in message['content']`-style tags.)
+fn template_takes_parts(src: &str) -> bool {
+    if ["image", "audio", "video", "vision"]
+        .iter()
+        .any(|k| src.contains(k))
+    {
+        return true;
+    }
+    src.split("{%").skip(1).any(|tag| {
+        let tag = tag.split("%}").next().unwrap_or("");
+        let tag = tag.trim_start_matches(['-', '+']).trim_start();
+        tag.starts_with("for ")
+            && ["message", "msg", "m"].iter().any(|v| {
+                [
+                    format!(" in {v}['content']"),
+                    format!(" in {v}[\"content\"]"),
+                    format!(" in {v}.content"),
+                ]
+                .iter()
+                .any(|p| tag.contains(p.as_str()))
+            })
+    })
 }
 
 impl ServerState {
@@ -111,6 +174,7 @@ impl ServerState {
             responses: None,
             sessions: sessions::Sessions::default(),
             enable_streaming_session: false,
+            vision: None,
             bos,
             created: now(),
             next_id: AtomicU64::new(1),
@@ -148,6 +212,13 @@ impl ServerState {
     /// (`--enable-streaming-session`).
     pub fn with_streaming_session(mut self, enable: bool) -> Self {
         self.enable_streaming_session = enable;
+        self
+    }
+
+    /// Lets requests carry images, processed with `processor` (a
+    /// vision-language model).
+    pub fn with_vision(mut self, vision: Option<VisionSetup>) -> Self {
+        self.vision = vision;
         self
     }
 
@@ -659,19 +730,31 @@ async fn generate_inner(
     Json(body): Json<GenerateBody>,
 ) -> Result<Response> {
     let routing_key = body.routing_key.clone();
+    // SGLang's legacy `<image>` sentinel is the model's image placeholder.
+    let text = |t: &str| -> Result<Vec<u32>> {
+        match (&s.vision, body.image_data.is_some()) {
+            (Some(_), true) => encode(&s, &t.replace("<image>", IMAGE_PLACEHOLDER), true),
+            _ => encode(&s, t, true),
+        }
+    };
     let (inputs, batch): (Vec<Vec<u32>>, bool) = match (&body.text, &body.input_ids) {
         (Some(_), Some(_)) => return Err(AppError::bad("give either text or input_ids, not both")),
-        (Some(OneOrManyText::One(t)), None) => (vec![encode(&s, t, true)?], false),
-        (Some(OneOrManyText::Many(ts)), None) => (
-            ts.iter()
-                .map(|t| encode(&s, t, true))
-                .collect::<Result<_>>()?,
-            true,
-        ),
+        (Some(OneOrManyText::One(t)), None) => (vec![text(t)?], false),
+        (Some(OneOrManyText::Many(ts)), None) => {
+            (ts.iter().map(|t| text(t)).collect::<Result<_>>()?, true)
+        }
         (None, Some(IdsOrBatch::One(ids))) => (vec![ids.clone()], false),
         (None, Some(IdsOrBatch::Many(ids))) => (ids.clone(), true),
         (None, None) => return Err(AppError::bad("either text or input_ids should be provided")),
     };
+    let image_srcs = image_lists(&body.image_data, inputs.len(), batch)?;
+    if image_srcs.iter().any(|l| !l.is_empty()) && body.session_params.is_some() {
+        return Err(AppError::bad("images in sessions are not supported"));
+    }
+    let images: Vec<Vec<ImageItem>> = image_srcs
+        .iter()
+        .map(|l| load_images(&s, l))
+        .collect::<Result<_>>()?;
     let params = body.sampling_params.clone().unwrap_or_default();
     let n = params.n.max(1);
     if body.session_id.is_some() && body.session_params.is_some() {
@@ -761,6 +844,7 @@ async fn generate_inner(
                 lora_path: lora_path.clone(),
                 session_id: radix_session.clone(),
                 routed_dp_rank: body.routed_dp_rank,
+                images: images.get(i).cloned().unwrap_or_default(),
             });
         }
     }
@@ -865,6 +949,33 @@ fn per_prompt(v: &Option<OneOrManyText>, i: usize, n: usize, name: &str) -> Resu
         Some(OneOrManyText::Many(ts)) if ts.len() == n => Ok(Some(ts[i].clone())),
         Some(OneOrManyText::Many(_)) => Err(AppError::bad(format!(
             "The length of {name} should be equal to the batch size."
+        ))),
+    }
+}
+
+/// `/generate`'s `image_data` as one list of sources per prompt (SGLang's
+/// `GenerateReqInput` normalization): for one prompt a source or a list;
+/// for a batch one entry (a source, a list or null) per prompt.
+fn image_lists(v: &Option<Value>, prompts: usize, batch: bool) -> Result<Vec<Vec<String>>> {
+    let bad =
+        || AppError::bad("image_data must be a string, a list of strings, or one entry per prompt");
+    let list = |v: &Value| -> Result<Vec<String>> {
+        match v {
+            Value::Null => Ok(Vec::new()),
+            Value::String(s) => Ok(vec![s.clone()]),
+            Value::Array(a) => a
+                .iter()
+                .map(|x| x.as_str().map(str::to_string).ok_or_else(bad))
+                .collect(),
+            _ => Err(bad()),
+        }
+    };
+    match v {
+        None | Some(Value::Null) => Ok(vec![Vec::new(); prompts]),
+        Some(v) if !batch => Ok(vec![list(v)?]),
+        Some(Value::Array(a)) if a.len() == prompts => a.iter().map(list).collect(),
+        Some(_) => Err(AppError::bad(format!(
+            "image_data needs one entry per prompt ({prompts})"
         ))),
     }
 }
@@ -1201,6 +1312,7 @@ async fn completions(
                 lora_path: lora_path.clone(),
                 session_id: None,
                 routed_dp_rank,
+                images: Vec::new(),
             });
         }
     }
@@ -1313,26 +1425,58 @@ fn total_usage(per_choice: &[(usize, usize, usize)], n: usize) -> Usage {
 // ---------------------------------------------------------------------------
 // /v1/chat/completions
 
-fn chat_messages_json(msgs: &[ChatMessageIn]) -> Result<Value> {
+/// The messages as the chat template reads them. With `as_parts` (an
+/// "openai"-format template), list content stays a list, with each image
+/// part reduced to `{"type": "image"}` and its URL appended to `images`, as
+/// SGLang's `process_content_for_template_format` does; otherwise text parts
+/// are joined into a string.
+fn chat_messages_json(
+    msgs: &[ChatMessageIn],
+    as_parts: bool,
+    images: &mut Vec<String>,
+) -> Result<Value> {
     let mut out = Vec::new();
     for m in msgs {
         let content = match &m.content {
-            None => String::new(),
-            Some(Content::Text(t)) => t.clone(),
+            None => json!(""),
+            Some(Content::Text(t)) => json!(t),
             Some(Content::Parts(parts)) => {
                 let mut text = String::new();
+                let mut list = Vec::new();
                 for p in parts {
                     match p["type"].as_str() {
-                        Some("text") => text.push_str(p["text"].as_str().unwrap_or("")),
+                        Some("text") | Some("input_text") => {
+                            let t = p["text"].as_str().unwrap_or("");
+                            text.push_str(t);
+                            list.push(json!({"type": "text", "text": t}));
+                        }
+                        Some("image_url") | Some("input_image") if as_parts => {
+                            let url = match &p["image_url"] {
+                                Value::String(u) => Some(u.as_str()),
+                                v => v["url"].as_str(),
+                            }
+                            .ok_or_else(|| AppError::bad("an image_url part needs a url"))?;
+                            images.push(url.to_string());
+                            list.push(json!({"type": "image"}));
+                        }
+                        Some("image_url") | Some("input_image") => {
+                            return Err(AppError::bad(
+                                "this model's chat template does not take images",
+                            ))
+                        }
                         other => {
                             return Err(AppError::bad(format!(
-                                "content part type {} is not supported (text only)",
+                                "content part type {} is not supported (text and images only)",
                                 other.unwrap_or("?")
                             )))
                         }
                     }
                 }
-                text
+                if as_parts {
+                    Value::Array(list)
+                } else {
+                    json!(text)
+                }
             }
         };
         let mut obj = m.rest.clone();
@@ -1615,16 +1759,27 @@ fn reasoning_keeps_special_tokens(name: &str, req: &ChatRequest) -> bool {
     }
 }
 
-fn render_chat(template: &ChatTemplate, req: &ChatRequest, tools: &ToolSetup) -> Result<String> {
-    let msgs = chat_messages_json(&req.messages)?;
-    template
+/// The rendered prompt and the sources of the images it holds, in order.
+fn render_chat(
+    template: &ChatTemplate,
+    req: &ChatRequest,
+    tools: &ToolSetup,
+) -> Result<(String, Vec<String>)> {
+    let mut images = Vec::new();
+    let msgs = chat_messages_json(
+        &req.messages,
+        template_takes_parts(template.source()),
+        &mut images,
+    )?;
+    let prompt = template
         .render_with_kwargs(
             &msgs,
             true,
             tools.template_tools.as_ref(),
             req.chat_template_kwargs.as_ref(),
         )
-        .map_err(|e| AppError::bad(e.to_string()))
+        .map_err(|e| AppError::bad(e.to_string()))?;
+    Ok((prompt, images))
 }
 
 /// The prompt ids a chat body would run with (for token counting).
@@ -1643,8 +1798,21 @@ pub(crate) fn chat_prompt_ids(
         .as_ref()
         .ok_or_else(|| compat::ChatError::bad("this model has no chat template"))?;
     let tools = tool_setup(s, &req).map_err(err)?;
-    let prompt = render_chat(template, &req, &tools).map_err(err)?;
-    encode(s, &prompt, false).map_err(err)
+    let (prompt, srcs) = render_chat(template, &req, &tools).map_err(err)?;
+    let ids = encode(s, &prompt, false).map_err(err)?;
+    if srcs.is_empty() {
+        return Ok(ids);
+    }
+    // Count each image as the tokens it expands to.
+    let images = load_images(s, &srcs).map_err(err)?;
+    let v = s.vision.as_ref().expect("load_images checked");
+    let counts: Vec<usize> = images
+        .iter()
+        .map(|i| v.processor.num_tokens(i.grid_thw))
+        .collect();
+    expand_image_tokens(&ids, v.image_token_id, &counts)
+        .map(|(ids, _)| ids)
+        .map_err(compat::ChatError::bad)
 }
 
 async fn chat_completions(
@@ -1662,7 +1830,8 @@ async fn chat_completions(
         return Err(AppError::bad("messages is empty"));
     }
     let tools = Arc::new(tool_setup(&s, &req)?);
-    let prompt = render_chat(template, &req, &tools)?;
+    let (prompt, image_srcs) = render_chat(template, &req, &tools)?;
+    let images = load_images(&s, &image_srcs)?;
     let reasoning = reasoning_setup(&s, &req, &prompt).map(Arc::new);
     let ids = encode(&s, &prompt, false)?;
     let constraint = match &tools.constraint {
@@ -1719,6 +1888,7 @@ async fn chat_completions(
             lora_path: lora_path.clone(),
             session_id: None,
             routed_dp_rank,
+            images: images.clone(),
         })
         .collect();
     let id = s.id("chatcmpl");

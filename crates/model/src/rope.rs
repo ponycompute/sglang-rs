@@ -61,11 +61,14 @@ pub(crate) fn rope_kind<'a>(cfg: &ModelConfig, sc: Option<&'a Value>) -> &'a str
         .and_then(Value::as_str)
         .unwrap_or("default");
     // Phi-3 configs from before LongRoPE had its name; SGLang and vLLM read
-    // `deepseek_yarn` as YaRN.
+    // `deepseek_yarn` as YaRN; Qwen2-VL's `mrope` computes its frequencies
+    // as `default` (`transformers` renames it so).
     if cfg.family() == Family::Phi3 && matches!(kind, "su" | "yarn") {
         "longrope"
     } else if kind == "deepseek_yarn" {
         "yarn"
+    } else if kind == "mrope" && cfg.family() == Family::Qwen2Vl {
+        "default"
     } else {
         kind
     }

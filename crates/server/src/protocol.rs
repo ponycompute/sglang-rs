@@ -84,8 +84,8 @@ pub struct CompletionRequest {
     pub extras: Extras,
 }
 
-/// Message content: a string or a list of parts (only text parts are
-/// supported).
+/// Message content: a string or a list of parts (text, and images for a
+/// vision-language model).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Content {
@@ -192,6 +192,11 @@ pub struct GenerateBody {
     /// The data-parallel replica to run on.
     #[serde(default)]
     pub routed_dp_rank: Option<i64>,
+    /// Images for a vision-language model: one source (a `data:` URL, a
+    /// file path or base64) or a list of them for one prompt; for a batch,
+    /// one entry (a source or a list) per prompt.
+    #[serde(default)]
+    pub image_data: Option<Value>,
     /// A built-in custom logit processor: one name, or one per prompt.
     #[serde(default)]
     pub custom_logit_processor: Option<OneOrManyText>,

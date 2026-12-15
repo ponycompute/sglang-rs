@@ -237,15 +237,27 @@ fn load_chat_template(
         None => {
             let Some(dir) = dir else { return Ok(None) };
             let p = dir.join("tokenizer_config.json");
-            match std::fs::read_to_string(&p) {
-                Ok(json) => match ChatTemplate::from_tokenizer_config(&json) {
-                    Ok(t) => Ok(Some(t)),
-                    Err(e) => {
-                        eprintln!("no chat template ({e}); /v1/chat/completions will return 400");
-                        Ok(None)
-                    }
-                },
-                Err(_) => Ok(None),
+            let found = match std::fs::read_to_string(&p) {
+                Ok(json) => ChatTemplate::from_tokenizer_config(&json),
+                Err(e) => Err(sglang_tokenizer::ChatTemplateError(e.to_string())),
+            };
+            // Vision-language checkpoints may keep the template beside the
+            // processor (`chat_template.jinja`, `chat_template.json`).
+            let found = found.or_else(|e| {
+                if let Ok(src) = std::fs::read_to_string(dir.join("chat_template.jinja")) {
+                    return ChatTemplate::new(&src, None, None);
+                }
+                match std::fs::read_to_string(dir.join("chat_template.json")) {
+                    Ok(json) => ChatTemplate::from_tokenizer_config(&json),
+                    Err(_) => Err(e),
+                }
+            });
+            match found {
+                Ok(t) => Ok(Some(t)),
+                Err(e) => {
+                    eprintln!("no chat template ({e}); /v1/chat/completions will return 400");
+                    Ok(None)
+                }
             }
         }
     }
@@ -333,7 +345,9 @@ fn main() -> Result<(), String> {
                 Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
             let cfg_json =
                 std::fs::read_to_string(dir.join("config.json")).map_err(|e| e.to_string())?;
-            let cfg: ModelConfig = serde_json::from_str(&cfg_json).map_err(|e| e.to_string())?;
+            let cfg = ModelConfig::from_json(
+                serde_json::from_str(&cfg_json).map_err(|e| e.to_string())?,
+            )?;
             let name = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -641,6 +655,28 @@ fn main() -> Result<(), String> {
         return Err("--dp-size must be at least 1".into());
     }
     let lb_method = LoadBalanceMethod::parse(&a.load_balance_method)?;
+    // A vision-language model takes images, processed with the
+    // checkpoint's `preprocessor_config.json` (defaults without one).
+    let vision = match (&model_cfg, &a.model_path) {
+        (Some(c), Some(dir)) if c.vision_config.is_some() => {
+            let image_token_id = c
+                .image_token_id
+                .ok_or("a vision-language config needs image_token_id")?;
+            let processor = match std::fs::read(dir.join("preprocessor_config.json")) {
+                Ok(b) => {
+                    let v: serde_json::Value = serde_json::from_slice(&b)
+                        .map_err(|e| format!("preprocessor_config.json: {e}"))?;
+                    sglang_multimodal::Qwen2VlImageProcessor::from_config(&v)
+                }
+                Err(_) => Default::default(),
+            };
+            Some(sglang_server::VisionSetup {
+                processor,
+                image_token_id,
+            })
+        }
+        _ => None,
+    };
     let engine = EngineHandle::spawn_replicas(
         a.dp_size,
         lb_method,
@@ -757,6 +793,7 @@ fn main() -> Result<(), String> {
     .with_metrics(metrics)
     .with_response_store(a.enable_response_store)
     .with_streaming_session(a.enable_streaming_session)
+    .with_vision(vision)
     .with_embedding_pooling(match a.embedding_pooling.as_str() {
         "mean" => sglang_engine::Pooling::Mean,
         "cls" => sglang_engine::Pooling::Cls,

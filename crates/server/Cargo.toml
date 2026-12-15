@@ -24,6 +24,7 @@ sglang-function-call = { path = "../function-call" }
 sglang-reasoning = { path = "../reasoning" }
 sglang-grammar = { path = "../grammar", default-features = false }
 sglang-model = { path = "../model" }
+sglang-multimodal = { path = "../multimodal" }
 sglang-sampling = { path = "../sampling" }
 sglang-scheduler = { path = "../scheduler" }
 sglang-tokenizer = { path = "../tokenizer" }

@@ -2813,3 +2813,228 @@ async fn data_parallel_rank_header_and_bad_ranks() {
         StatusCode::BAD_REQUEST
     );
 }
+
+// ---------------------------------------------------------------------------
+// Images (Qwen2-VL)
+
+/// Qwen2-VL-Instruct's chat template.
+const QWEN2_VL_TEMPLATE: &str = "{% set image_count = namespace(value=0) %}{% set video_count = namespace(value=0) %}{% for message in messages %}{% if loop.first and message['role'] != 'system' %}<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n{% endif %}<|im_start|>{{ message['role'] }}\n{% if message['content'] is string %}{{ message['content'] }}<|im_end|>\n{% else %}{% for content in message['content'] %}{% if content['type'] == 'image' or 'image' in content or 'image_url' in content %}{% set image_count.value = image_count.value + 1 %}{% if add_vision_id %}Picture {{ image_count.value }}: {% endif %}<|vision_start|><|image_pad|><|vision_end|>{% elif content['type'] == 'video' or 'video' in content %}{% set video_count.value = video_count.value + 1 %}{% if add_vision_id %}Video {{ video_count.value }}: {% endif %}<|vision_start|><|video_pad|><|vision_end|>{% elif 'text' in content %}{{ content['text'] }}{% endif %}{% endfor %}<|im_end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+
+fn vl_app() -> (Router, Arc<sglang_tokenizer::Tokenizer>) {
+    let tok = Arc::new(sglang_tokenizer::testing::vision_test_tokenizer());
+    let id = |t: &str| tok.token_to_id(t).unwrap();
+    let cfg = json!({
+        "architectures": ["Qwen2VLForConditionalGeneration"], "vocab_size": tok.vocab_size(),
+        "hidden_size": 64, "intermediate_size": 96, "num_hidden_layers": 2,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "max_position_embeddings": 512,
+        "use_sliding_window": false, "eos_token_id": id("<|im_end|>"),
+        "vision_start_token_id": id("<|vision_start|>"), "vision_end_token_id": id("<|vision_end|>"),
+        "image_token_id": id("<|image_pad|>"),
+        "rope_scaling": {"type": "mrope", "mrope_section": [2, 3, 3]},
+        "vision_config": {"depth": 1, "embed_dim": 32, "hidden_size": 64, "mlp_ratio": 2,
+            "num_heads": 2, "patch_size": 14, "spatial_merge_size": 2, "temporal_patch_size": 2}
+    });
+    let t2 = tok.clone();
+    let engine = EngineHandle::spawn(move || {
+        let cfg = ModelConfig::from_json(cfg).unwrap();
+        let model = Llama::random(&cfg, 5, &sglang_model::test_device()).unwrap();
+        Engine::new(model, t2, EngineConfig::new(1024)).unwrap()
+    })
+    .unwrap();
+    let state = ServerState::new(
+        engine,
+        tok.clone(),
+        Some(ChatTemplate::new(QWEN2_VL_TEMPLATE, None, None).unwrap()),
+        "tiny-vl".into(),
+        "dummy".into(),
+        512,
+        json!({"load_format": "dummy"}),
+    )
+    .with_vision(Some(VisionSetup {
+        processor: sglang_multimodal::Qwen2VlImageProcessor::default(),
+        image_token_id: id("<|image_pad|>"),
+    }));
+    (router(Arc::new(state)), tok)
+}
+
+/// A fixture PNG of the image-processor tests (45x31: six image tokens
+/// after `smart_resize`) as a path and as a `data:` URL.
+fn fixture_image() -> (String, String) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../multimodal/tests/data/rgb_45x31.png")
+        .canonicalize()
+        .unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for c in bytes.chunks(3) {
+        let n = c.iter().fold(0u32, |a, &b| (a << 8) | b as u32) << (8 * (3 - c.len()));
+        for k in 0..4 {
+            b64.push(if k <= c.len() {
+                T[(n >> (18 - 6 * k)) as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+    }
+    (
+        path.display().to_string(),
+        format!("data:image/png;base64,{b64}"),
+    )
+}
+
+#[tokio::test]
+async fn chat_with_images_from_data_urls_and_files() {
+    let (app, tok) = vl_app();
+    let (path, url) = fixture_image();
+    let body = |src: &str| {
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is "},
+            {"type": "image_url", "image_url": {"url": src}},
+            {"type": "text", "text": " this?"}]}],
+            "max_tokens": 4, "temperature": 0, "ignore_eos": true})
+    };
+    let (st, a) = post(&app, "/v1/chat/completions", body(&url)).await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    let rendered = "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nwhat is <|vision_start|><|image_pad|><|vision_end|> this?<|im_end|>\n<|im_start|>assistant\n";
+    let k = tok.encode(rendered, false).unwrap().len();
+    // The placeholder becomes the image's six tokens.
+    assert_eq!(a["usage"]["prompt_tokens"], json!(k - 1 + 6));
+    assert_eq!(a["usage"]["completion_tokens"], json!(4));
+    // The same image from a file: the same answer, every prompt token but
+    // the last from the prefix cache.
+    let (st, b) = post(&app, "/v1/chat/completions", body(&path)).await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(
+        a["choices"][0]["message"]["content"],
+        b["choices"][0]["message"]["content"]
+    );
+    assert_eq!(
+        b["usage"]["prompt_tokens_details"]["cached_tokens"],
+        json!(k - 1 + 6 - 1)
+    );
+    // Anthropic image blocks arrive as the same image.
+    let b64 = url.split_once(',').unwrap().1;
+    let (st, m) = post(
+        &app,
+        "/v1/messages",
+        json!({"model": "tiny-vl", "max_tokens": 2, "messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+            {"type": "text", "text": "hi"}]}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m}");
+    // count_tokens counts the image's tokens.
+    let (st, c) = post(
+        &app,
+        "/v1/messages/count_tokens",
+        json!({"model": "tiny-vl", "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "what is "},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+            {"type": "text", "text": " this?"}]}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    assert_eq!(c["input_tokens"], json!(k - 1 + 6));
+    // The Responses API's input_image parts.
+    let (st, r) = post(
+        &app,
+        "/v1/responses",
+        json!({"model": "tiny-vl", "max_output_tokens": 2, "input": [{"role": "user",
+            "content": [{"type": "input_text", "text": "what is "},
+                {"type": "input_image", "image_url": url}, {"type": "input_text", "text": " this?"}]}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r}");
+    assert_eq!(r["usage"]["input_tokens"], json!(k - 1 + 6));
+    // Errors: a bad image and a missing file are the client's fault.
+    let (st, e) = post(
+        &app,
+        "/v1/chat/completions",
+        body("data:image/png;base64,AAAA"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    let (st, _) = post(
+        &app,
+        "/v1/chat/completions",
+        body("https://example.com/x.png"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn generate_takes_image_data() {
+    let (app, tok) = vl_app();
+    let (path, url) = fixture_image();
+    let k = tok
+        .encode(
+            "look <|vision_start|><|image_pad|><|vision_end|> here",
+            true,
+        )
+        .unwrap()
+        .len();
+    let (st, a) = post(
+        &app,
+        "/generate",
+        json!({"text": "look <image> here", "image_data": url, "sampling_params": greedy(3)}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    assert_eq!(a["meta_info"]["prompt_tokens"], json!(k - 1 + 6));
+    // The same prompt written with the placeholder, the image as a list.
+    let (st, b) = post(
+        &app,
+        "/generate",
+        json!({"text": "look <|vision_start|><|image_pad|><|vision_end|> here",
+            "image_data": [path], "sampling_params": greedy(3)}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b}");
+    assert_eq!(a["output_ids"], b["output_ids"]);
+    // A batch with an image for the first prompt only.
+    let (st, c) = post(
+        &app,
+        "/generate",
+        json!({"text": ["look <image> here", "no image"], "image_data": [url, null],
+            "sampling_params": greedy(2)}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{c}");
+    assert_eq!(c[0]["output_ids"].as_array().unwrap().len(), 2);
+    // Two images for one placeholder.
+    let (st, e) = post(
+        &app,
+        "/generate",
+        json!({"text": "look <image>", "image_data": [url, url], "sampling_params": greedy(1)}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+}
+
+#[tokio::test]
+async fn text_models_refuse_images() {
+    let app = app();
+    let (_, url) = fixture_image();
+    let (st, e) = post(
+        &app,
+        "/v1/chat/completions",
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}}]}], "max_tokens": 1}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    let (st, e) = post(
+        &app,
+        "/generate",
+        json!({"text": "a", "image_data": url, "sampling_params": greedy(1)}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{e}");
+    assert!(template_takes_parts(QWEN2_VL_TEMPLATE));
+    assert!(template_takes_parts(
+        "{%- for part in message.content %}{{ part.text }}{% endfor %}"
+    ));
+    assert!(!template_takes_parts(PLAIN_CHAT_TEMPLATE));
+}

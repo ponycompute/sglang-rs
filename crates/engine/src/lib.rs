@@ -24,6 +24,7 @@ use lora_registry::{read_adapter, LoraRegistry};
 use sglang_grammar::{GrammarBackend, GrammarConfig, GrammarSpec};
 pub use sglang_model::KvDtype;
 use sglang_model::{Device, Llama, LoraAdapter, ModelConfig};
+use sglang_multimodal::{expand_image_tokens, mrope_positions, ImageItem, MultimodalInputs};
 use sglang_sampling::{
     check_finish, stop_tokens, CustomLogitProcessor, FinishReason, SamplingParams, SplitMix64,
     WatermarkSettings,
@@ -35,9 +36,10 @@ use sglang_tokenizer::{IncrementalDetokenizer, StopMatch, StopStrings, Tokenizer
 pub use lora_registry::{LoraConfig, LoraInfo};
 pub use ngram::{propose as ngram_propose, NgramConfig};
 pub use runner::SampledToken;
-use runner::{RowKind, RowPlan, RowResult, Runner, RunnerMsg, SamplerInit, ScorePlan};
+use runner::{MmInit, RowKind, RowPlan, RowResult, Runner, RunnerMsg, SamplerInit, ScorePlan};
 
 pub use sglang_grammar::Backend as GrammarBackendKind;
+pub use sglang_multimodal;
 pub use sglang_sampling;
 
 /// Engine settings (the server arguments that shape the loop).
@@ -128,6 +130,11 @@ pub struct GenerateRequest {
     /// The data-parallel replica to run on (SGLang's `routed_dp_rank`).
     /// Read by the server's data-parallel router; the engine ignores it.
     pub routed_dp_rank: Option<i64>,
+    /// Preprocessed images for a vision-language model, in prompt order.
+    /// Each run of the model's image token in `input_ids` is one image's
+    /// placeholder and is expanded to that image's token count (as
+    /// SGLang's processor matches `<|vision_start|>(<|image_pad|>)+`).
+    pub images: Vec<ImageItem>,
 }
 
 /// The radix-cache namespace of `extra_key` and `cache_salt`.
@@ -135,6 +142,15 @@ fn cache_namespace(extra_key: &Option<String>, cache_salt: &Option<String>) -> O
     let k = extra_key.as_deref().filter(|k| !k.is_empty());
     let s = cache_salt.as_deref().filter(|s| !s.is_empty());
     (k.is_some() || s.is_some()).then(|| format!("{}\u{0}{}", k.unwrap_or(""), s.unwrap_or("")))
+}
+
+/// A request's images, ready for the scheduler and the runner.
+struct PreparedImages {
+    inputs: MultimodalInputs,
+    /// M-RoPE position of each prompt token.
+    positions: Vec<[u32; 3]>,
+    /// Added to the index of each token after the prompt.
+    delta: i64,
 }
 
 /// How an embedding is pooled from the final hidden states (SGLang's
@@ -434,6 +450,11 @@ pub struct Engine {
     model_cfg: ModelConfig,
     device: Device,
     loras: LoraRegistry,
+    /// The model has a vision tower.
+    multimodal: bool,
+    /// Drafts come from a draft model or an EAGLE head (which take no
+    /// images).
+    draft_model: bool,
 }
 
 impl Engine {
@@ -472,6 +493,8 @@ impl Engine {
         let device = model.device().clone();
         let embed_dim = model.hidden_output_dim();
         let classifier = model.is_classifier();
+        let multimodal = model.is_multimodal();
+        let draft_model = draft.is_some();
         let mut eos = mcfg.eos_token_ids();
         if eos.is_empty() {
             eos = tokenizer.eos_token_ids();
@@ -593,6 +616,8 @@ impl Engine {
             model_cfg: mcfg,
             device,
             loras: LoraRegistry::new(cfg.lora),
+            multimodal,
+            draft_model,
         })
     }
 
@@ -657,6 +682,13 @@ impl Engine {
                 }
             }
         }
+        let mm = if req.images.is_empty() {
+            None
+        } else {
+            let (ids, mm) = self.prepare_images(&req)?;
+            req.input_ids = ids;
+            Some(mm)
+        };
         let mut params = req.sampling_params;
         params.normalize();
         params
@@ -746,10 +778,21 @@ impl Engine {
             ));
         }
 
+        // The scheduler and the prefix cache see each image's tokens as
+        // pad values derived from the image (SGLang's `pad_input_ids`).
+        let sched_ids = match &mm {
+            Some(m) => {
+                if let Some(ns) = m.inputs.cache_namespace() {
+                    namespace = Some(format!("{}\u{2}{ns}", namespace.unwrap_or_default()));
+                }
+                m.inputs.pad_input_ids(&req.input_ids)
+            }
+            None => req.input_ids.clone(),
+        };
         let rid = self.next_rid;
         self.next_rid += 1;
         self.clock += 1;
-        let sreq = Request::new(rid, req.input_ids.clone(), max_new.max(1), self.clock)
+        let sreq = Request::new(rid, sched_ids, max_new.max(1), self.clock)
             .with_priority(req.priority)
             .with_extra_key(namespace)
             .with_lora_id(lora.map(|l| l.id))
@@ -787,6 +830,12 @@ impl Engine {
             watermark: req.watermark.clone(),
             lora: lora.map(|l| l.slot),
             params: params.clone(),
+            mm: mm.map(|m| MmInit {
+                images: m.inputs.images,
+                spans: m.inputs.offsets,
+                positions: m.positions,
+                delta: m.delta,
+            }),
         };
         self.send(RunnerMsg::Add(rid, Box::new(init)));
         self.states.insert(
@@ -820,6 +869,51 @@ impl Engine {
             },
         );
         Ok(rid)
+    }
+
+    /// Expands a request's image placeholders and works out what its images
+    /// need from the scheduler and the runner (SGLang's processor output:
+    /// offsets, M-RoPE positions and their delta).
+    fn prepare_images(
+        &self,
+        req: &GenerateRequest,
+    ) -> Result<(Vec<u32>, PreparedImages), EngineError> {
+        let bad = |m: &str| EngineError::InvalidRequest(m.to_string());
+        let cfg = &self.model_cfg;
+        let (Some(vc), Some(image_id), true) =
+            (&cfg.vision_config, cfg.image_token_id, self.multimodal)
+        else {
+            return Err(bad("this model does not take images"));
+        };
+        if req.session_id.is_some() {
+            return Err(bad("images in sessions are not supported"));
+        }
+        if self.draft_model {
+            return Err(bad(
+                "images are not supported with a draft model or an EAGLE head",
+            ));
+        }
+        let merge = vc.spatial_merge_size;
+        let counts: Vec<usize> = req.images.iter().map(|i| i.num_tokens(merge)).collect();
+        let (ids, spans) = expand_image_tokens(&req.input_ids, image_id, &counts)
+            .map_err(EngineError::InvalidRequest)?;
+        let grids: Vec<[usize; 3]> = req.images.iter().map(|i| i.grid_thw).collect();
+        let start = cfg
+            .vision_start_token_id
+            .ok_or_else(|| bad("the model config has no vision_start_token_id"))?;
+        let (positions, delta) = mrope_positions(&ids, image_id, start, &grids, merge)
+            .map_err(EngineError::InvalidRequest)?;
+        Ok((
+            ids,
+            PreparedImages {
+                inputs: MultimodalInputs {
+                    images: req.images.clone(),
+                    offsets: spans,
+                },
+                positions,
+                delta,
+            },
+        ))
     }
 
     /// Stops a request; its last output reports `Abort`.

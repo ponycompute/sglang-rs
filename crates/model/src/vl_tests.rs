@@ -1,10 +1,11 @@
-//! Qwen2-VL against `transformers` on PyTorch
+//! Qwen2-VL and Qwen2.5-VL against `transformers` on PyTorch
 //! (`tools/reference/qwen2_vl_forward.py`): the vision tower's image
 //! embeddings, M-RoPE positions, prompt logits and a greedy continuation
-//! for a seeded random model and two images from the image-processor
+//! for seeded random models and two images from the image-processor
 //! fixtures. Regenerate with
-//! `SGLANG_RS_REF_DIR=/tmp/ref cargo test -p sglang-model dump_reference_qwen2_vl -- --ignored`
-//! and `python tools/reference/qwen2_vl_forward.py /tmp/ref/qwen2_vl crates/model/tests/data/torch/qwen2_vl.json`.
+//! `SGLANG_RS_REF_DIR=/tmp/ref cargo test -p sglang-model dump_reference_vl -- --ignored`
+//! and, for each case NAME,
+//! `python tools/reference/qwen2_vl_forward.py /tmp/ref/NAME crates/model/tests/data/torch/NAME.json`.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -23,7 +24,21 @@ const IMAGE: u32 = 62;
 const TOKENS: [u32; 13] = [
     3, 17, START, IMAGE, END, 42, 9, START, IMAGE, END, 33, 5, 21,
 ];
-const IMAGES: [&str; 2] = ["rgb_45x31.png", "rgba_60x50.png"];
+/// (fixture name, config, images) for each vision-language family.
+fn cases() -> Vec<(&'static str, Value, [&'static str; 2])> {
+    // Qwen2.5-VL: windows of 2x2 merge units (56 pixels), full attention in
+    // block 1; the 2x3 and 2x4 merged grids span two windows each.
+    let mut v25 = config();
+    v25["architectures"] = json!(["Qwen2_5_VLForConditionalGeneration"]);
+    v25["vision_config"] = json!({"depth": 3, "hidden_size": 32, "out_hidden_size": 64,
+        "intermediate_size": 48, "num_heads": 2, "in_chans": 3, "patch_size": 14,
+        "spatial_merge_size": 2, "temporal_patch_size": 2, "hidden_act": "silu",
+        "window_size": 56, "fullatt_block_indexes": [1], "tokens_per_second": 2});
+    vec![
+        ("qwen2_vl", config(), ["rgb_45x31.png", "rgba_60x50.png"]),
+        ("qwen2_5_vl", v25, ["rgb_45x31.png", "gray_100x64.png"]),
+    ]
+}
 
 fn config() -> Value {
     json!({
@@ -47,15 +62,10 @@ fn image_path(name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
-fn model() -> Llama {
-    let cfg = ModelConfig::from_json(config()).unwrap();
-    Llama::random(&cfg, SEED, &crate::test_device()).unwrap()
-}
-
 /// The prompt's images through the image processor: pixel values and grid.
-fn images() -> Vec<(Vec<f32>, [usize; 3])> {
+fn images(files: &[&str]) -> Vec<(Vec<f32>, [usize; 3])> {
     let p = Qwen2VlImageProcessor::default();
-    IMAGES
+    files
         .iter()
         .map(|f| {
             let img = load_image(image_path(f).to_str().unwrap()).unwrap();
@@ -67,27 +77,29 @@ fn images() -> Vec<(Vec<f32>, [usize; 3])> {
 
 #[test]
 #[ignore]
-fn dump_reference_qwen2_vl() {
-    let dir =
-        std::path::PathBuf::from(std::env::var("SGLANG_RS_REF_DIR").unwrap()).join("qwen2_vl");
-    let cfg = ModelConfig::from_json(config()).unwrap();
-    let w = Llama::random_weights(&cfg, SEED, &crate::test_device()).unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("config.json"), config().to_string()).unwrap();
-    candle_core::safetensors::save(&w, dir.join("model.safetensors")).unwrap();
-    let paths: Vec<String> = IMAGES
-        .iter()
-        .map(|f| image_path(f).canonicalize().unwrap().display().to_string())
-        .collect();
-    std::fs::write(
-        dir.join("request.json"),
-        json!({"tokens": TOKENS, "images": paths, "processor": {}}).to_string(),
-    )
-    .unwrap();
+fn dump_reference_vl() {
+    for (name, cfg_json, files) in cases() {
+        let dir = std::path::PathBuf::from(std::env::var("SGLANG_RS_REF_DIR").unwrap()).join(name);
+        let cfg = ModelConfig::from_json(cfg_json.clone()).unwrap();
+        let w = Llama::random_weights(&cfg, SEED, &crate::test_device()).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), cfg_json.to_string()).unwrap();
+        candle_core::safetensors::save(&w, dir.join("model.safetensors")).unwrap();
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| image_path(f).canonicalize().unwrap().display().to_string())
+            .collect();
+        std::fs::write(
+            dir.join("request.json"),
+            json!({"tokens": TOKENS, "images": paths, "processor": {}}).to_string(),
+        )
+        .unwrap();
+    }
 }
 
-fn fixture() -> Value {
-    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/torch/qwen2_vl.json");
+fn fixture(name: &str) -> Value {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/data/torch/{name}.json"));
     serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
 }
 
@@ -131,15 +143,21 @@ fn runs<'a>(
 }
 
 #[test]
-fn qwen2_vl_matches_transformers_on_pytorch() {
-    let fx = fixture();
-    let m = model();
+fn vision_language_models_match_transformers_on_pytorch() {
+    for (name, cfg, files) in cases() {
+        let cfg = ModelConfig::from_json(cfg).unwrap();
+        let m = Llama::random(&cfg, SEED, &crate::test_device()).unwrap();
+        check_against_fixture(name, &m, &images(&files));
+    }
+}
+
+fn check_against_fixture(name: &str, m: &Llama, imgs: &[(Vec<f32>, [usize; 3])]) {
+    let fx = fixture(name);
     let hidden = m.config().hidden_size;
     let vocab = m.config().vocab_size;
-    let imgs = images();
     let grids: Vec<[usize; 3]> = imgs.iter().map(|(_, g)| *g).collect();
     let want_grid: Vec<[usize; 3]> = serde_json::from_value(fx["image_grid_thw"].clone()).unwrap();
-    assert_eq!(grids, want_grid);
+    assert_eq!(grids, want_grid, "{name}");
 
     // Placeholder expansion and M-RoPE positions.
     let counts: Vec<usize> = grids
@@ -148,17 +166,17 @@ fn qwen2_vl_matches_transformers_on_pytorch() {
         .collect();
     let (ids, spans) = expand_image_tokens(&TOKENS, IMAGE, &counts).unwrap();
     let want_ids: Vec<u32> = serde_json::from_value(fx["input_ids"].clone()).unwrap();
-    assert_eq!(ids, want_ids);
+    assert_eq!(ids, want_ids, "{name}");
     let (pos, delta) = mrope_positions(&ids, IMAGE, START, &grids, 2).unwrap();
     let want_pos: Vec<Vec<u32>> = serde_json::from_value(fx["positions"].clone()).unwrap();
     for (i, p) in pos.iter().enumerate() {
         assert_eq!(
             p.to_vec(),
             vec![want_pos[0][i], want_pos[1][i], want_pos[2][i]],
-            "position {i}"
+            "{name}: position {i}"
         );
     }
-    assert_eq!(delta, fx["rope_delta"].as_i64().unwrap());
+    assert_eq!(delta, fx["rope_delta"].as_i64().unwrap(), "{name}");
 
     // The vision tower and merger.
     let embeds: Vec<Vec<f32>> = imgs
@@ -167,7 +185,7 @@ fn qwen2_vl_matches_transformers_on_pytorch() {
         .collect();
     for (i, e) in embeds.iter().enumerate() {
         let d = max_diff(e, &rows_of(&fx["image_embeds"][i]));
-        assert!(d < 1e-4, "image {i} embeddings differ by {d}");
+        assert!(d < 1e-4, "{name}: image {i} embeddings differ by {d}");
     }
 
     // Prompt logits, whole and in chunks that cut through the images.
@@ -203,14 +221,14 @@ fn qwen2_vl_matches_transformers_on_pytorch() {
     let mut kv = m.new_kv_pool(64);
     let logits = run(&mut kv, 0, n, &ids);
     let d = max_diff(&logits, &want);
-    assert!(d < 1e-4, "prompt logits differ by {d}");
+    assert!(d < 1e-4, "{name}: prompt logits differ by {d}");
     let mut kv2 = m.new_kv_pool(64);
     let mut chunked = Vec::new();
     for (s, e) in [(0, 4), (4, 9), (9, 15), (15, n)] {
         chunked.extend(run(&mut kv2, s, e, &ids[s..e]));
     }
     let d = max_diff(&chunked, &want);
-    assert!(d < 1e-4, "chunked prompt logits differ by {d}");
+    assert!(d < 1e-4, "{name}: chunked prompt logits differ by {d}");
 
     // Greedy decoding: later tokens sit at `index + delta` on every axis.
     let mut last = logits[logits.len() - vocab..].to_vec();
@@ -219,7 +237,7 @@ fn qwen2_vl_matches_transformers_on_pytorch() {
         let tok = (0..vocab)
             .max_by(|&a, &b| last[a].total_cmp(&last[b]).then(b.cmp(&a)))
             .unwrap() as u32;
-        assert_eq!(tok, want_tok, "greedy token {step}");
+        assert_eq!(tok, want_tok, "{name}: greedy token {step}");
         let max = last.iter().map(|&x| x as f64).fold(f64::MIN, f64::max);
         let lse = max
             + last
@@ -230,7 +248,7 @@ fn qwen2_vl_matches_transformers_on_pytorch() {
         let lp = last[tok as usize] as f64 - lse;
         assert!(
             (lp - want_lp).abs() < 1e-4,
-            "step {step} logprob {lp} vs {want_lp}"
+            "{name}: step {step} logprob {lp} vs {want_lp}"
         );
         seq.push(tok);
         let k = seq.len();
@@ -239,47 +257,55 @@ fn qwen2_vl_matches_transformers_on_pytorch() {
 }
 
 /// `transformers` 4.52+ names the decoder `model.language_model.*` and the
-/// tower `model.visual.*`; both layouts load to the same model.
+/// tower `model.visual.*`; both layouts load to the same model, as does a
+/// checkpoint directory.
 #[test]
-fn qwen2_vl_loads_either_weight_layout() {
-    let cfg = ModelConfig::from_json(config()).unwrap();
-    let dev = crate::test_device();
-    let w = Llama::random_weights(&cfg, SEED, &dev).unwrap();
-    let renamed: HashMap<String, Tensor> = w
-        .iter()
-        .map(|(k, v)| {
-            let k = if let Some(r) = k.strip_prefix("visual.") {
-                format!("model.visual.{r}")
-            } else if let Some(r) = k.strip_prefix("model.") {
-                format!("model.language_model.{r}")
-            } else {
-                k.clone()
-            };
-            (k, v.clone())
-        })
-        .collect();
-    let a = Llama::load(VarBuilder::from_tensors(w, DType::F32, &dev), &cfg).unwrap();
-    let b = Llama::load(VarBuilder::from_tensors(renamed, DType::F32, &dev), &cfg).unwrap();
-    let (px, g) = images().remove(1);
-    assert_eq!(
-        a.encode_image(&px, g).unwrap(),
-        b.encode_image(&px, g).unwrap()
-    );
-    let row = |m: &Llama| {
-        let slots: Vec<usize> = (0..TOKENS.len()).collect();
-        let mut kv = m.new_kv_pool(16);
-        m.forward(
-            &[RowInput {
-                tokens: &TOKENS,
-                start: 0,
-                kv_indices: &slots,
-                logits: Logits::All,
-            }],
-            &mut kv,
-        )
-        .unwrap()
-    };
-    assert_eq!(row(&a), row(&b));
+fn vision_language_models_load_either_weight_layout() {
+    for (name, cfg_json, files) in cases() {
+        let cfg = ModelConfig::from_json(cfg_json.clone()).unwrap();
+        let dev = crate::test_device();
+        let w = Llama::random_weights(&cfg, SEED, &dev).unwrap();
+        let renamed: HashMap<String, Tensor> = w
+            .iter()
+            .map(|(k, v)| {
+                let k = if let Some(r) = k.strip_prefix("visual.") {
+                    format!("model.visual.{r}")
+                } else if let Some(r) = k.strip_prefix("model.") {
+                    format!("model.language_model.{r}")
+                } else {
+                    k.clone()
+                };
+                (k, v.clone())
+            })
+            .collect();
+        let dir = std::env::temp_dir().join(format!("sglang-rs-vl-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), cfg_json.to_string()).unwrap();
+        candle_core::safetensors::save(&w, dir.join("model.safetensors")).unwrap();
+        let a = Llama::load(VarBuilder::from_tensors(w, DType::F32, &dev), &cfg).unwrap();
+        let b = Llama::load(VarBuilder::from_tensors(renamed, DType::F32, &dev), &cfg).unwrap();
+        let c = Llama::from_dir(&dir, &dev).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let (px, g) = images(&files).remove(1);
+        let e = a.encode_image(&px, g).unwrap();
+        assert_eq!(e, b.encode_image(&px, g).unwrap(), "{name}");
+        assert_eq!(e, c.encode_image(&px, g).unwrap(), "{name}");
+        let row = |m: &Llama| {
+            let slots: Vec<usize> = (0..TOKENS.len()).collect();
+            let mut kv = m.new_kv_pool(16);
+            m.forward(
+                &[RowInput {
+                    tokens: &TOKENS,
+                    start: 0,
+                    kv_indices: &slots,
+                    logits: Logits::All,
+                }],
+                &mut kv,
+            )
+            .unwrap()
+        };
+        assert_eq!(row(&a), row(&b), "{name}");
+    }
 }
 
 /// A text row of an M-RoPE model has the same position on every axis,

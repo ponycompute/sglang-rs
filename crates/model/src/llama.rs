@@ -237,7 +237,7 @@ pub struct Llama {
     /// norm and the output has no final norm (SGLang:
     /// `LlamaForCausalLMEagle`).
     eagle_fc: Option<Linear>,
-    /// A vision-language model's vision tower (Qwen2-VL).
+    /// A vision-language model's vision tower (Qwen2-VL, Qwen2.5-VL).
     vision: Option<VisionTower>,
     /// M-RoPE's `mrope_section`: how many rotary frequency pairs follow
     /// the temporal, height and width positions.
@@ -723,6 +723,7 @@ impl Llama {
                     },
                     vc,
                     h,
+                    cfg.is_qwen2_5_vl(),
                 )?;
                 if tower.out_dim() != h {
                     return Err(msg(format!(
@@ -1438,7 +1439,7 @@ impl Llama {
             }
         }
         if let Some(vc) = &cfg.vision_config {
-            for (name, shape, init) in vision::weight_specs(vc, h) {
+            for (name, shape, init) in vision::weight_specs(vc, h, cfg.is_qwen2_5_vl()) {
                 let n = shape.iter().product();
                 let v = match init {
                     vision::Init::Normal(s) => normal(n, s),

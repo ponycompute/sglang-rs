@@ -404,7 +404,8 @@ pub enum Family {
     /// gpt-oss: attention sinks, alternating sliding layers, MoE with a
     /// biased router and clamped SwiGLU experts with biases.
     GptOss,
-    /// Qwen2-VL: the Qwen2 decoder with M-RoPE under a vision tower.
+    /// Qwen2-VL and Qwen2.5-VL: the Qwen2 decoder with M-RoPE under a
+    /// vision tower.
     Qwen2Vl,
 }
 
@@ -485,6 +486,7 @@ pub const SUPPORTED_ARCHITECTURES: &[&str] = &[
     "DeepseekV3ForCausalLM",
     "GptOssForCausalLM",
     "Qwen2VLForConditionalGeneration",
+    "Qwen2_5_VLForConditionalGeneration",
 ];
 
 /// The family of a causal-LM architecture name.
@@ -507,7 +509,7 @@ fn family_of(arch: &str) -> Option<Family> {
         "DeepseekV2ForCausalLM" => Family::DeepseekV2,
         "DeepseekV3ForCausalLM" => Family::DeepseekV3,
         "GptOssForCausalLM" => Family::GptOss,
-        "Qwen2VLForConditionalGeneration" => Family::Qwen2Vl,
+        "Qwen2VLForConditionalGeneration" | "Qwen2_5_VLForConditionalGeneration" => Family::Qwen2Vl,
         _ => return None,
     })
 }
@@ -987,6 +989,12 @@ impl ModelConfig {
     /// than its key heads).
     pub fn v_width(&self) -> usize {
         self.num_kv_heads() * self.v_head_dim()
+    }
+
+    /// Qwen2.5-VL's vision tower (RMSNorm, SwiGLU, windowed attention)
+    /// rather than Qwen2-VL's.
+    pub fn is_qwen2_5_vl(&self) -> bool {
+        self.is_arch("Qwen2_5_VLForConditionalGeneration")
     }
 
     /// M-RoPE's `mrope_section` (rotary frequency pairs that follow the

@@ -1,4 +1,4 @@
-"""Runs a Qwen2-VL model sglang-rs's tests use through Hugging Face
+"""Runs a Qwen2-VL or Qwen2.5-VL model sglang-rs's tests use through Hugging Face
 `transformers` on PyTorch (CPU, float32, eager attention) and writes what it
 returns for a prompt with images: the expanded prompt ids, the M-RoPE
 positions and delta (`get_rope_index`), each image's embeddings from the
@@ -11,11 +11,11 @@ Usage: python qwen2_vl_forward.py MODEL_DIR OUT_JSON [STEPS]
 
 MODEL_DIR holds config.json, model.safetensors and request.json (prompt ids
 with one `image_token_id` per image, image paths, image-processor settings),
-as `cargo test -p sglang-model dump_reference_qwen2_vl -- --ignored` writes
+as `cargo test -p sglang-model dump_reference_vl -- --ignored` writes
 them. Images go through `Qwen2VLImageProcessor` (the slow, PIL path), and
 each placeholder is expanded to its image's token count, as
 `Qwen2VLProcessor` does to the text. The output is the fixture
-`crates/model/tests/data/torch/qwen2_vl.json`.
+`crates/model/tests/data/torch/NAME.json`.
 """
 
 import json
@@ -27,8 +27,14 @@ import tempfile
 import torch
 import transformers
 from PIL import Image
-from transformers import Qwen2VLForConditionalGeneration
+from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2VLForConditionalGeneration
 from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
+
+# config.json as sglang-rs writes it names only the architecture.
+CLASSES = {
+    "Qwen2VLForConditionalGeneration": (Qwen2VLForConditionalGeneration, "qwen2_vl"),
+    "Qwen2_5_VLForConditionalGeneration": (Qwen2_5_VLForConditionalGeneration, "qwen2_5_vl"),
+}
 
 
 def main():
@@ -37,12 +43,13 @@ def main():
     torch.manual_seed(0)
     torch.use_deterministic_algorithms(True)
     cfg = json.load(open(os.path.join(src, "config.json")))
-    cfg.setdefault("model_type", "qwen2_vl")
+    cls, model_type = CLASSES[cfg["architectures"][0]]
+    cfg.setdefault("model_type", model_type)
     req = json.load(open(os.path.join(src, "request.json")))
     with tempfile.TemporaryDirectory() as d:
         json.dump(cfg, open(os.path.join(d, "config.json"), "w"))
         shutil.copy(os.path.join(src, "model.safetensors"), d)
-        model, info = Qwen2VLForConditionalGeneration.from_pretrained(
+        model, info = cls.from_pretrained(
             d, dtype=torch.float32, attn_implementation="eager", output_loading_info=True
         )
         model.eval()
@@ -70,7 +77,7 @@ def main():
     input_ids = torch.tensor([ids])
 
     with torch.no_grad():
-        positions, deltas = model.model.get_rope_index(input_ids, grid, None, None)
+        positions, deltas = model.model.get_rope_index(input_ids=input_ids, image_grid_thw=grid)
         embeds = model.model.get_image_features(pixel_values, grid)
         o = model(
             input_ids=input_ids,

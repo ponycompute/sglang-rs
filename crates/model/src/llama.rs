@@ -992,7 +992,10 @@ impl Llama {
         let (heads, n, len) = scores.dims3()?;
         let sink = sinks.reshape((heads, 1, 1))?.expand((heads, n, 1))?;
         let all = Tensor::cat(&[&scores, &sink.contiguous()?], 2)?.contiguous()?;
-        candle_nn::ops::softmax_last_dim(&all)?.narrow(2, 0, len)
+        // Contiguous: Metal's matmul refuses the narrowed strides.
+        candle_nn::ops::softmax_last_dim(&all)?
+            .narrow(2, 0, len)?
+            .contiguous()
     }
 
     /// DeepSeek MLA's per-head q, k and v for `[T, hidden]` input `x`:

@@ -232,7 +232,10 @@ fn cases() -> Vec<(&'static str, Value)> {
 
 fn build(cfg: &Value) -> (Llama, ModelConfig) {
     let cfg: ModelConfig = serde_json::from_value(cfg.clone()).unwrap();
-    (Llama::random(&cfg, SEED, &Device::Cpu).unwrap(), cfg)
+    (
+        Llama::random(&cfg, SEED, &crate::test_device()).unwrap(),
+        cfg,
+    )
 }
 
 #[test]
@@ -241,7 +244,7 @@ fn dump_reference_models() {
     let dir = std::path::PathBuf::from(std::env::var("SGLANG_RS_REF_DIR").unwrap());
     for (name, cfg_json) in cases() {
         let cfg: ModelConfig = serde_json::from_value(cfg_json.clone()).unwrap();
-        let w = Llama::random_weights(&cfg, SEED, &Device::Cpu).unwrap();
+        let w = Llama::random_weights(&cfg, SEED, &crate::test_device()).unwrap();
         let d = dir.join(name);
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("config.json"), cfg_json.to_string()).unwrap();
@@ -441,7 +444,7 @@ fn families_are_batch_and_chunk_invariant_when_deterministic() {
 fn unsupported_rope_scaling_is_an_error() {
     let mut cfg = ModelConfig::tiny(32);
     cfg.rope_scaling = Some(json!({"rope_type": "mrope", "factor": 4.0}));
-    let err = Llama::random(&cfg, 1, &Device::Cpu)
+    let err = Llama::random(&cfg, 1, &crate::test_device())
         .err()
         .unwrap()
         .to_string();
@@ -449,7 +452,7 @@ fn unsupported_rope_scaling_is_an_error() {
     // LongRoPE factors must cover the rotary dimensions.
     cfg.rope_scaling = Some(json!({"rope_type": "longrope",
         "short_factor": [1.0], "long_factor": [1.0]}));
-    let err = Llama::random(&cfg, 1, &Device::Cpu)
+    let err = Llama::random(&cfg, 1, &crate::test_device())
         .err()
         .unwrap()
         .to_string();
@@ -460,7 +463,7 @@ fn unsupported_rope_scaling_is_an_error() {
 fn unknown_architecture_is_an_error_naming_it() {
     let mut cfg = ModelConfig::tiny(32);
     cfg.architectures = vec!["GPTNeoXForCausalLM".into()];
-    let err = Llama::random(&cfg, 1, &Device::Cpu)
+    let err = Llama::random(&cfg, 1, &crate::test_device())
         .err()
         .unwrap()
         .to_string();
@@ -539,7 +542,7 @@ fn eagle_models() -> (Llama, Llama, ModelConfig) {
     let (t, e) = eagle_case();
     let tc: ModelConfig = serde_json::from_value(t).unwrap();
     let ec: ModelConfig = serde_json::from_value(e).unwrap();
-    let target = Llama::random(&tc, SEED, &Device::Cpu).unwrap();
+    let target = Llama::random(&tc, SEED, &crate::test_device()).unwrap();
     let head = Llama::random_eagle(&ec, SEED + 1, &target).unwrap();
     (target, head, ec)
 }
@@ -551,8 +554,8 @@ fn dump_reference_eagle() {
     let (t, e) = eagle_case();
     let tc: ModelConfig = serde_json::from_value(t).unwrap();
     let ec: ModelConfig = serde_json::from_value(e.clone()).unwrap();
-    let tw = Llama::random_weights(&tc, SEED, &Device::Cpu).unwrap();
-    let mut w = Llama::random_eagle_weights(&ec, SEED + 1, &Device::Cpu).unwrap();
+    let tw = Llama::random_weights(&tc, SEED, &crate::test_device()).unwrap();
+    let mut w = Llama::random_eagle_weights(&ec, SEED + 1, &crate::test_device()).unwrap();
     // The head runs on the target's embedding and LM head.
     w.remove("model.norm.weight");
     w.insert(
@@ -671,7 +674,7 @@ fn eagle_head_loads_from_an_eagle_checkpoint_directory() {
     let (_, e) = eagle_case();
     // EAGLE releases name tensors without the `model.` prefix.
     let w: std::collections::HashMap<String, Tensor> =
-        Llama::random_eagle_weights(&cfg, SEED + 1, &Device::Cpu)
+        Llama::random_eagle_weights(&cfg, SEED + 1, &crate::test_device())
             .unwrap()
             .into_iter()
             .filter(|(k, _)| !k.contains("embed_tokens") && !k.starts_with("lm_head"))
@@ -707,7 +710,7 @@ fn eagle_head_loads_from_an_eagle_checkpoint_directory() {
     std::fs::write(dir.join("config.json"), plain.to_string()).unwrap();
     assert!(Llama::eagle_from_dir(&dir, &target).is_err());
     std::fs::write(dir.join("config.json"), e.to_string()).unwrap();
-    let err = Llama::from_dir(&dir, &Device::Cpu)
+    let err = Llama::from_dir(&dir, &crate::test_device())
         .err()
         .unwrap()
         .to_string();
@@ -747,7 +750,7 @@ fn chunked_logits(m: &Llama, dtype: crate::KvDtype) -> (Vec<f32>, KvPool) {
 fn quantized_kv_cache_stores_rounded_rows_and_stays_close() {
     use crate::KvDtype;
     let cfg = ModelConfig::tiny(64);
-    let m = Llama::random(&cfg, 3, &Device::Cpu).unwrap();
+    let m = Llama::random(&cfg, 3, &crate::test_device()).unwrap();
     let (exact, kv32) = chunked_logits(&m, KvDtype::F32);
     let slots: Vec<usize> = (0..TOKENS.len()).collect();
     for (dtype, tol) in [
@@ -795,7 +798,7 @@ fn mla_caches_expanded_heads_with_narrower_values() {
     let mut c = case("deepseek_v2");
     c["topk_method"] = json!("noaux_tc");
     let cfg: ModelConfig = serde_json::from_value(c).unwrap();
-    let err = Llama::random(&cfg, SEED, &Device::Cpu)
+    let err = Llama::random(&cfg, SEED, &crate::test_device())
         .err()
         .unwrap()
         .to_string();
@@ -805,7 +808,7 @@ fn mla_caches_expanded_heads_with_narrower_values() {
     let mut llama = ModelConfig::tiny(64);
     llama.hidden_size = cfg.hidden_size;
     crate::write_random_adapter(&dir, &llama, 2, 4.0, 1).unwrap();
-    let err = crate::LoraAdapter::from_dir(&dir, &cfg, &Device::Cpu)
+    let err = crate::LoraAdapter::from_dir(&dir, &cfg, &crate::test_device())
         .err()
         .unwrap()
         .to_string();
@@ -820,7 +823,7 @@ fn quantized_checkpoints_are_refused() {
         let mut c = case(name);
         c["quantization_config"] = json!({"quant_method": method});
         let cfg: ModelConfig = serde_json::from_value(c).unwrap();
-        let err = Llama::random(&cfg, SEED, &Device::Cpu)
+        let err = Llama::random(&cfg, SEED, &crate::test_device())
             .err()
             .unwrap()
             .to_string();
@@ -828,13 +831,13 @@ fn quantized_checkpoints_are_refused() {
     }
     // MXFP4 expert blocks without a quantization_config.
     let cfg: ModelConfig = serde_json::from_value(case("gpt_oss")).unwrap();
-    let mut w = Llama::random_weights(&cfg, SEED, &Device::Cpu).unwrap();
+    let mut w = Llama::random_weights(&cfg, SEED, &crate::test_device()).unwrap();
     w.insert(
         "model.layers.0.mlp.experts.gate_up_proj_blocks".into(),
-        Tensor::zeros(4, DType::U8, &Device::Cpu).unwrap(),
+        Tensor::zeros(4, DType::U8, &crate::test_device()).unwrap(),
     );
     let err = Llama::load(
-        candle_nn::VarBuilder::from_tensors(w, DType::F32, &Device::Cpu),
+        candle_nn::VarBuilder::from_tensors(w, DType::F32, &crate::test_device()),
         &cfg,
     )
     .err()

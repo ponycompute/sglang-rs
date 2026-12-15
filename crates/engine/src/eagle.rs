@@ -161,11 +161,11 @@ fn argmax(l: &[f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sglang_model::{Device, ModelConfig};
+    use sglang_model::ModelConfig;
 
     fn models() -> (Llama, Llama) {
         let cfg = ModelConfig::tiny(64);
-        let target = Llama::random(&cfg, 3, &Device::Cpu).unwrap();
+        let target = Llama::random(&cfg, 3, &sglang_model::test_device()).unwrap();
         let mut ecfg = cfg.clone();
         ecfg.architectures = vec!["LlamaForCausalLMEagle".into()];
         ecfg.num_hidden_layers = 1;

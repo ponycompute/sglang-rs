@@ -2,7 +2,7 @@ use super::*;
 
 fn model() -> (Llama, ModelConfig) {
     let cfg = ModelConfig::tiny(300);
-    (Llama::random(&cfg, 7, &Device::Cpu).unwrap(), cfg)
+    (Llama::random(&cfg, 7, &crate::test_device()).unwrap(), cfg)
 }
 
 fn tokens(n: usize) -> Vec<u32> {
@@ -201,7 +201,7 @@ fn qwen2_biases_and_tied_embeddings_load() {
     let mut cfg = ModelConfig::tiny(100);
     cfg.architectures = vec!["Qwen2ForCausalLM".into()];
     cfg.tie_word_embeddings = true;
-    let m = Llama::random(&cfg, 1, &Device::Cpu).unwrap();
+    let m = Llama::random(&cfg, 1, &crate::test_device()).unwrap();
     let out = full(&m, &[1, 2, 3], &[0, 1, 2]);
     assert_eq!(out.len(), 3 * 100);
     assert!(out.iter().all(|x| x.is_finite()));
@@ -212,7 +212,7 @@ fn safetensors_round_trip() {
     let cfg = ModelConfig::tiny(120);
     let dir = std::env::temp_dir().join(format!("sglang-rs-model-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let w = Llama::random_weights(&cfg, 3, &Device::Cpu).unwrap();
+    let w = Llama::random_weights(&cfg, 3, &crate::test_device()).unwrap();
     candle_core::safetensors::save(&w, dir.join("model.safetensors")).unwrap();
     let json = serde_json::json!({
         "architectures": ["LlamaForCausalLM"],
@@ -222,9 +222,9 @@ fn safetensors_round_trip() {
     });
     std::fs::write(dir.join("config.json"), json.to_string()).unwrap();
 
-    let loaded = Llama::from_dir(&dir, &Device::Cpu).unwrap();
+    let loaded = Llama::from_dir(&dir, &crate::test_device()).unwrap();
     assert_eq!(loaded.config().eos_token_ids(), vec![2, 3]);
-    let direct = Llama::random(&cfg, 3, &Device::Cpu).unwrap();
+    let direct = Llama::random(&cfg, 3, &crate::test_device()).unwrap();
     let t = [5u32, 6, 7, 8];
     let s = [0usize, 1, 2, 3];
     assert!(max_diff(&full(&loaded, &t, &s), &full(&direct, &t, &s)) < 1e-6);
@@ -240,7 +240,7 @@ fn unsupported_architecture_is_refused() {
         r#"{"architectures":["GPT2LMHeadModel"],"vocab_size":10,"hidden_size":8,"intermediate_size":8,"num_hidden_layers":1,"num_attention_heads":2}"#,
     )
     .unwrap();
-    assert!(Llama::from_dir(&dir, &Device::Cpu).is_err());
+    assert!(Llama::from_dir(&dir, &crate::test_device()).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -284,15 +284,15 @@ fn sequence_classification_head_scores_the_last_hidden_state() {
         cfg.num_labels = Some(3);
         let mut lm = cfg.clone();
         lm.architectures = vec![sglang_base(arch)];
-        let m = Llama::random(&cfg, 4, &Device::Cpu).unwrap();
+        let m = Llama::random(&cfg, 4, &crate::test_device()).unwrap();
         assert!(m.is_classifier());
         assert_eq!(m.hidden_output_dim(), 3);
         // The decoder weights come first from the same seed, so the causal
         // LM's final hidden state is the classifier's input.
-        let base = Llama::random(&lm, 4, &Device::Cpu).unwrap();
+        let base = Llama::random(&lm, 4, &crate::test_device()).unwrap();
         let toks = [5u32, 9, 2, 77];
         let h = last_hidden(&base, &toks);
-        let w = Llama::random_weights(&cfg, 4, &Device::Cpu).unwrap();
+        let w = Llama::random_weights(&cfg, 4, &crate::test_device()).unwrap();
         assert!(!w.contains_key("lm_head.weight"));
         let want = matvec(&w["score.weight"], None, &h);
         let got = last_hidden(&m, &toks);
@@ -326,11 +326,11 @@ fn reward_model_mlp_head() {
     assert!(cfg.qkv_bias());
     let mut lm = cfg.clone();
     lm.architectures = vec!["Qwen2ForCausalLM".into()];
-    let m = Llama::random(&cfg, 9, &Device::Cpu).unwrap();
-    let base = Llama::random(&lm, 9, &Device::Cpu).unwrap();
+    let m = Llama::random(&cfg, 9, &crate::test_device()).unwrap();
+    let base = Llama::random(&lm, 9, &crate::test_device()).unwrap();
     let toks = [1u32, 2, 3];
     let h = last_hidden(&base, &toks);
-    let w = Llama::random_weights(&cfg, 9, &Device::Cpu).unwrap();
+    let w = Llama::random_weights(&cfg, 9, &crate::test_device()).unwrap();
     let a: Vec<f32> = matvec(&w["score.0.weight"], Some(&w["score.0.bias"]), &h)
         .into_iter()
         .map(|x| x.max(0.0))

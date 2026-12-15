@@ -9,6 +9,8 @@ rust-version.workspace = true
 [features]
 default = ["llguidance"]
 llguidance = ["sglang-grammar/llguidance"]
+# Runs the engine tests on Candle's Metal backend.
+metal = ["sglang-model/metal"]
 
 [dependencies]
 sglang-radix-cache = { path = "../radix-cache" }

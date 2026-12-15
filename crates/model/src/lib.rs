@@ -28,6 +28,26 @@ pub use lora::{write_random_adapter, LoraAdapter, LoraModule, LORA_TARGET_MODULE
 
 pub use candle_core::{DType, Device, Tensor};
 
+/// The device the test suites run models on: `SGLANG_RS_TEST_DEVICE=metal`
+/// (a build with `--features metal`) or `cuda`; the CPU otherwise. Lets
+/// the same tests check the GPU backends against the CPU fixtures.
+#[doc(hidden)]
+pub fn test_device() -> Device {
+    // One device per thread: each `new_metal` call makes a distinct device
+    // (Candle refuses ops that mix them), and a Metal device is not safe
+    // to drive from several threads at once, so parallel tests each get
+    // their own.
+    thread_local! {
+        static DEV: Device = match std::env::var("SGLANG_RS_TEST_DEVICE").as_deref() {
+            Ok("metal") => Device::new_metal(0).expect("SGLANG_RS_TEST_DEVICE=metal"),
+            Ok("cuda") => Device::new_cuda(0).expect("SGLANG_RS_TEST_DEVICE=cuda"),
+            Ok("cpu") | Ok("") | Err(_) => Device::Cpu,
+            Ok(other) => panic!("unknown SGLANG_RS_TEST_DEVICE {other}"),
+        };
+    }
+    DEV.with(Device::clone)
+}
+
 #[cfg(test)]
 mod families;
 #[cfg(test)]

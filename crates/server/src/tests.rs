@@ -3,7 +3,7 @@ use axum::body::Body;
 use axum::http::Request;
 use http_body_util::BodyExt;
 use sglang_engine::{Engine, EngineConfig};
-use sglang_model::{Device, Llama, ModelConfig};
+use sglang_model::{Llama, ModelConfig};
 use sglang_tokenizer::testing::test_tokenizer;
 use tower::ServiceExt;
 
@@ -48,7 +48,7 @@ fn state_custom(
     let t2 = tok.clone();
     let engine = EngineHandle::spawn(move || {
         let mcfg = ModelConfig::tiny(t2.vocab_size());
-        let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+        let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
         Engine::new(model, t2, EngineConfig::new(512)).unwrap()
     })
     .unwrap();
@@ -749,7 +749,7 @@ async fn metrics_endpoint_counts_requests() {
     let engine = EngineHandle::spawn_with_metrics(
         move || {
             let mcfg = ModelConfig::tiny(t2.vocab_size());
-            let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+            let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
             Engine::new(model, t2, EngineConfig::new(512)).unwrap()
         },
         Some(m.clone()),
@@ -1297,7 +1297,7 @@ fn lora_app(enabled: bool) -> (Router, std::path::PathBuf) {
     sglang_model::write_random_adapter(&dir.join("b"), &mcfg, 2, 8.0, 2).unwrap();
     let t2 = tok.clone();
     let engine = EngineHandle::spawn(move || {
-        let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+        let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
         let mut ec = EngineConfig::new(512);
         ec.lora.enabled = enabled;
         ec.lora.max_loaded_loras = Some(2);
@@ -2576,11 +2576,11 @@ async fn classify_returns_labels_and_probabilities() {
             .collect(),
     );
     let labels = mcfg.label_names();
-    let reference = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let reference = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
     let t2 = tok.clone();
     let m2 = mcfg.clone();
     let engine = EngineHandle::spawn(move || {
-        let model = Llama::random(&m2, 11, &Device::Cpu).unwrap();
+        let model = Llama::random(&m2, 11, &sglang_model::test_device()).unwrap();
         Engine::new(model, t2, EngineConfig::new(512)).unwrap()
     })
     .unwrap();
@@ -2708,7 +2708,8 @@ fn dp_app(method: LoadBalanceMethod) -> Router {
         method,
         move |rank| {
             let mcfg = ModelConfig::tiny(t2.vocab_size());
-            let model = Llama::random(&mcfg, 11 + 100 * rank as u64, &Device::Cpu).unwrap();
+            let model =
+                Llama::random(&mcfg, 11 + 100 * rank as u64, &sglang_model::test_device()).unwrap();
             Engine::new(model, t2.clone(), EngineConfig::new(512)).unwrap()
         },
         None,

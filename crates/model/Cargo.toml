@@ -9,6 +9,8 @@ rust-version.workspace = true
 [features]
 # Candle's CUDA backend. Needs a GPU and the CUDA toolkit; not tested here.
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
+# Candle's Metal backend (Apple silicon).
+metal = ["candle-core/metal", "candle-nn/metal"]
 
 [dependencies]
 candle-core = "0.9"

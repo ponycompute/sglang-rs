@@ -184,7 +184,8 @@ struct Args {
     /// Let `/open_session` open streaming sessions.
     #[arg(long)]
     enable_streaming_session: bool,
-    /// cpu, or cuda (needs a build with `--features cuda`; untested).
+    /// cpu, metal (needs a build with `--features metal`), or cuda (needs
+    /// `--features cuda`; untested).
     #[arg(long, default_value = "cpu")]
     device: String,
     /// KV cache storage: auto (f32), bf16 / bfloat16, fp8_e4m3, fp8_e5m2.
@@ -205,6 +206,7 @@ fn device(name: &str) -> Result<Device, String> {
     match name {
         "cpu" => Ok(Device::Cpu),
         "cuda" => Device::new_cuda(0).map_err(|e| format!("cuda: {e}")),
+        "metal" | "mps" => Device::new_metal(0).map_err(|e| format!("metal: {e}")),
         other => Err(format!("unknown device {other}")),
     }
 }
@@ -287,7 +289,10 @@ fn storage_dir(extra: Option<&str>) -> Result<PathBuf, String> {
 
 fn main() -> Result<(), String> {
     let a = Args::parse();
-    let dev = device(&a.device)?;
+    // Checked here so a bad --device fails before anything loads; each
+    // replica opens its own below.
+    device(&a.device)?;
+    let device_name = a.device.clone();
     let dummy = a.load_format == "dummy";
 
     let (tokenizer, model_cfg, model_name, template): (
@@ -597,6 +602,15 @@ fn main() -> Result<(), String> {
         a.dp_size,
         lb_method,
         move |_rank| {
+            // One device per replica thread: a Metal device is not safe to
+            // drive from several threads at once.
+            let dev = match device(&device_name) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tx.send(Err(e.clone()));
+                    panic!("device: {e}");
+                }
+            };
             let model = match (&path, dummy, model_cfg.clone()) {
                 (Some(_), true, Some(cfg)) => Llama::random(&cfg, 0, &dev),
                 (Some(dir), false, _) => Llama::from_dir(dir, &dev),

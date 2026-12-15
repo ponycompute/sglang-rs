@@ -15,6 +15,8 @@ default = ["llguidance"]
 llguidance = ["sglang-engine/llguidance", "sglang-grammar/llguidance"]
 # Candle's CUDA backend for the model. Untested here (no GPU).
 cuda = ["sglang-model/cuda"]
+# Candle's Metal backend for the model (Apple silicon).
+metal = ["sglang-model/metal"]
 
 [dependencies]
 sglang-engine = { path = "../engine", default-features = false }

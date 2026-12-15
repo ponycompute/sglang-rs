@@ -1,11 +1,11 @@
 use super::*;
-use sglang_model::{Device, ModelConfig};
+use sglang_model::ModelConfig;
 use sglang_tokenizer::testing::test_tokenizer;
 
 fn engine_with(cfg: impl FnOnce(&mut EngineConfig)) -> Engine {
     let tok = Arc::new(test_tokenizer());
     let mcfg = ModelConfig::tiny(tok.vocab_size());
-    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
     let mut c = EngineConfig::new(512);
     c.scheduler.new_token_ratio = None;
     cfg(&mut c);
@@ -112,8 +112,8 @@ fn ngram_speculation_gives_the_same_greedy_tokens() {
 fn draft_engine(draft_seed: u64, kv: usize) -> Engine {
     let tok = Arc::new(test_tokenizer());
     let mcfg = ModelConfig::tiny(tok.vocab_size());
-    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
-    let draft = Llama::random(&mcfg, draft_seed, &Device::Cpu).unwrap();
+    let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
+    let draft = Llama::random(&mcfg, draft_seed, &sglang_model::test_device()).unwrap();
     let mut c = EngineConfig::new(kv);
     c.scheduler.new_token_ratio = None;
     c.speculative = Some(NgramConfig::default());
@@ -166,8 +166,13 @@ fn draft_model_speculation_keeps_seeded_sampling_valid() {
 fn draft_model_with_another_vocabulary_is_refused() {
     let tok = Arc::new(test_tokenizer());
     let mcfg = ModelConfig::tiny(tok.vocab_size());
-    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
-    let draft = Llama::random(&ModelConfig::tiny(tok.vocab_size() + 8), 1, &Device::Cpu).unwrap();
+    let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
+    let draft = Llama::random(
+        &ModelConfig::tiny(tok.vocab_size() + 8),
+        1,
+        &sglang_model::test_device(),
+    )
+    .unwrap();
     let mut c = EngineConfig::new(256);
     c.speculative = Some(NgramConfig::default());
     assert!(Engine::with_draft_model(model, Some(draft), tok, c).is_err());
@@ -520,7 +525,12 @@ fn bad_requests_are_refused() {
 #[test]
 fn speculation_refuses_overlap() {
     let tok = Arc::new(test_tokenizer());
-    let model = Llama::random(&ModelConfig::tiny(tok.vocab_size()), 1, &Device::Cpu).unwrap();
+    let model = Llama::random(
+        &ModelConfig::tiny(tok.vocab_size()),
+        1,
+        &sglang_model::test_device(),
+    )
+    .unwrap();
     let mut c = EngineConfig::new(64);
     c.overlap = true;
     c.speculative = Some(NgramConfig::default());
@@ -531,7 +541,7 @@ fn speculation_refuses_overlap() {
 fn reference_prompt_logprobs(prompt: &[u32]) -> Vec<f32> {
     let tok = test_tokenizer();
     let mcfg = ModelConfig::tiny(tok.vocab_size());
-    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
     let mut kv = model.new_kv_pool(64);
     let slots: Vec<usize> = (0..prompt.len()).collect();
     let rows = [sglang_model::RowInput {
@@ -608,7 +618,7 @@ fn prompt_logprobs_match_the_model_with_chunks_overlap_and_cache() {
 fn reference_hidden(prompt: &[u32]) -> Vec<Vec<f32>> {
     let tok = test_tokenizer();
     let mcfg = ModelConfig::tiny(tok.vocab_size());
-    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
     let mut kv = model.new_kv_pool(64);
     let slots: Vec<usize> = (0..prompt.len()).collect();
     let rows = [sglang_model::RowInput {
@@ -995,7 +1005,12 @@ fn lora_limits_and_disabled_lora() {
         ..EngineConfig::new(64)
     };
     let tok = Arc::new(test_tokenizer());
-    let m = Llama::random(&ModelConfig::tiny(tok.vocab_size()), 1, &Device::Cpu).unwrap();
+    let m = Llama::random(
+        &ModelConfig::tiny(tok.vocab_size()),
+        1,
+        &sglang_model::test_device(),
+    )
+    .unwrap();
     assert!(Engine::new(m, tok, bad).is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -1006,7 +1021,7 @@ fn classification_models_score_the_last_token_and_refuse_generation() {
     let mut mcfg = ModelConfig::tiny(tok.vocab_size());
     mcfg.architectures = vec!["LlamaForSequenceClassification".into()];
     mcfg.num_labels = Some(4);
-    let reference = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let reference = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
     let prompt = "hello world, the cat sat on the mat";
     let ids = tok.encode(prompt, false).unwrap();
     let mut kv = reference.new_kv_pool(64);
@@ -1028,7 +1043,7 @@ fn classification_models_score_the_last_token_and_refuse_generation() {
         let mut c = EngineConfig::new(512);
         c.scheduler.chunked_prefill_size = chunk;
         let mut e = Engine::new(
-            Llama::random(&mcfg, 11, &Device::Cpu).unwrap(),
+            Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap(),
             tok.clone(),
             c,
         )
@@ -1087,7 +1102,7 @@ fn hicache_reuses_evicted_prefixes_with_the_same_tokens() {
 fn eagle_engine(kv: usize, cfg: impl FnOnce(&mut EngineConfig)) -> Engine {
     let tok = Arc::new(test_tokenizer());
     let mcfg = ModelConfig::tiny(tok.vocab_size());
-    let model = Llama::random(&mcfg, 11, &Device::Cpu).unwrap();
+    let model = Llama::random(&mcfg, 11, &sglang_model::test_device()).unwrap();
     let mut ecfg = mcfg.clone();
     ecfg.architectures = vec!["LlamaForCausalLMEagle".into()];
     ecfg.num_hidden_layers = 1;
@@ -1301,7 +1316,7 @@ fn greedy_generation_matches_transformers_on_pytorch() {
             },
         ];
         for (i, setup) in setups.into_iter().enumerate() {
-            let model = Llama::random(&mcfg, 21, &Device::Cpu).unwrap();
+            let model = Llama::random(&mcfg, 21, &sglang_model::test_device()).unwrap();
             let mut c = EngineConfig::new(512);
             c.scheduler.new_token_ratio = None;
             setup(&mut c);

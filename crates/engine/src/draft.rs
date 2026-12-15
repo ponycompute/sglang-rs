@@ -142,7 +142,7 @@ fn argmax(l: &[f32]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sglang_model::{Device, ModelConfig};
+    use sglang_model::ModelConfig;
 
     fn greedy_continuation(model: &Llama, prompt: &[u32], n: usize) -> Vec<u32> {
         let mut kv = model.new_kv_pool(64);
@@ -168,8 +168,8 @@ mod tests {
     #[test]
     fn drafts_are_the_draft_models_greedy_continuation_and_slots_are_reused() {
         let cfg = ModelConfig::tiny(64);
-        let model = Llama::random(&cfg, 7, &Device::Cpu).unwrap();
-        let reference = Llama::random(&cfg, 7, &Device::Cpu).unwrap();
+        let model = Llama::random(&cfg, 7, &sglang_model::test_device()).unwrap();
+        let reference = Llama::random(&cfg, 7, &sglang_model::test_device()).unwrap();
         let mut dm = DraftModel::new(model, 64);
         let h1: Vec<u32> = vec![1, 2, 3, 4];
         let h2: Vec<u32> = vec![9, 8];
@@ -192,7 +192,7 @@ mod tests {
     #[test]
     fn requests_without_room_get_no_drafts() {
         let cfg = ModelConfig::tiny(64);
-        let model = Llama::random(&cfg, 7, &Device::Cpu).unwrap();
+        let model = Llama::random(&cfg, 7, &sglang_model::test_device()).unwrap();
         let mut dm = DraftModel::new(model, 4);
         let h: Vec<u32> = vec![1, 2, 3, 4];
         let out = dm.propose(&[(1, &h, 3)]).unwrap();

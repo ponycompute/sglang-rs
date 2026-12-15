@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use candle_core::{DType, Device, Tensor};
+use candle_core::{DType, Tensor};
 use candle_nn::VarBuilder;
 use serde_json::{json, Value};
 
@@ -35,7 +35,7 @@ fn adapter_for(
     alpha: f64,
     seed: u64,
 ) -> (Value, HashMap<String, Tensor>, HashMap<String, Tensor>) {
-    let dev = Device::Cpu;
+    let dev = crate::test_device();
     let mut lora = HashMap::new();
     let mut merged = base.clone();
     let mut rng = sglang_test_rng(seed);
@@ -136,7 +136,7 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn lora_matches_merged_weights_for_each_family() {
-    let dev = Device::Cpu;
+    let dev = crate::test_device();
     for (arch, extra) in [
         ("LlamaForCausalLM", json!({})),
         ("Qwen2ForCausalLM", json!({})),
@@ -197,7 +197,7 @@ fn lora_matches_merged_weights_for_each_family() {
 
 #[test]
 fn two_adapters_and_slots() {
-    let dev = Device::Cpu;
+    let dev = crate::test_device();
     let c = cfg("LlamaForCausalLM", json!({}));
     let base = Llama::random_weights(&c, 1, &dev).unwrap();
     let (c1, t1, m1) = adapter_for(&c, &base, 2, 4.0, 11);
@@ -238,7 +238,7 @@ fn two_adapters_and_slots() {
 
 #[test]
 fn deterministic_lora_is_batch_invariant() {
-    let dev = Device::Cpu;
+    let dev = crate::test_device();
     let c = cfg("Qwen2ForCausalLM", json!({}));
     let base = Llama::random_weights(&c, 5, &dev).unwrap();
     let (conf, tensors, _) = adapter_for(&c, &base, 4, 8.0, 9);
@@ -256,7 +256,7 @@ fn deterministic_lora_is_batch_invariant() {
 
 #[test]
 fn adapters_load_from_a_peft_directory() {
-    let dev = Device::Cpu;
+    let dev = crate::test_device();
     let c = cfg("LlamaForCausalLM", json!({}));
     let base = Llama::random_weights(&c, 2, &dev).unwrap();
     let (mut conf, tensors, merged) = adapter_for(&c, &base, 4, 16.0, 4);
@@ -302,7 +302,7 @@ fn adapters_load_from_a_peft_directory() {
 
 #[test]
 fn unsupported_adapters_are_refused() {
-    let dev = Device::Cpu;
+    let dev = crate::test_device();
     let c = cfg("LlamaForCausalLM", json!({}));
     let base = Llama::random_weights(&c, 2, &dev).unwrap();
     let (conf, tensors, _) = adapter_for(&c, &base, 4, 8.0, 4);

@@ -14,7 +14,7 @@ use sglang_sampling::{
     SplitMix64, Watermark, WatermarkSettings,
 };
 
-use sglang_scheduler::{CopyDirection, KvCopy};
+use sglang_scheduler::{CopyDirection, KvTransfer};
 
 use crate::draft::DraftModel;
 use crate::eagle::EagleDraft;
@@ -155,7 +155,22 @@ pub(crate) enum RunnerMsg {
     SetLora(usize, Option<Arc<LoraAdapter>>),
     /// Moves KV between the device pool and the host tier, before the
     /// next run.
-    CopyKv(Vec<KvCopy>),
+    CopyKv(Vec<KvTransfer>),
+}
+
+/// Writes one page of the device pool to `file` as SGLang's file backend
+/// does: to a temporary name, then renamed into place, and not at all when
+/// the file is already there.
+fn store_page(kv: &KvPool, file: &std::path::Path, slots: &[usize]) -> std::io::Result<()> {
+    if file.exists() {
+        return Ok(());
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&tmp, kv.page_bytes(slots))?;
+    std::fs::rename(&tmp, file)
 }
 
 pub(crate) struct Runner {
@@ -261,9 +276,26 @@ impl Runner {
             RunnerMsg::CopyKv(copies) => {
                 let host = self.host.as_mut().expect("KV copies need the host tier");
                 for c in copies {
-                    match c.direction {
-                        CopyDirection::ToHost => host.copy_from(&self.kv, &c.pairs),
-                        CopyDirection::ToDevice => self.kv.copy_from(host, &c.pairs),
+                    match c {
+                        KvTransfer::Copy(c) => match c.direction {
+                            CopyDirection::ToHost => host.copy_from(&self.kv, &c.pairs),
+                            CopyDirection::ToDevice => self.kv.copy_from(host, &c.pairs),
+                        },
+                        KvTransfer::Store { file, slots } => {
+                            if let Err(e) = store_page(&self.kv, &file, &slots) {
+                                eprintln!("hicache storage: writing {}: {e}", file.display());
+                            }
+                        }
+                        KvTransfer::Load { file, slots } => {
+                            // A failed read leaves the host slots as they
+                            // were; the tokens are then wrong, so say so.
+                            let r = std::fs::read(&file)
+                                .map_err(|e| e.to_string())
+                                .and_then(|b| host.set_page_bytes(&slots, &b));
+                            if let Err(e) = r {
+                                eprintln!("hicache storage: reading {}: {e}", file.display());
+                            }
+                        }
                     }
                 }
                 None

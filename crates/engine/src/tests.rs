@@ -1062,7 +1062,7 @@ fn hicache_reuses_evicted_prefixes_with_the_same_tokens() {
             let mut e = engine_with(|c| {
                 c.overlap = overlap;
                 c.scheduler.kv_capacity = 96;
-                c.scheduler.hicache = hicache.then_some(HiCacheConfig { host_capacity: 256 });
+                c.scheduler.hicache = hicache.then(|| HiCacheConfig::new(256));
             });
             let n = e.tokenizer().encode(a, false).unwrap().len();
             assert!(n + e.tokenizer().encode(b, false).unwrap().len() > 96 - 16);
@@ -1152,7 +1152,7 @@ fn quantized_kv_cache_reuses_prefixes_and_host_copies_with_the_same_tokens() {
                 c.kv_cache_dtype = dtype;
                 if hicache {
                     c.scheduler.kv_capacity = 96;
-                    c.scheduler.hicache = Some(HiCacheConfig { host_capacity: 256 });
+                    c.scheduler.hicache = Some(HiCacheConfig::new(256));
                 }
             });
             e.generate(vec![req(&e, a, greedy(8))]).unwrap();
@@ -1166,5 +1166,54 @@ fn quantized_kv_cache_reuses_prefixes_and_host_copies_with_the_same_tokens() {
             }
             assert_eq!(ids(&want), ids(&out), "{dtype:?} hicache {hicache}");
         }
+    }
+}
+
+#[test]
+fn storage_tier_pages_survive_into_a_fresh_engine() {
+    let a = "the cat sat on the mat and then the dog sat on the log and slept";
+    let a2 = "the cat sat on the mat and then the dog sat on the log and woke up";
+    for dtype in [KvDtype::F32, KvDtype::Fp8E4M3] {
+        let dir = std::env::temp_dir().join(format!(
+            "sglang-rs-l3-engine-{}-{}",
+            std::process::id(),
+            dtype.bytes()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let with_storage = |c: &mut EngineConfig| {
+            c.kv_cache_dtype = dtype;
+            c.scheduler.page_size = 4;
+            c.scheduler.hicache = Some(HiCacheConfig {
+                host_capacity: 256,
+                storage: Some(StorageConfig {
+                    dir: dir.clone(),
+                    suffix: format!("_tiny_{}", dtype.bytes()),
+                }),
+            });
+        };
+        let mut fresh = engine_with(|c| {
+            c.kv_cache_dtype = dtype;
+            c.scheduler.page_size = 4;
+        });
+        let want = fresh.generate(vec![req(&fresh, a2, greedy(8))]).unwrap();
+        assert_eq!(want[0].cached_tokens, 0);
+
+        let mut writer = engine_with(with_storage);
+        writer.generate(vec![req(&writer, a, greedy(8))]).unwrap();
+        let stored = writer.hicache_stats().unwrap().stored_pages;
+        assert!(stored > 3, "{stored}");
+        drop(writer);
+        let pages = std::fs::read_dir(&dir).unwrap().count() as u64;
+        assert_eq!(pages, stored);
+
+        // A new engine has empty device and host caches: the shared prefix
+        // comes from the page files.
+        let mut reader = engine_with(with_storage);
+        let out = reader.generate(vec![req(&reader, a2, greedy(8))]).unwrap();
+        assert!(out[0].cached_tokens >= 8, "{dtype:?}: {:?}", out[0]);
+        let stats = reader.hicache_stats().unwrap();
+        assert_eq!(stats.prefetched_tokens as usize, out[0].cached_tokens);
+        assert_eq!(ids(&want), ids(&out), "{dtype:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

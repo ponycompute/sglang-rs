@@ -16,7 +16,9 @@ mod ratio;
 mod request;
 
 pub use adder::{AddReqResult, Admitted, NextChunk, PrefillAdder};
-pub use hicache::{CopyDirection, HiCacheConfig, HiCacheStats, KvCopy};
+pub use hicache::{
+    page_hashes, CopyDirection, HiCacheConfig, HiCacheStats, KvCopy, KvTransfer, StorageConfig,
+};
 pub use policy::{PolicyOptions, RankContext, SchedulePlanner, SchedulePolicy};
 pub use pool::KvPool;
 pub use ratio::{NewTokenRatio, NewTokenRatioConfig};
@@ -365,6 +367,7 @@ impl Scheduler {
                 .then(std::collections::HashSet::new),
             host: config
                 .hicache
+                .clone()
                 .map(|h| hicache::HostTier::new(h, config.page_size)),
         }
     }
@@ -852,6 +855,14 @@ impl Scheduler {
             r.req.priority,
         );
         let aligned = committed / self.cache.page_size() * self.cache.page_size();
+        if let Some(host) = self.host.as_mut() {
+            // Before any slot below is freed: the writes read them first.
+            host.store(
+                r.req.extra_key.as_deref(),
+                &tokens[..aligned],
+                &r.kv_indices[..aligned],
+            );
+        }
 
         // Slots the tree already had (beyond our own locked prefix) are
         // duplicates; a trailing partial page never entered the tree.
@@ -1167,7 +1178,7 @@ impl Scheduler {
     /// KV copies planned since the last call, in order. The model side
     /// must run them before the next forward pass (they read slots that
     /// pass may overwrite).
-    pub fn take_kv_copies(&mut self) -> Vec<KvCopy> {
+    pub fn take_kv_copies(&mut self) -> Vec<KvTransfer> {
         self.host
             .as_mut()
             .map(|h| std::mem::take(&mut h.copies))
@@ -1189,6 +1200,7 @@ impl Scheduler {
         };
         let ns = req.extra_key.clone();
         let dev_len = req.prefix_len();
+        host.prefetch(ns.as_deref(), req.prefix_match_key(), dev_len);
         let Some(hm) = host.longer_match(ns.as_deref(), req.prefix_match_key(), dev_len) else {
             return;
         };
@@ -1202,14 +1214,14 @@ impl Scheduler {
         let Some(slots) = slots else {
             return;
         };
-        host.copies.push(KvCopy {
+        host.copies.push(KvTransfer::Copy(KvCopy {
             direction: CopyDirection::ToDevice,
             pairs: hm.indices[dev_len..]
                 .iter()
                 .copied()
                 .zip(slots.iter().copied())
                 .collect(),
-        });
+        }));
         host.stats.loaded_back_tokens += slots.len() as u64;
         let key = req.input_ids[..host_len].to_vec();
         let mut values = req.prefix_indices.clone();

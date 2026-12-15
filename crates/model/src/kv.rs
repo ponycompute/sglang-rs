@@ -107,6 +107,41 @@ impl Rows {
         }
     }
 
+    /// Appends the stored values `at..at + len` as little-endian bytes.
+    fn bytes(&self, at: usize, len: usize, out: &mut Vec<u8>) {
+        let r = at..at + len;
+        match self {
+            Rows::F32(d) => d[r].iter().for_each(|x| out.extend(x.to_le_bytes())),
+            Rows::Bf16(d) => d[r]
+                .iter()
+                .for_each(|x| out.extend(x.to_bits().to_le_bytes())),
+            Rows::E4M3(d) => out.extend(d[r].iter().map(|x| x.to_bits())),
+            Rows::E5M2(d) => out.extend(d[r].iter().map(|x| x.to_bits())),
+        }
+    }
+
+    /// Sets the stored values from `at` to `src`'s little-endian values.
+    fn set_bytes(&mut self, at: usize, src: &[u8]) {
+        match self {
+            Rows::F32(d) => src
+                .chunks_exact(4)
+                .zip(&mut d[at..])
+                .for_each(|(b, o)| *o = f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            Rows::Bf16(d) => src
+                .chunks_exact(2)
+                .zip(&mut d[at..])
+                .for_each(|(b, o)| *o = bf16::from_bits(u16::from_le_bytes([b[0], b[1]]))),
+            Rows::E4M3(d) => src
+                .iter()
+                .zip(&mut d[at..])
+                .for_each(|(&b, o)| *o = F8E4M3::from_bits(b)),
+            Rows::E5M2(d) => src
+                .iter()
+                .zip(&mut d[at..])
+                .for_each(|(&b, o)| *o = F8E5M2::from_bits(b)),
+        }
+    }
+
     /// Copies stored values as they are (no round trip through f32).
     fn copy(&mut self, src: &Rows, from: usize, to: usize, len: usize) {
         match (self, src) {
@@ -199,6 +234,50 @@ impl KvPool {
         }
     }
 
+    /// The stored K and V rows of `slots` as raw little-endian bytes: per
+    /// layer, the K rows of the slots in order, then their V rows (one page
+    /// file of the HiCache storage tier).
+    pub fn page_bytes(&self, slots: &[usize]) -> Vec<u8> {
+        let w = self.width;
+        let mut out = Vec::with_capacity(self.k.len() * 2 * slots.len() * w * self.dtype.bytes());
+        for layer in 0..self.k.len() {
+            for rows in [&self.k[layer], &self.v[layer]] {
+                for &s in slots {
+                    assert!(s < self.capacity, "slot past capacity");
+                    rows.bytes(s * w, w, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Sets the rows of `slots` from bytes laid out as `page_bytes` makes
+    /// them. Fails, changing nothing, when the length does not match this
+    /// pool's layers, width and dtype.
+    pub fn set_page_bytes(&mut self, slots: &[usize], bytes: &[u8]) -> Result<(), String> {
+        let w = self.width;
+        let row = w * self.dtype.bytes();
+        let want = self.k.len() * 2 * slots.len() * row;
+        if bytes.len() != want {
+            return Err(format!(
+                "page of {} bytes, expected {want} for this model and KV dtype",
+                bytes.len()
+            ));
+        }
+        if let Some(&s) = slots.iter().find(|&&s| s >= self.capacity) {
+            return Err(format!("slot {s} past capacity {}", self.capacity));
+        }
+        let mut chunks = bytes.chunks_exact(row);
+        for layer in 0..self.k.len() {
+            for rows in [&mut self.k[layer], &mut self.v[layer]] {
+                for &s in slots {
+                    rows.set_bytes(s * w, chunks.next().expect("length checked"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// K and V rows of `slots`, in order, flattened, as f32.
     pub fn gather(&self, layer: usize, slots: &[usize]) -> (Vec<f32>, Vec<f32>) {
         let w = self.width;
@@ -215,6 +294,36 @@ impl KvPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_bytes_round_trip_in_every_dtype() {
+        for dtype in [
+            KvDtype::F32,
+            KvDtype::Bf16,
+            KvDtype::Fp8E4M3,
+            KvDtype::Fp8E5M2,
+        ] {
+            let mut a = KvPool::with_dtype(2, 4, 3, dtype);
+            for layer in 0..2 {
+                for slot in 0..4 {
+                    let x = (layer * 10 + slot) as f32 * 0.37 - 1.0;
+                    a.write(layer, slot, &[x, -x, 0.5 * x], &[x + 1.0, 2.0 * x, -0.25]);
+                }
+            }
+            let bytes = a.page_bytes(&[2, 1]);
+            assert_eq!(bytes.len(), 2 * 2 * 2 * 3 * dtype.bytes());
+            let mut b = KvPool::with_dtype(2, 4, 3, dtype);
+            b.set_page_bytes(&[0, 3], &bytes).unwrap();
+            for layer in 0..2 {
+                assert_eq!(b.gather(layer, &[0, 3]), a.gather(layer, &[2, 1]));
+            }
+            let mut wrong = KvPool::with_dtype(2, 4, 3, KvDtype::F32);
+            if dtype != KvDtype::F32 {
+                assert!(wrong.set_page_bytes(&[0, 3], &bytes).is_err());
+            }
+            assert!(b.set_page_bytes(&[0, 9], &bytes).is_err());
+        }
+    }
 
     #[test]
     fn dtypes_parse_like_sglang() {

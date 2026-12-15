@@ -169,6 +169,18 @@ struct Args {
     /// (SGLang defaults to write_through.)
     #[arg(long, default_value = "write_back")]
     hicache_write_policy: String,
+    /// A storage tier below the host (SGLang's L3). Only `file` is
+    /// ported: one file per KV page, named by the page's hash chain.
+    #[arg(long)]
+    hicache_storage_backend: Option<String>,
+    /// SGLang's prefetch policies. Prefetch here always completes before
+    /// the request runs (wait_complete), whichever is given.
+    #[arg(long, default_value = "timeout")]
+    hicache_storage_prefetch_policy: String,
+    /// JSON (or `@file`) with backend settings; the file backend reads
+    /// `file_storage_path`.
+    #[arg(long)]
+    hicache_storage_backend_extra_config: Option<String>,
     /// Let `/open_session` open streaming sessions.
     #[arg(long)]
     enable_streaming_session: bool,
@@ -250,6 +262,27 @@ fn parse_lora_path(v: &str) -> Result<(String, String, bool), String> {
         Some((n, p)) => (n.into(), p.into(), false),
         None => (v.into(), v.into(), false),
     })
+}
+
+/// The file backend's directory, as SGLang's `HiCacheFile` picks it: the
+/// `SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR` environment variable, else
+/// `file_storage_path` in the extra config, else `/tmp/hicache`.
+fn storage_dir(extra: Option<&str>) -> Result<PathBuf, String> {
+    if let Ok(d) = std::env::var("SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR") {
+        return Ok(d.into());
+    }
+    if let Some(src) = extra {
+        let text = match src.strip_prefix('@') {
+            Some(f) => std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?,
+            None => src.to_string(),
+        };
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("--hicache-storage-backend-extra-config: {e}"))?;
+        if let Some(p) = v.get("file_storage_path").and_then(|p| p.as_str()) {
+            return Ok(p.into());
+        }
+    }
+    Ok("/tmp/hicache".into())
 }
 
 fn main() -> Result<(), String> {
@@ -441,9 +474,43 @@ fn main() -> Result<(), String> {
             }
             (a.max_total_tokens as f64 * ratio) as usize
         };
-        ec.scheduler.hicache = Some(sglang_engine::HiCacheConfig { host_capacity });
+        let storage = match a.hicache_storage_backend.as_deref() {
+            None => None,
+            Some("file") => {
+                if !["best_effort", "wait_complete", "timeout"]
+                    .contains(&a.hicache_storage_prefetch_policy.as_str())
+                {
+                    return Err(format!(
+                        "unknown --hicache-storage-prefetch-policy {}",
+                        a.hicache_storage_prefetch_policy
+                    ));
+                }
+                let dir = storage_dir(a.hicache_storage_backend_extra_config.as_deref())?;
+                let model = if dummy {
+                    format!("dummy-seed{}", a.random_seed)
+                } else {
+                    model_name.replace('/', "-")
+                };
+                Some(sglang_engine::StorageConfig {
+                    dir,
+                    suffix: format!("_{model}_0_1_{}", a.kv_cache_dtype),
+                })
+            }
+            Some(b) => {
+                return Err(format!(
+                    "--hicache-storage-backend {b} needs an external service, which is not \
+                     ported (file is)"
+                ))
+            }
+        };
+        ec.scheduler.hicache = Some(sglang_engine::HiCacheConfig {
+            host_capacity,
+            storage,
+        });
     } else if a.hicache_ratio.is_some() || a.hicache_size > 0 {
         return Err("--hicache-ratio and --hicache-size need --enable-hierarchical-cache".into());
+    } else if a.hicache_storage_backend.is_some() {
+        return Err("--hicache-storage-backend needs --enable-hierarchical-cache".into());
     }
     if a.watermark_config.is_some() && !a.enable_watermark {
         return Err("--watermark-config requires --enable-watermark".into());
@@ -504,6 +571,8 @@ fn main() -> Result<(), String> {
         "device": a.device,
     });
     args_json["dp_size"] = json!(a.dp_size);
+    args_json["hicache_storage_backend"] = json!(a.hicache_storage_backend);
+    args_json["hicache_storage_prefetch_policy"] = json!(a.hicache_storage_prefetch_policy);
     args_json["kv_cache_dtype"] = json!(a.kv_cache_dtype);
     args_json["load_balance_method"] = json!(a.load_balance_method);
 

@@ -106,9 +106,49 @@ copying, with the write-back policy:
   messages in order, so a copy reads slots before any later pass can
   overwrite them; this also holds with the overlap thread.
 
-Differences from SGLang: write-through policies, the L3 storage backends
-(Mooncake, 3FS, NIXL, files), page-first host layouts, prefetching and
-decode-time host retraction are not ported, and the copies are plain
+With `--hicache-storage-backend file` (SGLang's L3 `HiCacheFile`), a
+third tier sits below the host:
+
+* When a request finishes, `HostTier::store` plans a `KvTransfer::Store`
+  for each full page of its committed tokens that is not on disk yet.
+  The page key is SGLang's hash chain (`get_hash_str` with a page size):
+  hex SHA-256 of the previous page's digest followed by the page's token
+  ids as little-endian u32s. The file is
+  `{dir}/{key}{suffix}.bin`, with the suffix
+  `_{model}_0_1_{kv dtype}` (SGLang uses `_{model}_{tp_rank}_{tp_size}`;
+  the dtype is added because pages hold raw stored bytes). The runner
+  writes the page from the device pool to a temporary name and renames it
+  into place, and skips files that exist, as SGLang does. The engine sends
+  these writes at the end of every step, so they run even when no further
+  pass follows; their slots stay in the radix cache until a later
+  schedule evicts them, which comes after the write in the runner's queue.
+* Before the host load-back, `HostTier::prefetch` matches the prompt on
+  the host, counts the consecutive pages after that match whose files
+  exist, and, when that reaches past the device match, allocates host
+  slots, plans `KvTransfer::Load`s from the files and inserts the pages
+  into the host tree. The load-back then brings them to the device.
+* Page layout: per layer, the K rows of the page's slots, then its V
+  rows, in the pool's stored dtype (raw f32, bf16 or FP8 bits). A file
+  whose length does not match the model and dtype is refused with a
+  message, and the request then runs on whatever the host slots held, so
+  the suffix keeps different models and dtypes apart.
+* The directory comes from `SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR`,
+  else `file_storage_path` in `--hicache-storage-backend-extra-config`,
+  else `/tmp/hicache`, in SGLang's order.
+
+Differences from SGLang in the storage tier: prefetch always completes
+before the request is admitted (SGLang's `wait_complete`; the
+`best_effort` and `timeout` policies are accepted and behave the same),
+reads and writes are synchronous on the runner thread, and namespaced
+requests (`extra_key`, `cache_salt`, LoRA) seed the chain with
+`sha256("sglang-rs-cache-namespace-v1" + namespace)` rather than SGLang's
+`storage_namespace_seed`, so their keys differ from SGLang's (plain
+requests have no seed in either, so their keys match). Mooncake, 3FS,
+NIXL, AIBrix, EIC and the other backends need external services and are
+refused.
+
+Differences from SGLang: write-through policies, page-first host
+layouts and decode-time host retraction are not ported, and the copies are plain
 memory copies on the scheduler's critical path rather than asynchronous
 streams. The default `--hicache-write-policy` is `write_back` here
 because it is the only one ported (SGLang defaults to `write_through`).
@@ -116,7 +156,7 @@ because it is the only one ported (SGLang defaults to `write_through`).
 ### Not ported yet
 
 The EAGLE bigram key view, the `tlru` and `state_cost` policies, KV
-events, L3 storage for the hierarchical cache, SWA / Mamba hybrid trees.
+events, the hierarchical cache's network storage backends, SWA / Mamba hybrid trees.
 
 ## 2. Scheduler (`crates/scheduler`)
 

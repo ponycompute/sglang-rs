@@ -29,7 +29,7 @@ use sglang_sampling::{
     WatermarkSettings,
 };
 use sglang_scheduler::{ForwardBatch, Request, Scheduler, SchedulerConfig, SchedulerError};
-pub use sglang_scheduler::{HiCacheConfig, HiCacheStats};
+pub use sglang_scheduler::{HiCacheConfig, HiCacheStats, StorageConfig};
 use sglang_tokenizer::{IncrementalDetokenizer, StopMatch, StopStrings, Tokenizer};
 
 pub use lora_registry::{LoraConfig, LoraInfo};
@@ -517,7 +517,7 @@ impl Engine {
             }
             None => None,
         };
-        let host_capacity = cfg.scheduler.hicache.map(|h| h.host_capacity);
+        let host_capacity = cfg.scheduler.hicache.as_ref().map(|h| h.host_capacity);
         let runner = Runner::new(
             model,
             kv_capacity,
@@ -843,6 +843,12 @@ impl Engine {
             let pass = self.in_flight.pop_front().expect("a pass in flight");
             let results = self.recv()?;
             self.process(pass, results, &mut outputs)?;
+        }
+        // Page writes a finish planned: their slots stay in the cache, and
+        // no later pass can reuse them before this message is handled.
+        let copies = self.sched.take_kv_copies();
+        if !copies.is_empty() {
+            self.send(RunnerMsg::CopyKv(copies));
         }
         Ok(outputs)
     }

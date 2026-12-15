@@ -9,3 +9,4 @@ rust-version.workspace = true
 
 [dependencies]
 sglang-radix-cache = { path = "../radix-cache" }
+sha2 = "0.10"

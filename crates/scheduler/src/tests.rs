@@ -1242,7 +1242,7 @@ fn bounded_lpm_stays_off_without_shared_prefixes() {
 fn hicache_backs_up_evicted_kv_and_loads_it_back() {
     let run = |host: Option<usize>| {
         let mut cfg = SchedulerConfig::new(100, 1000);
-        cfg.hicache = host.map(|host_capacity| HiCacheConfig { host_capacity });
+        cfg.hicache = host.map(HiCacheConfig::new);
         let mut s = Scheduler::new(cfg);
         let a = prompt(1, 40, 0);
         s.add_request(Request::new(1, a.clone(), 4, 0));
@@ -1252,12 +1252,12 @@ fn hicache_backs_up_evicted_kv_and_loads_it_back() {
         // Needs most of the pool: request 1's KV is evicted.
         s.add_request(Request::new(2, prompt(2, 0, 80), 4, 1));
         s.get_next_batch().unwrap();
-        let backups = s.take_kv_copies();
+        let backups = row_copies(s.take_kv_copies());
         run_to_end(&mut s, 2, 4);
         assert_no_leaks(&s);
         s.add_request(Request::new(3, a, 4, 2));
         let cached = s.get_next_batch().unwrap().cached_tokens;
-        let loads = s.take_kv_copies();
+        let loads = row_copies(s.take_kv_copies());
         (cached, backups, loads, s.hicache_stats())
     };
     let (cached, backups, loads, stats) = run(None);
@@ -1288,10 +1288,105 @@ fn hicache_backs_up_evicted_kv_and_loads_it_back() {
     }
 }
 
+fn row_copies(t: Vec<KvTransfer>) -> Vec<KvCopy> {
+    t.iter()
+        .map(|c| c.as_copy().expect("a row copy").clone())
+        .collect()
+}
+
+#[test]
+fn page_hashes_match_sglangs_chain() {
+    // hashlib: sha256(prior_digest || u32 LE tokens of the page).
+    assert_eq!(
+        page_hashes(&(1..10).collect::<Vec<_>>(), 4, None),
+        [
+            "cf97adeedb59e05bfd73a2b4c2a8885708c4f4f70c84c64b27120e72ab733b72",
+            "4ebfa8a1f3c341517621838c6e1b9aa350307e3f00b3cbd1a07ef740f54396d6",
+        ]
+    );
+    assert_eq!(
+        page_hashes(&[151643, 0, u32::MAX], 1, None),
+        [
+            "760b68531cab7e8a5007dde42c3f91a8a1954193e80d93908cff50c00938b72b",
+            "507f8766e4003a1954b1b393edceb153ed91872c21af0e11fbb7ddf9ae36927d",
+            "ba4085ff552248408f27ae5fc4c86b972f236c382fe154f67c4dd90cfdf2cf15",
+        ]
+    );
+}
+
+#[test]
+fn hicache_storage_writes_pages_and_prefetches_them_into_a_fresh_scheduler() {
+    let dir = std::env::temp_dir().join(format!("sglang-rs-l3-sched-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = || {
+        let mut c = SchedulerConfig::new(100, 1000);
+        c.page_size = 4;
+        c.hicache = Some(HiCacheConfig {
+            host_capacity: 200,
+            storage: Some(StorageConfig {
+                dir: dir.clone(),
+                suffix: "_test".into(),
+            }),
+        });
+        c
+    };
+    let a = prompt(1, 40, 0);
+    // Stands in for the runner: makes the files the writes name.
+    let apply = |t: Vec<KvTransfer>| {
+        let mut loads = 0;
+        for c in t {
+            match c {
+                KvTransfer::Store { file, slots } => {
+                    assert_eq!(slots.len(), 4);
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, b"page").unwrap();
+                }
+                KvTransfer::Load { file, slots } => {
+                    assert_eq!(slots.len(), 4);
+                    assert!(file.exists());
+                    loads += 4;
+                }
+                KvTransfer::Copy(_) => {}
+            }
+        }
+        loads
+    };
+    let mut s = Scheduler::new(cfg());
+    s.add_request(Request::new(1, a.clone(), 4, 0));
+    s.get_next_batch().unwrap();
+    run_to_end(&mut s, 1, 4);
+    apply(s.take_kv_copies());
+    let stored = s.hicache_stats().unwrap().stored_pages;
+    // 40 prompt + 3 committed output tokens: 10 full pages.
+    assert_eq!(stored, 10);
+    let files = std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(files, 10);
+    // The same prompt again writes nothing new.
+    s.add_request(Request::new(2, a.clone(), 4, 1));
+    s.get_next_batch().unwrap();
+    run_to_end(&mut s, 2, 4);
+    apply(s.take_kv_copies());
+    assert_eq!(s.hicache_stats().unwrap().stored_pages, 10);
+    assert_no_leaks(&s);
+
+    let mut b = Scheduler::new(cfg());
+    b.add_request(Request::new(3, a, 4, 0));
+    let cached = b.get_next_batch().unwrap().cached_tokens;
+    let loaded = apply(b.take_kv_copies());
+    // The match key leaves out the last prompt token, so 9 of the 10
+    // pages are read, and they are all cached.
+    assert_eq!(loaded, 36);
+    assert_eq!(cached, 36);
+    assert_eq!(b.hicache_stats().unwrap().prefetched_tokens, 36);
+    run_to_end(&mut b, 3, 4);
+    assert_no_leaks(&b);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn hicache_skips_backups_when_the_host_is_full() {
     let mut cfg = SchedulerConfig::new(100, 1000);
-    cfg.hicache = Some(HiCacheConfig { host_capacity: 10 });
+    cfg.hicache = Some(HiCacheConfig::new(10));
     let mut s = Scheduler::new(cfg);
     s.add_request(Request::new(1, prompt(1, 40, 0), 4, 0));
     s.get_next_batch().unwrap();

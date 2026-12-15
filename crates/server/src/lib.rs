@@ -8,6 +8,7 @@ pub(crate) mod anthropic;
 mod classify;
 mod cohere;
 mod compat;
+mod ergo;
 pub mod metrics;
 mod ollama;
 pub mod protocol;
@@ -58,6 +59,9 @@ pub struct ServerState {
     /// `--reasoning-parser`: splits chat output into `reasoning_content`
     /// and the answer.
     pub reasoning_parser: Option<String>,
+    /// The model is Ergo: chat prompts come from Ergo's encoder and output
+    /// is split by its CONTROL ids (SGLang's `ErgoChatEncodingAdapter`).
+    pub ergo: bool,
     /// How `/v1/embeddings` and `/encode` pool hidden states.
     pub embedding_pooling: Pooling,
     /// Set for a sequence-classification or reward model: `/v1/classify`
@@ -103,6 +107,7 @@ impl ServerState {
             server_args,
             tool_call_parser: None,
             reasoning_parser: None,
+            ergo: false,
             embedding_pooling: Pooling::Last,
             classifier: None,
             metrics: None,
@@ -129,6 +134,21 @@ impl ServerState {
     pub fn with_reasoning_parser(mut self, name: Option<String>) -> Self {
         self.reasoning_parser = name;
         self
+    }
+
+    /// Serves an Ergo model's chat (see [`ServerState::ergo`]). SGLang
+    /// defaults both parsers to `ergo` for it and refuses others.
+    pub fn with_ergo(mut self, on: bool) -> std::result::Result<Self, String> {
+        if on {
+            check_ergo_parsers(
+                self.reasoning_parser.as_deref(),
+                self.tool_call_parser.as_deref(),
+            )?;
+            self.reasoning_parser = Some("ergo".into());
+            self.tool_call_parser = Some("ergo".into());
+        }
+        self.ergo = on;
+        Ok(self)
     }
 
     /// Lets requests name a custom logit processor.
@@ -213,6 +233,23 @@ impl ServerState {
     fn token_str(&self, id: u32) -> String {
         self.tokenizer.decode(&[id], false).unwrap_or_default()
     }
+}
+
+/// An Ergo model's parsers must be `ergo` or unset (unset means `ergo`),
+/// as SGLang's `ErgoChatEncodingAdapter` requires.
+pub fn check_ergo_parsers(
+    reasoning_parser: Option<&str>,
+    tool_call_parser: Option<&str>,
+) -> std::result::Result<(), String> {
+    let r = reasoning_parser.unwrap_or("ergo");
+    let t = tool_call_parser.unwrap_or("ergo");
+    if (r, t) != ("ergo", "ergo") {
+        return Err(format!(
+            "Ergo requires ergo parsers; got --reasoning-parser '{r}' and \
+             --tool-call-parser '{t}'. Leave both unset."
+        ));
+    }
+    Ok(())
 }
 
 fn now() -> u64 {
@@ -869,7 +906,12 @@ fn per_prompt(v: &Option<OneOrManyText>, i: usize, n: usize, name: &str) -> Resu
     }
 }
 
+/// Encodes a prompt; `special` asks for the special tokens the tokenizer
+/// adds by default. Ergo's tokenizer adds none by default (SGLang's
+/// `ErgoTokenizer.encode` defaults `add_special_tokens` to false, and its
+/// tokenizer manager passes none), so it never gets a BOS here.
 fn encode(s: &ServerState, text: &str, special: bool) -> Result<Vec<u32>> {
+    let special = special && s.tokenizer.ergo().is_none();
     s.tokenizer
         .encode(text, special)
         .map_err(|e| AppError::bad(e.to_string()))
@@ -1465,6 +1507,20 @@ fn tool_setup(s: &ServerState, req: &ChatRequest) -> Result<ToolSetup> {
         constraint: None,
         history_calls,
     };
+    if kind != "none" && !setup.tools.is_empty() && s.tool_call_parser.as_deref() == Some("ergo") {
+        // SGLang's `ErgoDetector` on a model that is not Ergo: refused
+        // without the CONTROL pieces, and it never parses text.
+        return Err(AppError::bad(
+            if s.tokenizer
+                .ergo()
+                .is_some_and(|t| t.control_protocol().is_some())
+            {
+                ergo::DETECTOR_TEXT_ERROR
+            } else {
+                ergo::DETECTOR_NO_CONTROL_ERROR
+            },
+        ));
+    }
     match kind.as_str() {
         "none" => {}
         "auto" => {
@@ -1638,6 +1694,9 @@ pub(crate) fn chat_prompt_ids(
     };
     let req: ChatRequest =
         serde_json::from_value(body).map_err(|e| compat::ChatError::bad(e.to_string()))?;
+    if s.ergo {
+        return ergo::ErgoChat::new(s, &req).map(|c| c.ids).map_err(err);
+    }
     let template = s
         .chat_template
         .as_ref()
@@ -1647,30 +1706,9 @@ pub(crate) fn chat_prompt_ids(
     encode(s, &prompt, false).map_err(err)
 }
 
-async fn chat_completions(
-    State(s): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(req): Json<ChatRequest>,
-) -> Result<Response> {
-    let routing_key = routing_key_header(&headers);
-    let routed_dp_rank = dp_rank_header(&headers)?.or(req.extras.routed_dp_rank);
-    let template = s
-        .chat_template
-        .as_ref()
-        .ok_or_else(|| AppError::bad("this model has no chat template"))?;
-    if req.messages.is_empty() {
-        return Err(AppError::bad("messages is empty"));
-    }
-    let tools = Arc::new(tool_setup(&s, &req)?);
-    let prompt = render_chat(template, &req, &tools)?;
-    let reasoning = reasoning_setup(&s, &req, &prompt).map(Arc::new);
-    let ids = encode(&s, &prompt, false)?;
-    let constraint = match &tools.constraint {
-        Some(c) => Some(c.clone()),
-        None => response_format_constraint(&req.response_format)?,
-    };
-    let n = req.n.unwrap_or(1).max(1);
-    let params = openai_params(
+/// A chat body's sampling parameters.
+fn chat_params(req: &ChatRequest) -> SamplingParams {
+    openai_params(
         req.max_completion_tokens.or(req.max_tokens),
         req.temperature,
         req.top_p,
@@ -1680,23 +1718,25 @@ async fn chat_completions(
         req.logit_bias.clone(),
         req.seed,
         &req.extras,
-    );
+    )
+}
+
+/// The engine requests of a chat body's `n` choices over `ids`.
+fn chat_engine_requests(
+    s: &ServerState,
+    req: &ChatRequest,
+    headers: &HeaderMap,
+    ids: Vec<u32>,
+    params: SamplingParams,
+    constraint: Option<GrammarSpec>,
+) -> Result<Vec<GenerateRequest>> {
+    let routing_key = routing_key_header(headers);
+    let routed_dp_rank = dp_rank_header(headers)?.or(req.extras.routed_dp_rank);
+    let n = req.n.unwrap_or(1).max(1);
     let custom_logit_processor = s.logit_processor(req.extras.custom_logit_processor.clone())?;
     let watermark = s.watermark(req.extras.watermark.as_ref().map(|w| &w.0))?;
-    let mut params = params;
-    if tools.format.is_some() {
-        // Tool-call markers are often special tokens.
-        params.skip_special_tokens = false;
-    }
-    if reasoning.is_some()
-        && s.reasoning_parser
-            .as_deref()
-            .is_some_and(|n| reasoning_keeps_special_tokens(n, &req))
-    {
-        params.skip_special_tokens = false;
-    }
-    let lora_path = lora_for(&s, req.model.as_deref(), &req.extras.lora_path, 0, 1)?;
-    let reqs: Vec<GenerateRequest> = (0..n)
+    let lora_path = lora_for(s, req.model.as_deref(), &req.extras.lora_path, 0, 1)?;
+    Ok((0..n)
         .map(|j| GenerateRequest {
             input_ids: ids.clone(),
             sampling_params: with_seed_offset(&params, j),
@@ -1720,7 +1760,46 @@ async fn chat_completions(
             session_id: None,
             routed_dp_rank,
         })
-        .collect();
+        .collect())
+}
+
+async fn chat_completions(
+    State(s): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChatRequest>,
+) -> Result<Response> {
+    if s.ergo {
+        return ergo::chat_completions(s, headers, req).await;
+    }
+    let template = s
+        .chat_template
+        .as_ref()
+        .ok_or_else(|| AppError::bad("this model has no chat template"))?;
+    if req.messages.is_empty() {
+        return Err(AppError::bad("messages is empty"));
+    }
+    let tools = Arc::new(tool_setup(&s, &req)?);
+    let prompt = render_chat(template, &req, &tools)?;
+    let reasoning = reasoning_setup(&s, &req, &prompt).map(Arc::new);
+    let ids = encode(&s, &prompt, false)?;
+    let constraint = match &tools.constraint {
+        Some(c) => Some(c.clone()),
+        None => response_format_constraint(&req.response_format)?,
+    };
+    let n = req.n.unwrap_or(1).max(1);
+    let mut params = chat_params(&req);
+    if tools.format.is_some() {
+        // Tool-call markers are often special tokens.
+        params.skip_special_tokens = false;
+    }
+    if reasoning.is_some()
+        && s.reasoning_parser
+            .as_deref()
+            .is_some_and(|n| reasoning_keeps_special_tokens(n, &req))
+    {
+        params.skip_special_tokens = false;
+    }
+    let reqs = chat_engine_requests(&s, &req, &headers, ids, params, constraint)?;
     let id = s.id("chatcmpl");
     let model = req.model.clone().unwrap_or_else(|| s.model_name.clone());
     let created = now();

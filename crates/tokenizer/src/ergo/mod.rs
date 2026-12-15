@@ -9,8 +9,8 @@ pub mod output;
 pub mod pyjson;
 
 pub use chat::{
-    encode_messages, joined_assistant_indices, ChatOptions, COMPLETION_ONLY_ERROR,
-    DEFAULT_SYSTEM_PROMPT,
+    continues_final_assistant, encode_messages, joined_assistant_indices, ChatOptions,
+    COMPLETION_ONLY_ERROR, DEFAULT_SYSTEM_PROMPT,
 };
 pub use output::{
     ErgoOutputDelta, ErgoOutputParser, ErgoToolCall, Matched, ParserOptions, Segment,

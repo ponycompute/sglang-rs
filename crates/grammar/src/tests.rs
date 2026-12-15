@@ -486,3 +486,46 @@ mod llg {
         g.accept_token(eos(&tok)).unwrap();
     }
 }
+
+/// Ergo's SentencePiece tokenizer on both backends: its byte pieces and
+/// `▁` pieces spell text, its CONTROL pieces never match text.
+#[test]
+fn ergo_sentencepiece_vocabulary() {
+    let path = format!(
+        "{}/../tokenizer/tests/data/sentencepiece/ergo_bpe.model",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let tok = Tokenizer::from_ergo(sglang_tokenizer::ErgoTokenizer::from_file(path, None).unwrap());
+    let open = tok.token_to_id("<ctrl0>").unwrap();
+    let mut backends = vec![Backend::Outlines];
+    if cfg!(feature = "llguidance") {
+        backends.push(Backend::Llguidance);
+    }
+    for backend in backends {
+        let be = GrammarBackend::new(
+            &tok,
+            GrammarConfig {
+                backend,
+                eos_token_ids: Some(vec![2]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut g = be
+            .compile(&GrammarSpec::Regex("Hello [a-z]+".into()))
+            .unwrap();
+        for t in tok.encode("Hello world", false).unwrap() {
+            g.accept_token(t).unwrap();
+        }
+        let mut mask = TokenBitmask::new(tok.vocab_size());
+        g.fill_vocab_mask(&mut mask);
+        assert!(!mask.is_allowed(open), "{backend:?}");
+        assert!(mask.is_allowed(2), "{backend:?}");
+        assert!(
+            mask.is_allowed(tok.token_to_id("<0x61>").unwrap()),
+            "{backend:?}"
+        );
+        g.accept_token(2).unwrap();
+        assert!(g.is_terminated());
+    }
+}

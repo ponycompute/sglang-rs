@@ -1343,3 +1343,249 @@ fn greedy_generation_matches_transformers_on_pytorch() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Images (Qwen2-VL)
+
+use sglang_model::{Logits, RowInput};
+use sglang_multimodal::ImageItem;
+use sglang_tokenizer::testing::vision_test_tokenizer;
+
+fn vl_config(tok: &sglang_tokenizer::Tokenizer) -> ModelConfig {
+    let id = |t: &str| tok.token_to_id(t).unwrap();
+    ModelConfig::from_json(serde_json::json!({
+        "architectures": ["Qwen2VLForConditionalGeneration"], "vocab_size": tok.vocab_size(),
+        "hidden_size": 64, "intermediate_size": 96, "num_hidden_layers": 2,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-6,
+        "max_position_embeddings": 256, "use_sliding_window": false,
+        "vision_start_token_id": id("<|vision_start|>"), "vision_end_token_id": id("<|vision_end|>"),
+        "image_token_id": id("<|image_pad|>"),
+        "rope_scaling": {"type": "mrope", "mrope_section": [2, 3, 3]},
+        "vision_config": {"depth": 1, "embed_dim": 32, "hidden_size": 64, "mlp_ratio": 2,
+            "num_heads": 2, "patch_size": 14, "spatial_merge_size": 2, "temporal_patch_size": 2}
+    }))
+    .unwrap()
+}
+
+fn vl_engine(cfg: impl FnOnce(&mut EngineConfig)) -> Engine {
+    let tok = Arc::new(vision_test_tokenizer());
+    let model = Llama::random(&vl_config(&tok), 5, &sglang_model::test_device()).unwrap();
+    let mut c = EngineConfig::new(512);
+    c.scheduler.new_token_ratio = None;
+    cfg(&mut c);
+    Engine::new(model, tok, c).unwrap()
+}
+
+/// A synthetic preprocessed image (1176 floats per patch).
+fn image(seed: u64, grid: [usize; 3]) -> ImageItem {
+    let n = grid.iter().product::<usize>() * 1176;
+    let mut x = seed;
+    let px = (0..n)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((x >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
+        })
+        .collect();
+    ImageItem::new(px, grid)
+}
+
+const IMG: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+fn vl_req(e: &Engine, prompt: &str, images: Vec<ImageItem>, max: usize) -> GenerateRequest {
+    GenerateRequest {
+        images,
+        ..req(e, prompt, greedy(max))
+    }
+}
+
+fn vl_requests(e: &Engine) -> Vec<GenerateRequest> {
+    vec![
+        vl_req(
+            e,
+            &format!("hello {IMG} the world"),
+            vec![image(1, [1, 4, 6])],
+            8,
+        ),
+        vl_req(
+            e,
+            &format!("{IMG} abc {IMG} the cat"),
+            vec![image(2, [1, 2, 4]), image(3, [1, 4, 4])],
+            8,
+        ),
+        vl_req(e, "hello world, the cat sat", Vec::new(), 8),
+    ]
+}
+
+/// Image requests through the engine give the model's own greedy tokens
+/// (`Llama::forward_mm` with the image embeddings and M-RoPE positions,
+/// the path checked against `transformers`), whole, with chunked prefill
+/// cutting through the images, mixed chunks and overlap.
+#[test]
+fn image_requests_match_the_model_with_chunks_and_overlap() {
+    let mut e = vl_engine(|_| {});
+    let plain = e.generate(vl_requests(&e)).unwrap();
+
+    // The model directly, one request at a time.
+    let tok = vision_test_tokenizer();
+    let cfg = vl_config(&tok);
+    let m = Llama::random(&cfg, 5, &sglang_model::test_device()).unwrap();
+    let img_id = cfg.image_token_id.unwrap();
+    let start_id = cfg.vision_start_token_id.unwrap();
+    for (r, got) in vl_requests(&e).into_iter().zip(&plain) {
+        let counts: Vec<usize> = r.images.iter().map(|i| i.num_tokens(2)).collect();
+        let (ids, spans) =
+            sglang_multimodal::expand_image_tokens(&r.input_ids, img_id, &counts).unwrap();
+        assert_eq!(got.prompt_tokens, ids.len());
+        let grids: Vec<[usize; 3]> = r.images.iter().map(|i| i.grid_thw).collect();
+        let (pos, delta) =
+            sglang_multimodal::mrope_positions(&ids, img_id, start_id, &grids, 2).unwrap();
+        let embeds: Vec<Vec<f32>> = r
+            .images
+            .iter()
+            .map(|i| m.encode_image(&i.pixel_values, i.grid_thw).unwrap())
+            .collect();
+        let slots: Vec<usize> = (0..ids.len() + 8).collect();
+        let mut kv = m.new_kv_pool(ids.len() + 8);
+        let mut seq = ids.clone();
+        let mut out = Vec::new();
+        let mut s = 0;
+        while out.len() < 8 {
+            let e = seq.len();
+            let p: Vec<[u32; 3]> = (s..e)
+                .map(|i| {
+                    pos.get(i)
+                        .copied()
+                        .unwrap_or([(i as i64 + delta) as u32; 3])
+                })
+                .collect();
+            let runs: Vec<(usize, &[f32])> = spans
+                .iter()
+                .zip(&embeds)
+                .filter(|(sp, _)| sp.start >= s && sp.end <= e)
+                .map(|(sp, x)| (sp.start - s, x.as_slice()))
+                .collect();
+            let l = m
+                .forward_mm(
+                    &[RowInput {
+                        tokens: &seq[s..e],
+                        start: s,
+                        kv_indices: &slots[..e],
+                        logits: Logits::Last,
+                    }],
+                    &[],
+                    &[sglang_model::RowMm {
+                        positions: Some(&p),
+                        embeds: runs,
+                    }],
+                    &mut kv,
+                )
+                .unwrap()
+                .remove(0);
+            let t = (0..l.len())
+                .max_by(|&a, &b| l[a].total_cmp(&l[b]).then(b.cmp(&a)))
+                .unwrap() as u32;
+            out.push(t);
+            seq.push(t);
+            s = e;
+        }
+        assert_eq!(got.token_ids, out);
+    }
+
+    for (name, cfg) in [
+        ("chunked", (Some(5), false, false)),
+        ("mixed chunks", (Some(5), true, false)),
+        ("chunked with overlap", (Some(3), true, true)),
+    ] {
+        let mut e = vl_engine(|c| {
+            c.scheduler.chunked_prefill_size = cfg.0;
+            c.scheduler.enable_mixed_chunk = cfg.1;
+            c.overlap = cfg.2;
+        });
+        let got = e.generate(vl_requests(&e)).unwrap();
+        assert_eq!(ids(&plain), ids(&got), "{name}");
+    }
+}
+
+/// The prefix cache keys image tokens by the image (SGLang's pad values):
+/// the same image shares the whole prompt, another image only the text
+/// before it, and an image too short for a whole pad cycle is kept apart
+/// by the cache namespace.
+#[test]
+fn different_images_do_not_share_cached_prefixes() {
+    let mut e = vl_engine(|_| {});
+    let prompt = format!("hello world {IMG} the cat");
+    let text_before = e
+        .tokenizer()
+        .encode("hello world <|vision_start|>", false)
+        .unwrap()
+        .len();
+    let x = image(7, [1, 4, 4]);
+    let y = image(8, [1, 4, 4]);
+    let first = e
+        .generate(vec![vl_req(&e, &prompt, vec![x.clone()], 4)])
+        .unwrap()
+        .remove(0);
+    assert_eq!(first.cached_tokens, 0);
+    let other = e
+        .generate(vec![vl_req(&e, &prompt, vec![y.clone()], 4)])
+        .unwrap()
+        .remove(0);
+    assert_eq!(other.cached_tokens, text_before);
+    let mut fresh = vl_engine(|_| {});
+    let alone = fresh
+        .generate(vec![vl_req(&fresh, &prompt, vec![y], 4)])
+        .unwrap()
+        .remove(0);
+    assert_eq!(other.token_ids, alone.token_ids);
+    let again = e
+        .generate(vec![vl_req(&e, &prompt, vec![x], 4)])
+        .unwrap()
+        .remove(0);
+    assert_eq!(again.cached_tokens, again.prompt_tokens - 1);
+    assert_eq!(again.token_ids, first.token_ids);
+
+    // A one-token image ([1, 2, 2] merges to one token) names the cache
+    // namespace: another such image shares nothing, the same one all.
+    let a = image(9, [1, 2, 2]);
+    let b = image(10, [1, 2, 2]);
+    let p = format!("the cat {IMG} abc");
+    let one = e
+        .generate(vec![vl_req(&e, &p, vec![a.clone()], 2)])
+        .unwrap()
+        .remove(0);
+    let two = e
+        .generate(vec![vl_req(&e, &p, vec![b], 2)])
+        .unwrap()
+        .remove(0);
+    assert_eq!(two.cached_tokens, 0);
+    let three = e
+        .generate(vec![vl_req(&e, &p, vec![a], 2)])
+        .unwrap()
+        .remove(0);
+    assert_eq!(three.cached_tokens, three.prompt_tokens - 1);
+    assert_eq!(one.token_ids, three.token_ids);
+}
+
+#[test]
+fn bad_image_requests_are_refused() {
+    let mut e = vl_engine(|_| {});
+    // Two placeholders, one image.
+    let r = vl_req(&e, &format!("{IMG} {IMG}"), vec![image(1, [1, 2, 2])], 1);
+    assert!(e
+        .add_request(r)
+        .unwrap_err()
+        .to_string()
+        .contains("placeholder"));
+    let mut r = vl_req(&e, &format!("a {IMG}"), vec![image(1, [1, 2, 2])], 1);
+    r.session_id = Some("s".into());
+    assert!(e.add_request(r).is_err());
+    // A text model takes no images.
+    let mut t = engine_with(|_| {});
+    let r = GenerateRequest {
+        images: vec![image(1, [1, 2, 2])],
+        ..req(&t, "hello", greedy(1))
+    };
+    assert!(t.add_request(r).unwrap_err().to_string().contains("images"));
+}

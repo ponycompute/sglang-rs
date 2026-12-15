@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use sglang_grammar::{Grammar, TokenBitmask};
 use std::sync::Arc;
 
-use sglang_model::{KvDtype, KvPool, Llama, Logits, LoraAdapter, RowInput};
+use sglang_model::{KvDtype, KvPool, Llama, Logits, LoraAdapter, RowInput, RowMm};
+use sglang_multimodal::ImageItem;
 use sglang_sampling::{
     apply_logit_bias, sample_watermarked, CustomLogitProcessor, PenaltyState, SamplingParams,
     SplitMix64, Watermark, WatermarkSettings,
@@ -56,6 +57,53 @@ pub(crate) struct SamplerInit {
     pub watermark: Option<WatermarkSettings>,
     /// The LoRA adapter slot the request runs with.
     pub lora: Option<usize>,
+    /// The request's images, for a vision-language model.
+    pub mm: Option<MmInit>,
+}
+
+/// A request's images as the runner needs them (SGLang's
+/// `MultimodalInputs` on the scheduler side).
+pub(crate) struct MmInit {
+    pub images: Vec<ImageItem>,
+    /// The prompt positions of each image's tokens.
+    pub spans: Vec<std::ops::Range<usize>>,
+    /// M-RoPE position of each prompt token.
+    pub positions: Vec<[u32; 3]>,
+    /// Added to the index of each token after the prompt.
+    pub delta: i64,
+}
+
+/// A request's images and their embeddings, each computed the first time
+/// a row reaches part of it (SGLang's `general_mm_embed_routine` runs the
+/// encoder for the items a chunk covers and caches the result).
+struct MmState {
+    init: MmInit,
+    embeds: Vec<Option<Vec<f32>>>,
+}
+
+impl MmState {
+    /// The M-RoPE position of sequence position `p`.
+    fn position(&self, p: usize) -> [u32; 3] {
+        match self.init.positions.get(p) {
+            Some(x) => *x,
+            None => [(p as i64 + self.init.delta) as u32; 3],
+        }
+    }
+
+    /// The image embedding runs of the positions `s..e`, as row offsets.
+    fn runs(&self, s: usize, e: usize, hidden: usize) -> Vec<(usize, &[f32])> {
+        let mut out = Vec::new();
+        for (span, emb) in self.init.spans.iter().zip(&self.embeds) {
+            let (a, b) = (span.start.max(s), span.end.min(e));
+            if let (true, Some(emb)) = (a < b, emb) {
+                out.push((
+                    a - s,
+                    &emb[(a - span.start) * hidden..(b - span.start) * hidden],
+                ));
+            }
+        }
+        out
+    }
 }
 
 struct SamplerState {
@@ -186,6 +234,8 @@ pub(crate) struct Runner {
     mask_vocab: usize,
     /// The hierarchical cache's host pool.
     host: Option<KvPool>,
+    /// Requests with images.
+    mm: HashMap<u64, MmState>,
 }
 
 impl Runner {
@@ -209,6 +259,7 @@ impl Runner {
             ngram,
             draft,
             mask_vocab,
+            mm: HashMap::new(),
         }
     }
 
@@ -216,7 +267,17 @@ impl Runner {
     pub fn handle(&mut self, msg: RunnerMsg) -> Option<Result<Vec<RowResult>, String>> {
         match msg {
             RunnerMsg::Add(rid, init) => {
-                let init = *init;
+                let mut init = *init;
+                if let Some(mm) = init.mm.take() {
+                    let n = mm.images.len();
+                    self.mm.insert(
+                        rid,
+                        MmState {
+                            init: mm,
+                            embeds: vec![None; n],
+                        },
+                    );
+                }
                 let mask = init
                     .grammar
                     .as_ref()
@@ -264,6 +325,7 @@ impl Runner {
             RunnerMsg::Free(rid) => {
                 self.samplers.remove(&rid);
                 self.last_token.remove(&rid);
+                self.mm.remove(&rid);
                 if let Some(d) = self.draft.as_mut() {
                     d.free(rid);
                 }
@@ -352,6 +414,51 @@ impl Runner {
                 }
             }
         }
+        // Rows of requests with images: the prompt's real token ids in place
+        // of the scheduler's pad values, the embeddings of the images the
+        // row reaches (computed once per request), and M-RoPE positions.
+        let vocab = self.model.config().vocab_size;
+        let hidden = self.model.config().hidden_size;
+        let mut mm_positions: Vec<Option<Vec<[u32; 3]>>> = vec![None; rows.len()];
+        for (i, r) in rows.iter_mut().enumerate() {
+            let Some(st) = self.mm.get_mut(&r.rid) else {
+                continue;
+            };
+            let (s, e) = (r.start, r.start + r.tokens.len());
+            if let Some(smp) = self.samplers.get(&r.rid) {
+                for (j, t) in r.tokens.iter_mut().enumerate() {
+                    if *t as usize >= vocab {
+                        *t = *smp
+                            .history
+                            .get(s + j)
+                            .ok_or("a pad value past the prompt")?;
+                    }
+                }
+            }
+            for k in 0..st.init.spans.len() {
+                let span = &st.init.spans[k];
+                if st.embeds[k].is_none() && span.start < e && s < span.end {
+                    let img = &st.init.images[k];
+                    let emb = self
+                        .model
+                        .encode_image(&img.pixel_values, img.grid_thw)
+                        .map_err(|e| e.to_string())?;
+                    st.embeds[k] = Some(emb);
+                }
+            }
+            mm_positions[i] = Some((s..e).map(|p| st.position(p)).collect());
+        }
+        let mm_rows: Vec<RowMm> = rows
+            .iter()
+            .zip(&mm_positions)
+            .map(|(r, p)| match (p, self.mm.get(&r.rid)) {
+                (Some(p), Some(st)) => RowMm {
+                    positions: Some(p),
+                    embeds: st.runs(r.start, r.start + r.tokens.len(), hidden),
+                },
+                _ => RowMm::default(),
+            })
+            .collect();
         let inputs: Vec<RowInput> = rows
             .iter()
             .map(|r| RowInput {
@@ -373,7 +480,13 @@ impl Runner {
             .map(|r| self.samplers.get(&r.rid).and_then(|s| s.lora))
             .collect();
         // An EAGLE head drafts from the target's hidden states.
-        let (logits, hidden) = if matches!(self.draft, Some(Drafter::Eagle(_))) {
+        let (logits, hidden) = if mm_positions.iter().any(Option::is_some) {
+            let l = self
+                .model
+                .forward_mm(&inputs, &adapters, &mm_rows, &mut self.kv)
+                .map_err(|e| e.to_string())?;
+            (l, None)
+        } else if matches!(self.draft, Some(Drafter::Eagle(_))) {
             let (l, h) = self
                 .model
                 .forward_with_hidden(&inputs, &adapters, &mut self.kv)
@@ -386,7 +499,6 @@ impl Runner {
                 .map_err(|e| e.to_string())?;
             (l, None)
         };
-        let vocab = self.model.config().vocab_size;
 
         let mut out = Vec::with_capacity(rows.len());
         for ((r, mut l), nd) in rows.iter().zip(logits).zip(drafts) {

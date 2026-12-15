@@ -761,6 +761,7 @@ async fn generate_inner(
                 lora_path: lora_path.clone(),
                 session_id: radix_session.clone(),
                 routed_dp_rank: body.routed_dp_rank,
+                images: Vec::new(),
             });
         }
     }
@@ -1201,6 +1202,7 @@ async fn completions(
                 lora_path: lora_path.clone(),
                 session_id: None,
                 routed_dp_rank,
+                images: Vec::new(),
             });
         }
     }
@@ -1719,6 +1721,7 @@ async fn chat_completions(
             lora_path: lora_path.clone(),
             session_id: None,
             routed_dp_rank,
+            images: Vec::new(),
         })
         .collect();
     let id = s.id("chatcmpl");

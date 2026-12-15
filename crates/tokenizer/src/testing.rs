@@ -78,3 +78,25 @@ pub fn test_tokenizer_with_merges(extra: &[(&str, &str)]) -> Tokenizer {
     tok.add_special_tokens(&[AddedToken::from(EOS, true)]);
     Tokenizer::from_inner(tok)
 }
+
+/// Qwen2-VL's chat and vision special tokens, as
+/// [`vision_test_tokenizer`] adds them.
+pub const VISION_TOKENS: [&str; 5] = [
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|image_pad|>",
+];
+
+/// [`test_tokenizer`] with [`VISION_TOKENS`] as special tokens (after
+/// `<|eos|>`), for vision-language tests.
+pub fn vision_test_tokenizer() -> Tokenizer {
+    let mut tok = test_tokenizer().inner().clone();
+    let added: Vec<AddedToken> = VISION_TOKENS
+        .iter()
+        .map(|t| AddedToken::from(*t, true))
+        .collect();
+    tok.add_special_tokens(&added);
+    Tokenizer::from_inner(tok)
+}
